@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import argparse
 import json
+import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -21,6 +23,13 @@ from engine.features.causal_smc import (
     compute_stoch_rsi_kd,
 )
 from engine.features.strategies import _funding_zscore
+from engine.learning.governance import (
+    DirtyWorkingTreeError,
+    compute_code_hash,
+    compute_config_hash,
+    get_git_sha,
+    require_clean_working_tree,
+)
 from engine.providers.binance_rest import (
     fetch_funding_history,
     fetch_klines,
@@ -42,6 +51,28 @@ FEE_RT = 0.0010
 SLIP_ONE_WAY = 0.00015
 MAX_WICK_SLOTS = 2
 WICK_RISK_PCT = 0.50
+
+PAPER_CANONICAL_CONFIG: dict[str, Any] = {
+    "strategy_version": FROZEN_STRATEGY_VERSION,
+    "mode": "PAPER",
+    "timeframe": "4h",
+    "priority_majors": list(PRIORITY_MAJORS),
+    "core_symbols": list(CORE_SYMBOLS),
+    "satellite_symbols": list(SATELLITE_SYMBOLS),
+    "spot_symbol_map": dict(SPOT_SYMBOL_MAP),
+    "cta_risk_pct": 1.0,
+    "max_core_slots": 3,
+    "priority_burst_slots": 1,
+    "max_sat_slots": 1,
+    "max_per_week": 5,
+    "max_wick_slots": MAX_WICK_SLOTS,
+    "wick_risk_pct": WICK_RISK_PCT,
+    "fee_rt": FEE_RT,
+    "slip_one_way": SLIP_ONE_WAY,
+    "leverage_bounds": [5.0, 20.0],
+    "daily_dd_limit_pct": 3.0,
+    "max_consecutive_losses": 3,
+}
 
 
 def _load_paper_state() -> dict[str, Any]:
@@ -132,6 +163,10 @@ def _manage_position_on_bar(
         closed_rec = {
             "trade_id": f"paper_{state['closed_count']:04d}",
             "mode": "PAPER",
+            "strategy_version": pos.get("strategy_version", FROZEN_STRATEGY_VERSION),
+            "git_sha": pos.get("git_sha", state.get("version_identity", {}).get("git_sha", "untracked")),
+            "code_hash": pos.get("code_hash", state.get("version_identity", {}).get("code_hash", "")),
+            "config_hash": pos.get("config_hash", state.get("version_identity", {}).get("config_hash", "")),
             "sleeve": pos.get("sleeve", "CTA"),
             "symbol": sym,
             "direction": pos["direction"],
@@ -154,7 +189,12 @@ def _manage_position_on_bar(
         del state["open_positions"][pos_key]
 
 
-def run_paper_cycle(days_warmup: int = 35) -> dict[str, Any]:
+def run_paper_cycle(
+    days_warmup: int = 35,
+    *,
+    allow_dirty: bool = False,
+    repo_root: Path | None = None,
+) -> dict[str, Any]:
     """
     Stateful hands-off 4H PAPER cycle for Dual-Engine `cta-wick-4h-v3.1`:
     - Sleeve A (CTA): 4H Donchian24 breakout + EMA50/150 + Vol>=1.05x + Spot CVD + Outside 7d VAH/VAL
@@ -162,12 +202,27 @@ def run_paper_cycle(days_warmup: int = 35) -> dict[str, Any]:
     - Sleeve B (WICK): Independent 2-slot Trend Liquidation Wick (>=50% wick, range>=0.9x ATR, strong 35% close)
       + StochRSI flush (<=25 / >=75) + Spot CVD + 3.0x ATR trail (0.5% Core / 0.25% Sat).
     - Evaluates Tier-1 Macro Blackout + SQLite Circuit Breaker + Google Sheets outbox sync.
+    - Enforces clean git working tree unless allow_dirty=True (dev override).
     """
+    active_root = repo_root or ROOT
+    tree_info = require_clean_working_tree(active_root, allow_dirty=allow_dirty)
+    git_sha = get_git_sha(active_root)
+    code_hash = compute_code_hash(active_root)
+    config_hash = compute_config_hash(PAPER_CANONICAL_CONFIG)
+
     now_ms = int(time.time() * 1000)
     now_utc = datetime.now(tz=timezone.utc)
     wk_key = f"{now_utc.isocalendar()[0]}-W{now_utc.isocalendar()[1]:02d}"
 
     state = _load_paper_state()
+    state["version_identity"] = {
+        "strategy_version": FROZEN_STRATEGY_VERSION,
+        "git_sha": git_sha,
+        "code_hash": code_hash,
+        "config_hash": config_hash,
+        "working_tree_status": str(tree_info["status"]),
+        "allow_dirty": allow_dirty,
+    }
     macro = evaluate_macro_regime(CALENDAR_PATH, now_utc=now_utc)
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     (CACHE_DIR / "macro_regime.json").write_text(json.dumps(macro, indent=2), encoding="utf-8")
@@ -319,6 +374,10 @@ def run_paper_cycle(days_warmup: int = 35) -> dict[str, Any]:
 
                             pos_obj = {
                                 "sleeve": "CTA",
+                                "strategy_version": FROZEN_STRATEGY_VERSION,
+                                "git_sha": git_sha,
+                                "code_hash": code_hash,
+                                "config_hash": config_hash,
                                 "symbol": sym,
                                 "tier": "SATELLITE" if is_sat else "CORE",
                                 "direction": d,
@@ -403,6 +462,10 @@ def run_paper_cycle(days_warmup: int = 35) -> dict[str, Any]:
 
                         w_obj = {
                             "sleeve": "WICK",
+                            "strategy_version": FROZEN_STRATEGY_VERSION,
+                            "git_sha": git_sha,
+                            "code_hash": code_hash,
+                            "config_hash": config_hash,
                             "symbol": sym,
                             "tier": "SATELLITE" if is_sat else "CORE",
                             "direction": w_dir,
@@ -525,11 +588,34 @@ def run_paper_cycle(days_warmup: int = 35) -> dict[str, Any]:
         _save_paper_state(state)
         outbox = reporter.get_outbox_stats()
         flush = reporter.flush_pending(dry_run=not outbox["configured"])
+        db.record_paper_cycle(
+            {
+                "scanned_at_utc": now_utc.isoformat(),
+                "strategy_version": FROZEN_STRATEGY_VERSION,
+                "git_sha": git_sha,
+                "working_tree_status": str(tree_info["status"]),
+                "allow_dirty": allow_dirty,
+                "config_hash": config_hash,
+                "code_hash": code_hash,
+                "equity_usdt": state["equity_usdt"],
+                "macro_regime": macro["regime"],
+                "cb_locked": cb_locked,
+                "open_positions_count": len(state["open_positions"]),
+                "new_entries_count": len(new_entries),
+                "closed_count": len(closed_now),
+                "errors": errors,
+            }
+        )
     finally:
         db.close()
 
     summary = {
         "strategy_version": FROZEN_STRATEGY_VERSION,
+        "git_sha": git_sha,
+        "code_hash": code_hash,
+        "config_hash": config_hash,
+        "working_tree_status": str(tree_info["status"]),
+        "allow_dirty": allow_dirty,
         "mode": "PAPER",
         "scanned_at_utc": now_utc.isoformat(),
         "equity_usdt": state["equity_usdt"],
@@ -549,5 +635,24 @@ def run_paper_cycle(days_warmup: int = 35) -> dict[str, Any]:
     return summary
 
 
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Run one 4H PAPER cycle for cta-wick-4h-v3.1")
+    parser.add_argument(
+        "--allow-dirty",
+        action="store_true",
+        help="Development override: allow execution on a dirty or untracked git working tree.",
+    )
+    parser.add_argument("--days-warmup", type=int, default=35)
+    args = parser.parse_args()
+
+    try:
+        summary = run_paper_cycle(days_warmup=args.days_warmup, allow_dirty=args.allow_dirty)
+    except DirtyWorkingTreeError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        raise SystemExit(2) from exc
+
+    print(json.dumps(summary, indent=2))
+
+
 if __name__ == "__main__":
-    print(json.dumps(run_paper_cycle(), indent=2))
+    main()

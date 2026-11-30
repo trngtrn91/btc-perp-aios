@@ -491,12 +491,109 @@ def simulate_portfolio(
     }
 
 
-def run_basket_cli(max_concurrent: int = 3, max_per_week: int = 5, risk_pct: float = 1.0) -> dict[str, Any]:
+def build_canonical_basket_config(
+    max_concurrent: int = 3,
+    max_per_week: int = 5,
+    risk_pct: float = 1.0,
+    enable_wick_sleeve: bool = True,
+    max_wick_slots: int = 2,
+    wick_risk_pct: float = 0.5,
+    fee_rt: float = 0.0010,
+    slip_one_way: float = 0.00015,
+) -> dict[str, Any]:
+    """Canonical configuration dictionary covering all material rules, tiers, and friction."""
+    return {
+        "strategy_version": "cta-wick-4h-v3.1",
+        "timeframe": "4h",
+        "max_concurrent": max_concurrent,
+        "max_per_week": max_per_week,
+        "risk_pct": risk_pct,
+        "priority_majors": list(PRIORITY_MAJORS),
+        "priority_burst_slots": 1,
+        "priority_exempt_weekly_cap": True,
+        "core_symbols": list(CORE_SYMBOLS),
+        "satellite_symbols": list(SATELLITE_SYMBOLS),
+        "satellite_max_slots": 1,
+        "satellite_risk_mult": 0.5,
+        "spot_symbol_map": dict(SPOT_SYMBOL_MAP),
+        "enable_wick_sleeve": enable_wick_sleeve,
+        "max_wick_slots": max_wick_slots,
+        "wick_risk_pct": wick_risk_pct,
+        "donchian_lookback": 24,
+        "ema_periods": [50, 150],
+        "vol_expansion_mult": 1.05,
+        "vp_lookback": 42,
+        "vp_bins": 28,
+        "stoch_pin_thresholds": [95.0, 5.0],
+        "stoch_flush_thresholds": [25.0, 75.0],
+        "wick_min_range_atr": 0.9,
+        "wick_min_ratio": 0.5,
+        "wick_close_pos": [0.65, 0.35],
+        "pyramid_weights": [0.50, 0.30, 0.20],
+        "pyramid_add_r": [0.80, 1.60],
+        "sl_atr_mult": 3.0,
+        "sl_floor_pct": 1.5,
+        "wick_sl_atr_mult": 1.5,
+        "wick_sl_atr_floor": 1.0,
+        "funding_z_thresh": 1.5,
+        "funding_z_mult": 0.5,
+        "notional_cap_x": 3.0,
+        "fee_rt_bps": round(fee_rt * 10000.0, 2),
+        "slip_one_way_bps": round(slip_one_way * 10000.0, 2),
+        "backtest_engine_version": "basket_4h-v1",
+        "execution_model_version": "bar_close_sim-v1",
+        "friction_model_version": "flat_taker_slip_8h_funding-v1",
+        "entry_rule": "Sleeve A: 4H Donchian24 + EMA50/150 + Vol>=1.05x + Spot CVD + Outside VAH/VAL + StochRSI Guard · Sleeve B: Trend Liq Wick (>=50%) + StochRSI Flush (<=25/>=75) + Spot CVD",
+        "exit_rule": "Uncapped 3.0x ATR Chandelier Trailing Stop",
+        "macro_overlay": "Tier-1 Calendar Blackout (FOMC/CPI/NFP/PCE/BoJ) + Funding Crowding 0.5x",
+    }
+
+
+def _summarize_window_for_registry(res: dict[str, Any], window_days: float) -> dict[str, Any]:
+    trades = res.get("trades", [])
+    net_pct = float(res.get("net_pct", 0.0))
+    max_dd = float(res.get("max_dd", 0.0))
+    ann_factor = 365.0 / window_days if window_days > 0 else 1.0
+    calmar_ann = round((net_pct * ann_factor) / max_dd, 2) if max_dd > 0 else 0.0
+
+    per_sleeve: dict[str, Any] = {}
+    for sleeve in ("CTA", "WICK"):
+        st = [t for t in trades if t.get("sleeve") == sleeve]
+        gp = sum(t["net_pnl"] for t in st if t["net_pnl"] > 0)
+        gl = abs(sum(t["net_pnl"] for t in st if t["net_pnl"] <= 0))
+        pf = round(gp / gl, 2) if gl > 0 else (99.0 if gp > 0 else 0.0)
+        per_sleeve[sleeve] = {
+            "trades": len(st),
+            "net_usdt": round(sum(t["net_pnl"] for t in st), 2),
+            "pf": pf,
+            "avg_r": round(sum(t["net_r"] for t in st) / len(st), 3) if st else 0.0,
+        }
+
+    return {
+        "net_pct": net_pct,
+        "pf": float(res.get("pf", 0.0)),
+        "max_dd_pct": max_dd,
+        "calmar_raw": float(res.get("calmar", 0.0)),
+        "calmar_annualized": calmar_ann,
+        "trades": int(res.get("trades_count", 0)),
+        "per_sleeve": per_sleeve,
+    }
+
+
+def run_basket_cli(
+    max_concurrent: int = 3,
+    max_per_week: int = 5,
+    risk_pct: float = 1.0,
+    status: str = "exploratory",
+    reason: str = "CLI basket_4h backtest run",
+    parent_trial: int | None = None,
+) -> dict[str, Any]:
     from engine.learning.counterfactual import run_counterfactual_audit
     from engine.learning.governance import (
-        append_trial_registry,
+        append_trial_registry_v2,
         build_reproducibility_stamp,
         compute_cusum_drift,
+        compute_dataset_manifest,
     )
     from engine.reporting.sheets_reporter import SheetsReporter
     from engine.storage.db import StateDB
@@ -508,6 +605,10 @@ def run_basket_cli(max_concurrent: int = 3, max_per_week: int = 5, risk_pct: flo
     is_start_ms = btc_perp[160].close_time_ms
     split_ms = btc_perp[split_idx].close_time_ms
     end_ms = btc_perp[-1].close_time_ms
+
+    is_days = (split_ms - is_start_ms) / 86_400_000.0
+    oos_days = (end_ms - split_ms) / 86_400_000.0
+    full_days = (end_ms - is_start_ms) / 86_400_000.0
 
     is_res = simulate_portfolio(datasets, is_start_ms, split_ms, max_concurrent=max_concurrent, max_per_week=max_per_week, risk_pct=risk_pct)
     oo_res = simulate_portfolio(datasets, split_ms, end_ms, max_concurrent=max_concurrent, max_per_week=max_per_week, risk_pct=risk_pct)
@@ -525,27 +626,64 @@ def run_basket_cli(max_concurrent: int = 3, max_per_week: int = 5, risk_pct: flo
     finally:
         db.close()
 
-    cfg = {
-        "max_concurrent": max_concurrent,
-        "max_per_week": max_per_week,
-        "risk_pct": risk_pct,
-        "max_wick_slots": 2,
-        "wick_risk_pct": 0.5,
-        "core_symbols": CORE_SYMBOLS,
-        "satellite_symbols": SATELLITE_SYMBOLS,
-        "satellite_risk_mult": 0.5,
-        "timeframe": "4h",
-        "entry_rule": "Sleeve A: 4H Donchian24 + EMA50/150 + Vol>=1.05x + Spot CVD + Outside VAH/VAL + StochRSI Guard · Sleeve B: Trend Liq Wick (>=50%) + StochRSI Flush (<=25/>=75) + Spot CVD",
-        "exit_rule": "Uncapped 3.0x ATR Chandelier Trailing Stop",
-        "macro_overlay": "Tier-1 Calendar Blackout (FOMC/CPI/NFP/PCE/BoJ) + Funding Crowding 0.5x",
-    }
+    cfg = build_canonical_basket_config(
+        max_concurrent=max_concurrent,
+        max_per_week=max_per_week,
+        risk_pct=risk_pct,
+    )
     stamp = build_reproducibility_stamp(ROOT, cfg, strategy_version="cta-wick-4h-v3.1")
+    dataset_manifest = compute_dataset_manifest(DATA_DIR, UNIVERSE, days=365)
     cusum_oos = compute_cusum_drift([t["net_r"] for t in oo_res["trades"]])
     cusum_full = compute_cusum_drift([t["net_r"] for t in full_res["trades"]])
     cf_full = run_counterfactual_audit("full")
-    trial_num = append_trial_registry(
+
+    is_summary = _summarize_window_for_registry(is_res, is_days)
+    oos_summary = _summarize_window_for_registry(oo_res, oos_days)
+    full_summary = _summarize_window_for_registry(full_res, full_days)
+
+    reg_row = append_trial_registry_v2(
         DATA_DIR,
         {
+            "parent_trial": parent_trial,
+            "status": status,
+            "reason": reason,
+            "strategy_version": stamp["strategy_version"],
+            "git_sha": stamp["git_sha"],
+            "working_tree_status": stamp["working_tree_status"],
+            "config_hash": stamp["config_hash"],
+            "code_hash": stamp["code_hash"],
+            "backtest_engine_version": cfg["backtest_engine_version"],
+            "execution_model_version": cfg["execution_model_version"],
+            "friction_model_version": cfg["friction_model_version"],
+            "python_version": stamp["python_version"],
+            "stamped_at_utc": stamp["stamped_at_utc"],
+            "dataset": {
+                "dataset_version": dataset_manifest["dataset_version"],
+                "sha256": dataset_manifest["sha256"],
+                "is_rolling": dataset_manifest["is_rolling"],
+                "start_utc": dataset_manifest["is_start_utc"],
+                "split_utc": dataset_manifest["split_utc"],
+                "end_utc": dataset_manifest["end_utc"],
+                "is_days": round(is_days, 2),
+                "oos_days": round(oos_days, 2),
+                "full_days": round(full_days, 2),
+                "universe": list(UNIVERSE),
+            },
+            "assumptions": {
+                "fee_rt_bps": cfg["fee_rt_bps"],
+                "slip_entry_bps": cfg["slip_one_way_bps"],
+                "slip_stop_bps": cfg["slip_one_way_bps"],
+                "funding": "exact_8h_binance_perp",
+            },
+            "metrics": {
+                "is": is_summary,
+                "oos": oos_summary,
+                "full": full_summary,
+            },
+            "per_sleeve": full_summary["per_sleeve"],
+            "artifacts": {
+                "backtest_json": "data/basket_8coin_4h_365d.json",
+            },
             "stamp": stamp,
             "oos_net_pct": oo_res["net_pct"],
             "oos_pf": oo_res["pf"],
@@ -553,7 +691,9 @@ def run_basket_cli(max_concurrent: int = 3, max_per_week: int = 5, risk_pct: flo
             "full_pf": full_res["pf"],
             "trades_full": full_res["trades_count"],
         },
+        enforce_version_bump=False,
     )
+    trial_num = int(reg_row["trial_number"])
 
     payload = {
         "generated_at_utc": datetime.now(tz=timezone.utc).isoformat(),
@@ -561,7 +701,10 @@ def run_basket_cli(max_concurrent: int = 3, max_per_week: int = 5, risk_pct: flo
         "config": cfg,
         "governance": {
             "trial_count": trial_num,
+            "experiment_number": reg_row.get("experiment_number"),
+            "registry_status": reg_row.get("status"),
             "reproducibility": stamp,
+            "dataset_manifest": dataset_manifest,
             "cusum_oos": cusum_oos,
             "cusum_full": cusum_full,
         },
@@ -582,12 +725,18 @@ def main() -> None:
     parser.add_argument("--max-concurrent", type=int, default=3)
     parser.add_argument("--max-per-week", type=int, default=5)
     parser.add_argument("--risk-pct", type=float, default=1.0)
+    parser.add_argument("--status", type=str, default="exploratory")
+    parser.add_argument("--reason", type=str, default="CLI basket_4h backtest run")
+    parser.add_argument("--parent-trial", type=int, default=None)
     args = parser.parse_args()
 
     payload = run_basket_cli(
         max_concurrent=args.max_concurrent,
         max_per_week=args.max_per_week,
         risk_pct=args.risk_pct,
+        status=args.status,
+        reason=args.reason,
+        parent_trial=args.parent_trial,
     )
     for label, r in [
         ("IS (185d)", payload["is_185d"]),

@@ -54,6 +54,24 @@ CREATE TABLE IF NOT EXISTS sheets_outbox (
     last_error TEXT,
     created_at_utc TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS paper_cycles (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    scanned_at_utc TEXT NOT NULL,
+    strategy_version TEXT NOT NULL,
+    git_sha TEXT NOT NULL,
+    working_tree_status TEXT NOT NULL,
+    allow_dirty INTEGER NOT NULL DEFAULT 0,
+    config_hash TEXT NOT NULL,
+    code_hash TEXT NOT NULL,
+    equity_usdt REAL NOT NULL,
+    macro_regime TEXT NOT NULL,
+    cb_locked INTEGER NOT NULL DEFAULT 0,
+    open_positions_count INTEGER NOT NULL DEFAULT 0,
+    new_entries_count INTEGER NOT NULL DEFAULT 0,
+    closed_count INTEGER NOT NULL DEFAULT 0,
+    errors_json TEXT NOT NULL
+);
 """
 
 
@@ -161,3 +179,32 @@ class StateDB:
             (tab_name, idempotency_key, json.dumps(payload), created_at_utc),
         )
         self.conn.commit()
+
+    def record_paper_cycle(self, cycle: dict[str, Any]) -> int:
+        cur = self.conn.execute(
+            """
+            INSERT INTO paper_cycles (
+                scanned_at_utc, strategy_version, git_sha, working_tree_status, allow_dirty,
+                config_hash, code_hash, equity_usdt, macro_regime, cb_locked,
+                open_positions_count, new_entries_count, closed_count, errors_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                cycle["scanned_at_utc"],
+                cycle["strategy_version"],
+                cycle["git_sha"],
+                cycle["working_tree_status"],
+                1 if cycle.get("allow_dirty") else 0,
+                cycle["config_hash"],
+                cycle["code_hash"],
+                float(cycle["equity_usdt"]),
+                cycle["macro_regime"],
+                1 if cycle.get("cb_locked") else 0,
+                int(cycle.get("open_positions_count", 0)),
+                int(cycle.get("new_entries_count", 0)),
+                int(cycle.get("closed_count", 0)),
+                json.dumps(cycle.get("errors", [])),
+            ),
+        )
+        self.conn.commit()
+        return int(cur.lastrowid or 0)
