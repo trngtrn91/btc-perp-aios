@@ -1,0 +1,21 @@
+{
+  "mode": "PAPER",
+  "symbol": "BTCUSDT",
+  "timeframe": "15m",
+  "htf_timeframe": "4h",
+  "initial_equity_usdt": 10000.0,
+  "risk_pct_equity": 1.0,
+  "max_leverage_cap": 20.0,
+  "live_initial_leverage_cap": 5.0,
+  "min_rr_net": 2.0,
+  "min_sl_pct": 0.5,
+  "max_sl_pct": 3.0,
+  "roundtrip_fee_pct": 0.10,
+  "slippage_pct": 0.03,
+  "daily_drawdown_limit_pct": 3.0,
+  "max_consecutive_losses": 3,
+  "min_confluences": 1,
+  "min_atr_pct": 0.20,
+  "extreme_funding_8h": 0.0005,
+  "liq_buffer_ratio": 0.75
+}

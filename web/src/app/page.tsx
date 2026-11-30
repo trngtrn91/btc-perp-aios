@@ -1,0 +1,833 @@
+"use client";
+
+import {
+  Activity,
+  CalendarClock,
+  Database,
+  Play,
+  RefreshCw,
+  ShieldAlert,
+  ShieldCheck,
+} from "lucide-react";
+import { useCallback, useEffect, useState } from "react";
+import {
+  StatusBadge,
+  TechBracketBox,
+  TechButton,
+  TechStatCard,
+} from "@/components/ui/TechPrimitives";
+import { formatBillions, formatUsd, formatUtcShort } from "@/lib/format";
+
+const WATCHLIST = [
+  { symbol: "BTCUSDT", tier: "CORE", priority: "P1" },
+  { symbol: "ETHUSDT", tier: "CORE", priority: "P2" },
+  { symbol: "SOLUSDT", tier: "CORE", priority: "P3" },
+  { symbol: "BNBUSDT", tier: "CORE", priority: "P4" },
+  { symbol: "XRPUSDT", tier: "CORE", priority: "P5" },
+  { symbol: "LINKUSDT", tier: "CORE", priority: "P6" },
+  { symbol: "ZECUSDT", tier: "SATELLITE", priority: "SAT" },
+  { symbol: "1000PEPEUSDT", tier: "SATELLITE", priority: "SAT" },
+];
+
+interface OpenPosition {
+  sleeve?: "CTA" | "WICK";
+  symbol: string;
+  tier: string;
+  direction: string;
+  leverage: number;
+  margin_allocated_usdt: number;
+  est_liq_price: number;
+  opened_at_ms: number;
+  entry: number;
+  qty: number;
+  notional: number;
+  risk_usdt: number;
+  trail_stop: number;
+  legs_filled: number;
+  pending_legs: Array<{ px: number; qty: number; filled: boolean }>;
+}
+
+interface ClosedPaperTrade {
+  trade_id: string;
+  sleeve?: "CTA" | "WICK";
+  symbol: string;
+  direction: string;
+  leverage?: number;
+  legs_filled: number;
+  opened_at_ms: number;
+  closed_at_ms: number;
+  entry: number;
+  exit: number;
+  net_pnl: number;
+  net_r: number;
+  fees: number;
+  funding: number;
+  equity_after: number;
+  exit_reason: string;
+}
+
+interface PaperStatePayload {
+  strategy_version: string;
+  mode: string;
+  initial_equity_usdt: number;
+  equity_usdt: number;
+  open_positions: Record<string, OpenPosition>;
+  closed_count: number;
+  closed_trades?: ClosedPaperTrade[];
+  last_bar_ms_by_symbol: Record<string, number>;
+}
+
+interface CoinDiagnostic {
+  live_price?: number;
+  change_24h_pct?: number;
+  close: number;
+  macro_bias: "BULL" | "BEAR";
+  stoch_rsi_k?: number;
+  stoch_pinned?: boolean;
+  wick_status?: string;
+  dist_to_high_pct: number;
+  dist_to_low_pct: number;
+  live_dist_to_high_pct?: number;
+  live_dist_to_low_pct?: number;
+  vol_ratio: number;
+  va_position: "ABOVE_VAH" | "BELOW_VAL" | "INSIDE_VA";
+  live_va_position?: "ABOVE_VAH" | "BELOW_VAL" | "INSIDE_VA";
+  live_breaking?: boolean;
+  live_status?: string;
+  unrealized_pnl_usdt?: number | null;
+  spot_cvd: number;
+  blocking_reason: string;
+  bar_close_ms: number;
+  price_updated_utc?: string;
+}
+
+interface PaperScanPayload {
+  strategy_version: string;
+  scanned_at_utc: string;
+  macro_regime: string;
+  circuit_breaker_locked: boolean;
+  circuit_breaker_reason: string | null;
+  diagnostics?: Record<string, CoinDiagnostic>;
+  sheets_outbox: {
+    configured: boolean;
+    auth_mode?: string;
+    pending: number;
+    synced: number;
+    failed: number;
+  };
+  errors: string[];
+}
+
+interface MacroPayload {
+  regime: "ALLOW" | "REDUCE" | "HALT";
+  size_multiplier: number;
+  rationale: string;
+  next_event: { name: string; region: string; timestamp_utc: string; hours_until: number } | null;
+  upcoming_events: Array<{ name: string; region: string; timestamp_utc: string; hours_until: number }>;
+}
+
+interface PositioningPayload {
+  updated_at_utc: string;
+  total_open_interest_btc: number;
+  total_open_interest_usd: number;
+  oi_weighted_funding_8h: number;
+  perp_spot_basis_bps: number;
+  coinbase_premium_bps: number;
+  exchanges: Record<string, { status: string }>;
+}
+
+export default function LivePaperDashboardPage() {
+  const [paperState, setPaperState] = useState<PaperStatePayload | null>(null);
+  const [paperScan, setPaperScan] = useState<PaperScanPayload | null>(null);
+  const [macro, setMacro] = useState<MacroPayload | null>(null);
+  const [positioning, setPositioning] = useState<PositioningPayload | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [scanning, setScanning] = useState(false);
+  const [refreshingPos, setRefreshingPos] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const loadOverview = useCallback(async () => {
+    try {
+      const res = await fetch("/api/overview", { cache: "no-store" });
+      const data = await res.json();
+      setPaperState(data.paperState);
+      setPaperScan(data.paperScan);
+      setMacro(data.macro);
+      if (data.positioning) {
+        setPositioning(data.positioning);
+      }
+      setPositioning(data.positioning);
+    } catch {
+      setErrorMsg("Failed to load live PAPER telemetry.");
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadOverview();
+  }, [loadOverview]);
+
+  const handleRunPaperScan = async () => {
+    setScanning(true);
+    setErrorMsg(null);
+    try {
+      const res = await fetch("/api/paper-scan", { method: "POST" });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "PAPER scan failed");
+      setPaperState(data.paperState);
+      setPaperScan(data.paperScan);
+      setMacro(data.macro);
+      if (data.positioning) {
+        setPositioning(data.positioning);
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Scan error");
+    } finally {
+      setScanning(false);
+    }
+  };
+
+  const handleRefreshPositioning = async () => {
+    setRefreshingPos(true);
+    setErrorMsg(null);
+    try {
+      const res = await fetch("/api/positioning", { method: "POST" });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Positioning refresh failed");
+      setPositioning(data.positioning);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Positioning error");
+    } finally {
+      setRefreshingPos(false);
+    }
+  };
+
+  if (loading) {
+    return (
+      <div className="font-mono-tech py-16 text-center text-xs tracking-[0.18em] text-[#5c6370] uppercase">
+        // LOADING LIVE PAPER TELEMETRY...
+      </div>
+    );
+  }
+
+  const equity = paperState?.equity_usdt ?? 10000;
+  const initEq = paperState?.initial_equity_usdt ?? 10000;
+  const netReturnPct = ((equity - initEq) / initEq) * 100;
+  const openList = Object.values(paperState?.open_positions ?? {});
+  const openCta = openList.filter((p) => (p.sleeve ?? "CTA") === "CTA").length;
+  const openWick = openList.filter((p) => p.sleeve === "WICK").length;
+  const allocatedMargin = openList.reduce((acc, p) => acc + (p.margin_allocated_usdt ?? 0), 0);
+  const freeMargin = Math.max(0, equity - allocatedMargin);
+  const closedTrades = paperState?.closed_trades ?? [];
+  const wins = closedTrades.filter((t) => t.net_pnl > 0).length;
+  const winRate = closedTrades.length > 0 ? ((wins / closedTrades.length) * 100).toFixed(1) : "—";
+
+  return (
+    <div className="space-y-8">
+      {/* Header Row */}
+      <div className="flex flex-col justify-between gap-4 border-b border-[#dde1e7] pb-6 lg:flex-row lg:items-end">
+        <div>
+          <div className="font-mono-tech text-[10px] tracking-[0.2em] text-[#5c6370] uppercase">
+            // LIVE PAPER ENGINE · {paperState?.strategy_version ?? "cta-4h-v3.0-pyramid3"} · 4H BAR-CLOSE
+          </div>
+          <h1 className="mt-1 text-3xl tracking-tight text-[#0b0c0f] sm:text-4xl">
+            <span className="font-bold">BTCPERP.OS </span>
+            <span className="font-light">Live Paper Desk</span>
+          </h1>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-3">
+          <TechButton
+            variant="bracket"
+            onClick={handleRefreshPositioning}
+            disabled={refreshingPos}
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${refreshingPos ? "animate-spin" : ""}`} />
+            {refreshingPos ? "SYNCING..." : "REFRESH $0 FEEDS"}
+          </TechButton>
+
+          <TechButton variant="solid" onClick={handleRunPaperScan} disabled={scanning}>
+            <Play className="h-3.5 w-3.5" />
+            {scanning ? "SCANNING 8 COINS..." : "RUN 4H PAPER SCAN"}
+          </TechButton>
+        </div>
+      </div>
+
+      {errorMsg ? (
+        <div className="font-mono-tech border border-rose-300 bg-rose-50 px-4 py-3 text-xs text-rose-700">
+          {errorMsg}
+        </div>
+      ) : null}
+
+      {/* Active Trading Rules & Capital Policy (Immediately Visible) */}
+      <TechBracketBox className="p-4">
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2 border-b border-[#dde1e7] pb-2">
+          <div className="font-mono-tech text-[10px] font-semibold tracking-[0.18em] text-[#0b0c0f] uppercase">
+            // DUAL-ENGINE RULESET · {paperState?.strategy_version ?? "cta-wick-4h-v3.1"}
+          </div>
+          <span className="font-mono-tech text-[10px] text-[#5c6370]">
+            SLEEVE A (BREAKOUT CTA) + SLEEVE B (LIQUIDATION WICK) · LOCKED FOR PAPER SOAK
+          </span>
+        </div>
+        <div className="font-mono-tech grid grid-cols-1 gap-3 text-[11px] sm:grid-cols-2 lg:grid-cols-4">
+          <div className="border border-[#dde1e7] bg-white p-3">
+            <div className="text-[10px] font-semibold tracking-[0.14em] text-cyan-700 uppercase">
+              1. SLEEVE A · 4H BREAKOUT CTA
+            </div>
+            <ul className="mt-1.5 space-y-1 text-[#0b0c0f]">
+              <li>• Donchian-24 + EMA50/150 + Vol &gt;= 1.05x</li>
+              <li>• Outside 7d VAH/VAL + 4H Spot CVD</li>
+              <li>• StochRSI Guard (skip pinned &gt;=95 / &lt;=5)</li>
+            </ul>
+          </div>
+          <div className="border border-[#dde1e7] bg-white p-3">
+            <div className="text-[10px] font-semibold tracking-[0.14em] text-violet-700 uppercase">
+              2. SLEEVE B · 4H LIQ WICK
+            </div>
+            <ul className="mt-1.5 space-y-1 text-[#0b0c0f]">
+              <li>• Trend EMA50/150 + &gt;=50% Rejection Wick</li>
+              <li>• StochRSI Flush (&lt;=25 Long / &gt;=75 Short)</li>
+              <li>• Spot CVD Absorption · 0.5% risk · 2 slots</li>
+            </ul>
+          </div>
+          <div className="border border-[#dde1e7] bg-white p-3">
+            <div className="text-[10px] font-semibold tracking-[0.14em] text-[#0b0c0f] uppercase">
+              3. PYRAMID, TRAIL &amp; CAPS
+            </div>
+            <ul className="mt-1.5 space-y-1 text-[#0b0c0f]">
+              <li>• CTA: 50/30/20 Pyramid · BTC/ETH unlim/wk</li>
+              <li>• Core 1.0% (3 slots) · Sat 0.5% (+1 slot)</li>
+              <li>• Both sleeves: 3.0x ATR Chandelier trail</li>
+            </ul>
+          </div>
+          <div className="border border-[#dde1e7] bg-white p-3">
+            <div className="text-[10px] font-semibold tracking-[0.14em] text-rose-700 uppercase">
+              4. LEVERAGE &amp; KILL-SWITCH
+            </div>
+            <ul className="mt-1.5 space-y-1 text-[#0b0c0f]">
+              <li>• Isolated 5x–20x (liq always &gt; SL)</li>
+              <li>• -3.0% Daily DD or 3 losses → LOCK</li>
+              <li>• FOMC/CPI/NFP/BoJ HALT · Crowd 0.5x</li>
+            </ul>
+          </div>
+        </div>
+      </TechBracketBox>
+
+      {/* Macro Blackout & Google Sheets Outbox */}
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
+        <TechBracketBox className="flex flex-col justify-between gap-3 p-4 sm:flex-row sm:items-center lg:col-span-2">
+          <div className="flex items-start gap-3">
+            {macro?.regime === "HALT" ? (
+              <ShieldAlert className="mt-0.5 h-5 w-5 shrink-0 text-rose-600" />
+            ) : (
+              <ShieldCheck className="mt-0.5 h-5 w-5 shrink-0 text-emerald-600" />
+            )}
+            <div>
+              <div className="font-mono-tech text-[10px] tracking-[0.16em] text-[#5c6370] uppercase">
+                // MACRO CALENDAR BLACKOUT (FOMC · CPI · NFP · PCE · BOJ)
+              </div>
+              <div className="text-sm font-semibold text-[#0b0c0f]">
+                {macro?.rationale ?? "Macro regime active."}
+              </div>
+              {macro?.next_event ? (
+                <div className="font-mono-tech mt-1 text-[11px] text-[#5c6370]">
+                  NEXT TIER-1: {macro.next_event.name} ({macro.next_event.region}) in{" "}
+                  <span className="font-semibold text-[#0b0c0f]">
+                    {macro.next_event.hours_until}h
+                  </span>
+                </div>
+              ) : null}
+            </div>
+          </div>
+          <StatusBadge
+            status={macro?.regime === "ALLOW" ? "PASS" : "HOLD"}
+            label={`${macro?.regime ?? "ALLOW"} · ${macro?.size_multiplier ?? 1}x`}
+          />
+        </TechBracketBox>
+
+        <TechBracketBox className="flex items-center justify-between p-4">
+          <div className="flex items-start gap-3">
+            <Database className="mt-0.5 h-5 w-5 shrink-0 text-cyan-600" />
+            <div>
+              <div className="font-mono-tech text-[10px] tracking-[0.16em] text-[#5c6370] uppercase">
+                // GOOGLE SHEETS OUTBOX
+              </div>
+              <div className="text-sm font-semibold text-[#0b0c0f]">
+                {paperScan?.sheets_outbox?.pending ?? 0} Queued ·{" "}
+                {paperScan?.sheets_outbox?.synced ?? 0} Synced
+              </div>
+              <div className="font-mono-tech mt-0.5 text-[10px] text-[#5c6370]">
+                {paperScan?.sheets_outbox?.configured
+                  ? paperScan?.sheets_outbox?.auth_mode === "webhook"
+                    ? "Webhook Active (Apps Script)"
+                    : "Service Account Active"
+                  : "Local SQLite Queue (Ready)"}
+              </div>
+            </div>
+          </div>
+          <StatusBadge
+            status={paperScan?.sheets_outbox?.configured ? "PASS" : "BASELINE"}
+            label={paperScan?.sheets_outbox?.configured ? "LIVE" : "READY"}
+          />
+        </TechBracketBox>
+      </div>
+
+      {/* 4 Live PAPER KPI Cards */}
+      <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
+        <TechStatCard
+          label="PAPER EQUITY · FREE MARGIN"
+          value={formatUsd(equity)}
+          hint={`Free ${formatUsd(freeMargin)} · Allocated ${formatUsd(allocatedMargin)}`}
+          accent="cyan"
+        />
+        <TechStatCard
+          label="ISOLATED LEVERAGE POLICY"
+          value="5x – 20x"
+          hint="Auto-sized by SL% (liq always beyond SL)"
+          accent="violet"
+        />
+        <TechStatCard
+          label="OPEN POSITIONS"
+          value={`${openList.length} / 6`}
+          hint={`Sleeve A (CTA) ${openCta}/4 · Sleeve B (WICK) ${openWick}/2`}
+        />
+        <TechStatCard
+          label="CLOSED TRADES · KILL-SWITCH"
+          value={`${closedTrades.length} · ${paperScan?.circuit_breaker_locked ? "LOCKED" : "CLEAR"}`}
+          hint={
+            closedTrades.length > 0
+              ? `Win ${winRate}% · Net ${netReturnPct >= 0 ? "+" : ""}${netReturnPct.toFixed(2)}%`
+              : "-3% Daily DD / 3-Loss Cap"
+          }
+        />
+      </div>
+
+      {/* Live Open Positions + Upcoming Macro Events */}
+      <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
+        <TechBracketBox className="p-5 lg:col-span-2">
+          <div className="mb-3 flex items-center justify-between">
+            <div>
+              <div className="font-mono-tech text-[10px] tracking-[0.18em] text-[#5c6370] uppercase">
+                // ACTIVE PAPER POSITIONS (3-LEG PYRAMID 50/30/20 · 3.0x ATR TRAIL)
+              </div>
+              <h3 className="text-base font-bold text-[#0b0c0f]">
+                Open Book ({openList.length})
+              </h3>
+            </div>
+            <Activity className="h-4 w-4 text-cyan-600" />
+          </div>
+
+          {openList.length === 0 ? (
+            <div className="font-mono-tech border border-dashed border-[#dde1e7] bg-white/60 px-4 py-10 text-center text-xs text-[#5c6370]">
+              // NO OPEN PAPER POSITIONS — WATCHING SLEEVE A (4H BREAKOUT) &amp; SLEEVE B (4H LIQ WICK + STOCHRSI)
+            </div>
+          ) : (
+            <div className="space-y-3">
+              {openList.map((pos) => {
+                const liveDiag = paperScan?.diagnostics?.[pos.symbol];
+                const upnl = liveDiag?.unrealized_pnl_usdt;
+                const sleeve = pos.sleeve ?? "CTA";
+                return (
+                <div
+                  key={`${pos.symbol}-${sleeve}`}
+                  className="font-mono-tech flex flex-wrap items-center justify-between gap-3 border border-[#dde1e7] bg-white p-3.5 text-xs"
+                >
+                  <div className="flex items-center gap-2.5">
+                    <span className="text-sm font-bold text-[#0b0c0f]">{pos.symbol}</span>
+                    <span
+                      className={`border px-1.5 py-0.5 text-[10px] font-semibold ${
+                        sleeve === "WICK"
+                          ? "border-violet-300 bg-violet-50 text-violet-800"
+                          : "border-cyan-300 bg-cyan-50 text-cyan-800"
+                      }`}
+                    >
+                      {sleeve}
+                    </span>
+                    <StatusBadge status={pos.direction} />
+                    <span className="border border-cyan-300 bg-cyan-50 px-1.5 py-0.5 text-[10px] font-semibold text-cyan-800">
+                      {pos.leverage}x ISO
+                    </span>
+                    <span className="border border-[#dde1e7] bg-[#f4f5f7] px-1.5 py-0.5 text-[10px] text-[#5c6370]">
+                      {pos.tier} · {sleeve === "WICK" ? "FULL" : `LEG ${pos.legs_filled}/3`}
+                    </span>
+                    {typeof upnl === "number" ? (
+                      <span
+                        className={`border px-1.5 py-0.5 text-[10px] font-semibold ${
+                          upnl >= 0
+                            ? "border-emerald-300 bg-emerald-50 text-emerald-800"
+                            : "border-rose-300 bg-rose-50 text-rose-800"
+                        }`}
+                      >
+                        uPnL {upnl >= 0 ? "+" : ""}
+                        {formatUsd(upnl)}
+                      </span>
+                    ) : null}
+                  </div>
+                  <div className="flex flex-wrap gap-4 text-[11px] text-[#5c6370]">
+                    <span>
+                      MARGIN <strong className="text-[#0b0c0f]">{formatUsd(pos.margin_allocated_usdt)}</strong>
+                    </span>
+                    <span>
+                      ENTRY <strong className="text-[#0b0c0f]">{pos.entry.toFixed(4)}</strong>
+                    </span>
+                    {liveDiag?.live_price ? (
+                      <span>
+                        MARK <strong className="text-[#0b0c0f]">{liveDiag.live_price.toFixed(4)}</strong>
+                      </span>
+                    ) : null}
+                    <span>
+                      TRAIL SL <strong className="text-rose-700">{pos.trail_stop.toFixed(4)}</strong>
+                    </span>
+                    <span>
+                      LIQ <strong className="text-amber-700">{pos.est_liq_price.toFixed(4)}</strong>
+                    </span>
+                    <span>
+                      RISK <strong className="text-[#0b0c0f]">{formatUsd(pos.risk_usdt)}</strong>
+                    </span>
+                  </div>
+                </div>
+                );
+              })}
+            </div>
+          )}
+        </TechBracketBox>
+
+        <TechBracketBox className="p-5">
+          <div className="mb-3 flex items-center justify-between">
+            <div>
+              <div className="font-mono-tech text-[10px] tracking-[0.18em] text-[#5c6370] uppercase">
+                // UPCOMING TIER-1 BLACKOUTS
+              </div>
+              <h3 className="text-base font-bold text-[#0b0c0f]">FOMC · CPI · NFP · BoJ</h3>
+            </div>
+            <CalendarClock className="h-4 w-4 text-violet-600" />
+          </div>
+          <div className="space-y-2">
+            {(macro?.upcoming_events ?? []).map((ev) => (
+              <div
+                key={`${ev.name}-${ev.timestamp_utc}`}
+                className="font-mono-tech border border-[#dde1e7] bg-white px-3 py-2 text-[11px]"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-[#0b0c0f]">{ev.name}</span>
+                  <span className="border border-violet-200 bg-violet-50 px-1.5 py-0.5 text-[9px] text-violet-800">
+                    {ev.region}
+                  </span>
+                </div>
+                <div className="mt-0.5 text-[10px] text-[#5c6370]">
+                  {ev.timestamp_utc.replace("T", " ").replace("Z", " UTC")} · in {ev.hours_until}h
+                </div>
+              </div>
+            ))}
+          </div>
+        </TechBracketBox>
+      </div>
+
+      {/* 8-Coin Live Watchlist */}
+      <section className="space-y-3">
+        <div className="flex flex-wrap items-end justify-between gap-2 border-b border-[#dde1e7] pb-2">
+          <div>
+            <div className="font-mono-tech text-[10px] tracking-[0.18em] text-[#5c6370] uppercase">
+              // PRIORITY WATCHLIST (BTC → ETH TOP PRIORITY · CORE 1x / SATELLITE 0.5x)
+            </div>
+            <h2 className="text-lg font-bold tracking-tight text-[#0b0c0f]">
+              Live 8-Coin Scanner Status
+            </h2>
+          </div>
+          <span className="font-mono-tech text-[11px] text-[#5c6370]">
+            {paperScan?.scanned_at_utc
+              ? `SCANNED ${paperScan.scanned_at_utc.slice(0, 19).replace("T", " ")} UTC`
+              : "NOT SCANNED YET"}
+          </span>
+        </div>
+
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          {WATCHLIST.map((item) => {
+            const openPos =
+              paperState?.open_positions?.[item.symbol] ??
+              paperState?.open_positions?.[`${item.symbol}:WICK`];
+            const diag = paperScan?.diagnostics?.[item.symbol];
+            const lastBar = diag?.bar_close_ms ?? paperState?.last_bar_ms_by_symbol?.[item.symbol];
+            const displayPrice = diag ? (diag.live_price ?? diag.close) : null;
+            const chg24h = diag?.change_24h_pct;
+            const stochK = diag?.stoch_rsi_k;
+            const liveToBreakout = diag
+              ? diag.macro_bias === "BULL"
+                ? (diag.live_dist_to_high_pct ?? diag.dist_to_high_pct) <= 0
+                  ? `ABOVE 4d Hi (+${Math.abs(diag.live_dist_to_high_pct ?? 0).toFixed(2)}%)`
+                  : `+${(diag.live_dist_to_high_pct ?? diag.dist_to_high_pct).toFixed(2)}% to 4d Hi`
+                : (diag.live_dist_to_low_pct ?? diag.dist_to_low_pct) <= 0
+                  ? `BELOW 4d Lo (-${Math.abs(diag.live_dist_to_low_pct ?? 0).toFixed(2)}%)`
+                  : `-${(diag.live_dist_to_low_pct ?? diag.dist_to_low_pct).toFixed(2)}% to 4d Lo`
+              : null;
+            return (
+              <TechBracketBox key={item.symbol} className="p-4">
+                <div className="flex items-center justify-between gap-1">
+                  <span className="font-mono-tech text-xs font-bold text-[#0b0c0f]">
+                    {item.symbol}
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    {typeof chg24h === "number" ? (
+                      <span
+                        className={`font-mono-tech text-[10px] font-semibold ${
+                          chg24h >= 0 ? "text-emerald-700" : "text-rose-700"
+                        }`}
+                      >
+                        {chg24h >= 0 ? "+" : ""}
+                        {chg24h.toFixed(2)}%
+                      </span>
+                    ) : null}
+                    <span
+                      className={`font-mono-tech border px-1.5 py-0.5 text-[9px] uppercase ${
+                        item.tier === "SATELLITE"
+                          ? "border-violet-200 bg-violet-50 text-violet-800"
+                          : "border-[#dde1e7] bg-[#f4f5f7] text-[#5c6370]"
+                      }`}
+                    >
+                      {item.tier === "SATELLITE" ? "SAT 0.5x" : `${item.priority} · 1x`}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="mt-2 flex items-baseline justify-between gap-2">
+                  <span className="font-mono-tech text-base font-bold text-[#0b0c0f]">
+                    {displayPrice !== null
+                      ? `$${displayPrice.toLocaleString("en-US", { maximumFractionDigits: 6 })}`
+                      : "—"}
+                  </span>
+                  <StatusBadge
+                    status={openPos ? openPos.direction : diag?.macro_bias === "BULL" ? "LONG" : "SHORT"}
+                    label={
+                      openPos
+                        ? `${openPos.sleeve ?? "CTA"} ${openPos.direction}`
+                        : `${diag?.macro_bias ?? "—"} · FLAT`
+                    }
+                  />
+                </div>
+
+                {diag ? (
+                  <div className="font-mono-tech mt-2.5 space-y-1 border-t border-[#dde1e7] pt-2 text-[10px] text-[#5c6370]">
+                    <div className="flex justify-between">
+                      <span>LIVE TO 4d</span>
+                      <span
+                        className={`font-semibold ${
+                          diag.live_breaking ? "text-cyan-700" : "text-[#0b0c0f]"
+                        }`}
+                      >
+                        {liveToBreakout}
+                      </span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span>STOCH RSI / WICK</span>
+                      <span
+                        className={
+                          diag.stoch_pinned
+                            ? "font-semibold text-amber-700"
+                            : typeof stochK === "number" && (stochK <= 25 || stochK >= 75)
+                              ? "font-semibold text-violet-700"
+                              : "text-[#0b0c0f]"
+                        }
+                      >
+                        {typeof stochK === "number" ? `${stochK.toFixed(0)}` : "—"} ·{" "}
+                        {diag.wick_status?.startsWith("FLUSH") || diag.wick_status?.startsWith("SPIKE")
+                          ? "ARMED"
+                          : "WAIT"}
+                      </span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span>4H VOL / VP</span>
+                      <span className="text-[#0b0c0f]">
+                        {diag.vol_ratio.toFixed(2)}x · {diag.live_va_position ?? diag.va_position}
+                      </span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span>4H SPOT CVD</span>
+                      <span className={diag.spot_cvd >= 0 ? "text-emerald-700" : "text-rose-700"}>
+                        {diag.spot_cvd >= 0 ? "+" : ""}
+                        {diag.spot_cvd.toFixed(2)}
+                      </span>
+                    </div>
+                    <div
+                      className={`truncate border px-2 py-1 text-[10px] ${
+                        diag.live_breaking
+                          ? "border-cyan-300 bg-cyan-50 text-cyan-900"
+                          : "border-[#dde1e7] bg-white text-[#0b0c0f]"
+                      }`}
+                      title={`${diag.live_status ?? ""} | CTA Gate: ${diag.blocking_reason} | Wick: ${diag.wick_status ?? ""}`}
+                    >
+                      {diag.live_status ?? diag.blocking_reason}
+                    </div>
+                  </div>
+                ) : null}
+
+                <div className="font-mono-tech mt-2 flex items-center justify-between text-[10px] text-[#5c6370]">
+                  <span>{lastBar ? `4H CLOSE: ${formatUtcShort(lastBar)}` : "NOT SCANNED"}</span>
+                  {diag ? (
+                    <span>
+                      ${diag.close.toLocaleString("en-US", { maximumFractionDigits: 5 })}
+                    </span>
+                  ) : null}
+                </div>
+              </TechBracketBox>
+            );
+          })}
+        </div>
+      </section>
+
+      {/* Live $0 Multi-Exchange Positioning Strip */}
+      <section className="space-y-3">
+        <div className="flex items-end justify-between border-b border-[#dde1e7] pb-2">
+          <div>
+            <div className="font-mono-tech text-[10px] tracking-[0.18em] text-[#5c6370] uppercase">
+              // $0 MINI-COINGLASS AGGREGATOR
+            </div>
+            <h2 className="text-lg font-bold tracking-tight text-[#0b0c0f]">
+              Live Cross-Exchange BTC Positioning
+            </h2>
+          </div>
+          <span className="font-mono-tech text-[11px] text-[#5c6370]">
+            {positioning ? `SYNCED ${positioning.updated_at_utc.slice(11, 19)} UTC` : "NOT SYNCED"}
+          </span>
+        </div>
+
+        <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
+          <TechBracketBox className="p-4">
+            <div className="font-mono-tech text-[10px] tracking-[0.14em] text-[#5c6370] uppercase">
+              AGG OPEN INTEREST
+            </div>
+            <div className="mt-1.5 text-xl font-bold">
+              {positioning ? `${positioning.total_open_interest_btc.toLocaleString()} BTC` : "—"}
+            </div>
+            <div className="font-mono-tech mt-0.5 text-[11px] text-[#5c6370]">
+              {positioning ? formatBillions(positioning.total_open_interest_usd) : "Binance+Bybit+OKX"}
+            </div>
+          </TechBracketBox>
+          <TechBracketBox className="p-4">
+            <div className="font-mono-tech text-[10px] tracking-[0.14em] text-[#5c6370] uppercase">
+              OI-WEIGHTED FUNDING (8H)
+            </div>
+            <div className="mt-1.5 text-xl font-bold">
+              {positioning ? `${(positioning.oi_weighted_funding_8h * 100).toFixed(4)}%` : "—"}
+            </div>
+            <div className="font-mono-tech mt-0.5 text-[11px] text-[#5c6370]">
+              Crowding regime 0.5x throttle
+            </div>
+          </TechBracketBox>
+          <TechBracketBox className="p-4">
+            <div className="font-mono-tech text-[10px] tracking-[0.14em] text-[#5c6370] uppercase">
+              PERP–SPOT BASIS
+            </div>
+            <div className="mt-1.5 text-xl font-bold">
+              {positioning ? `${positioning.perp_spot_basis_bps.toFixed(2)} bps` : "—"}
+            </div>
+            <div className="font-mono-tech mt-0.5 text-[11px] text-[#5c6370]">
+              Mark vs Spot Index
+            </div>
+          </TechBracketBox>
+          <TechBracketBox className="p-4">
+            <div className="font-mono-tech text-[10px] tracking-[0.14em] text-[#5c6370] uppercase">
+              COINBASE SPOT PREMIUM
+            </div>
+            <div className="mt-1.5 text-xl font-bold">
+              {positioning ? `${positioning.coinbase_premium_bps.toFixed(2)} bps` : "—"}
+            </div>
+            <div className="font-mono-tech mt-0.5 flex flex-wrap gap-1.5 text-[10px] text-[#5c6370]">
+              {positioning
+                ? Object.entries(positioning.exchanges).map(([k, v]) => (
+                    <span
+                      key={k}
+                      className={v.status === "ok" ? "text-emerald-700" : "text-amber-700"}
+                    >
+                      {k}:{v.status}
+                    </span>
+                  ))
+                : null}
+            </div>
+          </TechBracketBox>
+        </div>
+      </section>
+
+      {/* Live Closed PAPER Trades Ledger */}
+      <section className="space-y-3">
+        <div className="flex items-end justify-between border-b border-[#dde1e7] pb-2">
+          <div>
+            <div className="font-mono-tech text-[10px] tracking-[0.18em] text-[#5c6370] uppercase">
+              // LIVE PAPER EXECUTION LEDGER (NO BACKTEST DATA)
+            </div>
+            <h2 className="text-lg font-bold tracking-tight text-[#0b0c0f]">
+              Closed Paper Trades ({closedTrades.length})
+            </h2>
+          </div>
+        </div>
+
+        <TechBracketBox className="overflow-x-auto">
+          <table className="w-full text-left text-xs">
+            <thead className="font-mono-tech border-b border-[#dde1e7] bg-[#f4f5f7] text-[10px] tracking-[0.14em] text-[#5c6370] uppercase">
+              <tr>
+                <th className="px-3 py-3">ID</th>
+                <th className="px-3 py-3">Symbol</th>
+                <th className="px-3 py-3">Opened (UTC)</th>
+                <th className="px-3 py-3">Dir</th>
+                <th className="px-3 py-3">Lev</th>
+                <th className="px-3 py-3">Legs</th>
+                <th className="px-3 py-3">Entry → Exit</th>
+                <th className="px-3 py-3">Fees / Fund</th>
+                <th className="px-3 py-3">Net PnL / R</th>
+                <th className="px-3 py-3">Equity</th>
+              </tr>
+            </thead>
+            <tbody className="font-mono-tech divide-y divide-[#dde1e7]">
+              {closedTrades.length === 0 ? (
+                <tr>
+                  <td colSpan={10} className="px-4 py-10 text-center text-[#5c6370]">
+                    No closed PAPER trades yet. Click RUN 4H PAPER SCAN or leave run-paper-daemon.ps1 running.
+                  </td>
+                </tr>
+              ) : (
+                [...closedTrades].reverse().map((t) => (
+                  <tr key={t.trade_id} className="hover:bg-white">
+                    <td className="px-3 py-2.5 font-semibold text-[#0b0c0f]">{t.trade_id}</td>
+                    <td className="px-3 py-2.5 font-bold text-[#0b0c0f]">
+                      {t.symbol}{" "}
+                      <span className="text-[10px] font-normal text-[#5c6370]">
+                        [{t.sleeve ?? "CTA"}]
+                      </span>
+                    </td>
+                    <td className="px-3 py-2.5 text-[#5c6370]">{formatUtcShort(t.opened_at_ms)}</td>
+                    <td className="px-3 py-2.5">
+                      <StatusBadge status={t.direction} />
+                    </td>
+                    <td className="px-3 py-2.5 font-semibold text-cyan-800">{t.leverage ?? 5}x</td>
+                    <td className="px-3 py-2.5">{t.legs_filled}/3</td>
+                    <td className="px-3 py-2.5">
+                      {t.entry} → {t.exit}
+                    </td>
+                    <td className="px-3 py-2.5 text-[#5c6370]">
+                      -{formatUsd(t.fees)} / {t.funding >= 0 ? "+" : ""}
+                      {formatUsd(t.funding)}
+                    </td>
+                    <td
+                      className={`px-3 py-2.5 font-semibold ${
+                        t.net_pnl >= 0 ? "text-emerald-700" : "text-rose-700"
+                      }`}
+                    >
+                      {formatUsd(t.net_pnl)} ({t.net_r >= 0 ? "+" : ""}
+                      {t.net_r}R)
+                    </td>
+                    <td className="px-3 py-2.5">{formatUsd(t.equity_after)}</td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </TechBracketBox>
+      </section>
+
+      <div className="font-mono-tech flex items-center justify-between border-t border-[#dde1e7] pt-4 text-[11px] text-[#5c6370]">
+        <span>BTCPERP.OS // LIVE PAPER DESK · DUAL-ENGINE cta-wick-4h-v3.1</span>
+        <span>LOCALHOST · PORT 3001</span>
+      </div>
+    </div>
+  );
+}

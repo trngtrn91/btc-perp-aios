@@ -1,0 +1,13 @@
+[project]
+name = "btc-perp-aios"
+version = "0.1.0"
+description = "Deterministic BTCUSDT Perpetual Futures quant engine, zero-lookahead backtester, and $0 multi-exchange positioning aggregator."
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0.0"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
