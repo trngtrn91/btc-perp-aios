@@ -1,226 +1,300 @@
-# BTCPERP.OS v3.1 — Phase C Statistical & Quantitative Audit Report
+# BTCPERP.OS v3.1 (`cta-wick-4h-v3.1`) — Comprehensive Quantitative Stress & Holdout Report
 
-> **Audit Branch:** `audit/v3.1-hygiene` · **Baseline Tag:** `v3.1` (`3fdf035`) · **Ruleset Status:** `cta-wick-4h-v3.1` **FROZEN**  
-> **Dataset:** `binance-4h-8coin-365d` (`sha256: 61be4c88...c3acdf`) · **Exact Window:** `2025-11-19T12:00Z` to `2026-11-27T12:00Z` (`373.00d` = `193.17d` IS + `179.83d` OOS)  
-> **Artifacts:** [trade_ledger.csv](trade_ledger.csv) (`285` trades) · [daily_pnl_series.csv](daily_pnl_series.csv) (`374` days) · [phase_c_results.json](phase_c_results.json) · [run_phase_c.py](run_phase_c.py)
-
----
-
-## Executive Summary & Statistical Verdict
-
-**Statistical Verdict: INSUFFICIENT EVIDENCE OF A ROBUST, STANDALONE EDGE — HIGH CONCENTRATION & SELECTION-BIAS RISK.**
-
-While `cta-wick-4h-v3.1` reproduces `+41.44%` net return (`PF 1.664`, `285` trades) deterministically (`100%` parity verified between `engine/backtest/basket_4h.py` and `analysis/sim_harness.py`), quantitative decomposition reveals that the headline edge is **statistically fragile** and driven overwhelmingly by a single 4-week ETH-led expansion regime (`Aug 2026`):
-
-1. **Trade-Level Edge Is Thin (`t = 1.69` naive):** Mean trade R is `+0.1814R` (`SE = 0.1071R`) across `285` trades, and trades are **cross-sectionally dependent** (mean `1.83` same-direction positions, max `7`). Deflating the annualized Sharpe (`1.20`, daily skew `+6.39`, kurtosis `66.45`) for `N = 15–30` independent looks yields **Deflated Sharpe Ratio (DSR) = `24.7%` (`N=15`) down to `14.6%` (`N=30`)** — well below statistical significance.
-2. **Extreme Outlier Concentration:** **5 trades (`4 ETHUSDT + 1 SOLUSDT`) account for `92.75%` of total net profit** (`$3,843.81` of `$4,144.48`). Removing those 5 trades drops Full-year return to **`+2.98%` (`PF 1.048`)**. Removing the top 10% (`29` trades) collapses the remaining `256` trades to **`-35.03%` (`PF 0.245`)**. One coin (`ETHUSDT`) generated `+$2,740.17` (`66.1%` of all net PnL); `1000PEPEUSDT` lost `-$336.14` (`PF 0.404`).
-3. **True Mark-to-Market Drawdown Exceeds Soak Threshold:** Closed-trade realized Max DD is `10.26%`, but true 4H mark-to-market Max DD is **`16.32%`** with a **`119.7`-day** recovery period. Across 10,000 moving-block bootstrap resamples (`7d / 14d / 28d` contiguous blocks), median MTM Max DD is **`16.6%–16.9%`** (`95th pct = 27.0%–28.4%`, `99th pct = 31.5%–34.1%`), **`P(Daily PF < 1.0) = 13.4%–14.7%`**, **`P(Losing Year) = 15.2%–16.6%`**, and **`P(Max DD >= 12% PRD soak limit) = 87.0%–91.3%`**.
-4. **OOS Contamination & Overfitting (`PBO = 44.3%`):** Historical OOS (`+46.58%`) was used to select features across `>= 17` documented experiments and is no longer an untouched holdout. Combinatorially Symmetric Cross-Validation (`CSCV`, `K=10` variants, `S=8` blocks, `70` splits) yields **`PBO = 44.29%`**.
-5. **Trend Regime vs. Gate Alpha:** A naive `Donchian-24 + EMA50/150` baseline (zero Vol/CVD/VP/StochRSI gates, zero WICK, zero pyramid) produces `+20.65%` (`PF 1.268`, `-10.24%` IS / `+34.69%` OOS), proving the underlying IS-to-OOS performance swing is dominated by market regime while the extra v3.1 gates/WICK/pyramid added `+20.79pp` on this specific 373d sample.
+> **Audit Branch:** `audit/v3.1-hygiene` · **Ruleset:** `cta-wick-4h-v3.1` (**FROZEN**, zero engine edits) · **365d Parity Verified:** `True` · **Holdout Trial:** `#32` (`binance-4h-8coin-2023-2025-holdout`)
+> **Artifacts:** [trade_ledger.csv](trade_ledger.csv) (`285` trades) · [daily_pnl_series.csv](daily_pnl_series.csv) · [holdout_2023_2025_ledger.csv](holdout_2023_2025_ledger.csv) (`794` trades) · [stress_suite_results.json](stress_suite_results.json)
 
 ---
 
-## C1. Exact Formula Definitions & Performance Recalculation
+## 1-Page Go / No-Go Executive Summary
 
-### Explicit Formula Definitions
-- **Window & Annualization:** Exact span `D = (end_ms - start_ms) / 86,400,000` (`IS = 193.17d`, `OOS = 179.83d`, `FULL = 373.00d`), `ann_factor = 365.0 / D`.
-- **Net Return & CAGR:** `Net% = (Equity_end / Equity_start - 1) * 100`; `CAGR% = ((Equity_end / Equity_start)^(365 / D) - 1) * 100`.
-- **Profit Factor (Trade-Level):** `PF = sum(net_pnl_i for net_pnl_i > 0) / abs(sum(net_pnl_i for net_pnl_i <= 0))`.
-- **Daily MTM Profit Factor:** `Daily_MTM_PF = sum(mtm_pnl_d > 0) / abs(sum(mtm_pnl_d < 0))`.
-- **Trade-Level Expectancy (Actual R):** `E[R] = (1/N) * sum(net_r_exact_i)`, where `net_r_exact_i = net_pnl_i / actual_risk_usdt_i` (using each trade's actual `risk_usdt`, not an assumed average risk %). Average actual risk was `0.686%` of entry equity; sum of `net_r_exact` = `+51.69R`.
-- **Naive t-stat:** `t = E[R] / (SD(R) / sqrt(N))` (assumes independence; effective `N_eff` is smaller due to simultaneous crypto positions).
-- **Drawdown & Recovery:** `DD(t) = (max_{s<=t} Equity(s) - Equity(t)) / max_{s<=t} Equity(s) * 100`. Computed separately on closed-trade realized equity (`Realized DD`) and 4H mark-to-market equity (`MTM DD`, marking open positions to `close[t]` net of accrued fees and funding). Recovery duration is the longest elapsed time from a peak to its subsequent new high.
-- **Calmar:** Contrasts `Calmar_raw = Net% / MaxDD_realized` (used in `basket_4h.py`) with `Calmar_ann_realized = CAGR% / MaxDD_realized` and `Calmar_ann_MTM = CAGR% / MaxDD_mtm`.
-- **Volatility, Sharpe & Sortino:** Computed on `374` daily UTC MTM returns `r_d`: `Ann_Vol% = SD(r_d) * sqrt(365) * 100`; `Sharpe = (mean(r_d) / SD(r_d)) * sqrt(365)`; `Sortino = (mean(r_d) / sqrt(mean(min(0, r_d)^2))) * sqrt(365)` (`Rf = 0`).
+### Final Verdict: **NO-GO FOR LIVE CAPITAL — CONDITIONAL PAPER / REMEDIATION ONLY**
 
-### Portfolio Performance (`IS` vs `OOS` vs `FULL`)
+| Audit Pillar | Status | Key Quantitative Evidence |
+|---|---|---|
+| **1. 365d Baseline & Bootstrap (10,000x)** | **FRAGILE** | 373d Net `+41.44%` (`PF 1.66`, `MTM DD 16.32%`). 7d-block bootstrap PF 95% CI `[0.75, 2.23]`, `P(PF<1)=14.7%`, Max DD p95/p99 `28.4% / 34.1%`; 52w cluster PF 95% CI `[0.70, 3.02]`. |
+| **2. Outlier Concentration & Jackknife** | **FAIL** | Best 5 trades (`4 ETH + 1 SOL`) = `92.8%` of net profit; without them Full Net drops to `+2.98%` (`PF 1.05`). Dropping `ETHUSDT` cuts Full Net to `+16.02%` (`PF 1.30`). |
+| **3. Universe-Selection Bias (Tier-2)** | **WARN** | Actual `ZEC+1000PEPE` Full Net `+41.44%` vs `Core-Only` `+39.25%`, `AVAX+DOGE` `+33.59%`, `AVAX+HYPE` `+34.99%`, `DOGE+HYPE` `+38.34%`. |
+| **4. Execution Latency (+5m Cron & Open)** | **PASS** | `close_t`: `+41.44%` (`PF 1.66`) -> `+5m`: `+38.20%` (`PF 1.61`, drift `+0.71 bps`) -> `next_bar_open`: `+41.47%` (`PF 1.66`, drift `-0.01 bps`). |
+| **5. Asymmetric Slippage & Break-Even** | **PASS** | Break-even 1-way sym: `A+B = 51.3 bps`, `CTA = 65.9 bps`, `WICK = 20.6 bps`. Stop-only BE (@3bps entry): `A+B = 89.0 bps`, `WICK = 51.2 bps`. |
+| **6. Portfolio Heat & Risk Realism** | **WARN** | Net same-dir initial heat p95/max = `3.89% / 4.97%` (max stressed `12.18%`). A `3.5%` same-dir cap yields `+33.64%` (`PF 1.57`, `MTM DD 15.83%`, blocked `65` entries). |
+| **7. Untouched Holdout (2023-01 to 2025-11)** | **PASS** | Trial #32 (`1065.0d`, `N=794`): Net `+125.14%` (`CAGR +32.07%`), `PF 1.52`, `Realized DD 11.28%`, `MTM DD 12.96%`, `E[R] +0.118R`; strictly non-overlapping (`2023-01..2025-11-19`): `+120.01%` (`PF 1.48`). |
 
-| Metric | IS (`193.17d`) | OOS (`179.83d`) | FULL (`373.00d`) |
-|---|---:|---:|---:|
-| **Trades (`N`)** | `154` | `131` | `285` |
-| **Net Return (%)** | `-3.51%` | `+46.58%` | `+41.44%` |
-| **CAGR (%)** | `-6.52%` | `+117.32%` | `+40.40%` |
-| **Trade Profit Factor** | `0.892` | `2.502` | `1.664` |
-| **Daily MTM Profit Factor** | `0.929` | `1.684` | `1.360` |
-| **Win Rate (%)** | `18.83%` | `32.82%` | `25.26%` |
-| **Expectancy (Actual `E[R]`)** | `-0.0179R` | `+0.4157R` | **`+0.1814R`** |
-| **SE(R) / Naive t-stat** | `0.1161R` / `-0.15` | `0.1872R` / `+2.22` | `0.1071R` / `+1.69` |
-| **Avg Win R / Avg Loss R** | `+1.8786R` / `-0.4579R` | `+2.1446R` / `-0.4291R` | `+2.0375R` / `-0.4460R` |
-| **Median Trade R** | `-0.2933R` | `-0.2562R` | `-0.2728R` |
-| **Max Consecutive Losses** | `16` | `11` | `16` |
-| **Max DD (Realized Trade Close)** | `10.26%` | `8.01%` | `10.26%` |
-| **Max DD (4H Mark-to-Market)** | **`12.77%`** | **`16.32%`** | **`16.32%`** |
-| **Max Recovery (Realized / MTM)** | `113.5d` / `114.7d` | `61.0d` / `97.3d` | `121.2d` / **`119.7d`** |
-| **Annualized Daily Vol (%)** | `19.25%` | `41.89%` | `32.32%` |
-| **Sharpe / Sortino (Ann.)** | `-0.25` / `-0.45` | `+2.04` / `+6.11` | **`+1.20` / `+3.11`** |
-| **Calmar (Raw in `basket_4h.py`)** | `-0.34` | `5.81` | `4.04` |
-| **Calmar (Ann. CAGR / Realized DD)** | `-0.64` | `14.64` | `3.94` |
-| **Calmar (Ann. CAGR / MTM DD)** | `-0.51` | `7.19` | **`2.48`** |
-| **Total Fees / Net Funding** | `$184.24` / `-$10.62` | `$242.41` / `-$44.90` | `$418.22` / `-$53.92` |
+### What Survives vs. What Breaks
+- **What Survives:** Execution latency at `+5m` cron (`+38.20%`, `PF 1.61`) and `next_bar_open` (`+41.47%`, `PF 1.66`) preserves the signal. Combined break-even one-way slippage (`51.3 bps` symmetric; `89.0 bps` stop-only at `3 bps` entry) leaves clear margin over Core `3/5 bps` friction (`+37.92%`). In the **untouched 2023–2025 multi-year holdout** (`1065.0d`, `794` trades), the frozen system produced **`+125.14%`** (`CAGR +32.07%`, `PF 1.52`, `MTM DD 12.96%`; strictly non-overlapping `2023-01..2025-11-19`: `+120.01%`, `PF 1.48`).
+- **What Breaks / Requires Remediation Before Live Capital:** (1) **Extreme outlier & asset concentration** on the 365d sample (`5` trades = `92.8%` of net profit; dropping `ETHUSDT` cuts Full Net to `+16.02%`); (2) **Sleeve B (`WICK`) fails standalone validation on the 2023–2025 holdout** (`279` trades, `PF 0.97`, `$-362.72`, `E[R] -0.001R`) while **Sleeve A (`CTA`) carries the entire multi-year edge** (`515` trades, `PF 1.98`, `$+12877.02`, `t = +3.38`), and `WICK` also has thinner friction tolerance (`20.6 bps` sym BE vs CTA `65.9 bps`) and `ZEC` lost `-$602.54` (`PF 0.72`) in 2023–2025; (3) **Drawdown & heat budget breach:** true 4H MTM Max DD is `16.32%` (bootstrap p95 `28.4%`, `P(DD>=12%) = 87.0%`), exceeding the PRD `<12%` soak expectation, while net same-direction initial heat reaches `4.97%`; (4) **Confirmed `A-01` (`1.56R` pyramid stop), `A-03` (backtest-vs-paper CB/funding parity), and `A-07` (atomic persistence)** bugs in `engine/` must be remediated and verified in a clean PAPER soak.
 
-### Per-Sleeve Breakdown (IS / OOS / FULL)
+### Final Readiness Assessment Matrix (Audit Plan §10E)
 
-| Sleeve & Window | Trades | Win % | PF | Net PnL | `E[R]` (`t-stat`) | Avg Win R / Loss R | Median R | Max Consec Loss |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **CTA — IS** | `93` | `16.13%` | `0.815` | `-$345.00` | `+0.0091R` (`+0.09`) | `+1.4825R` / `-0.2742R` | `-0.2157R` | `20` |
-| **CTA — OOS** | `85` | `27.06%` | `2.801` | `+$3,604.48` | `+0.4156R` (`+1.98`) | `+2.3410R` / `-0.2987R` | `-0.2562R` | `21` |
-| **CTA — FULL** | `178` | `21.35%` | `1.826` | `+$3,133.14` | `+0.2032R` (`+1.79`) | `+2.0021R` / `-0.2850R` | `-0.2297R` | `21` |
-| **WICK — IS** | `61` | `22.95%` | `0.996` | `-$5.51` | `-0.0592R` (`-0.23`) | `+2.3030R` / `-0.7628R` | `-0.8055R` | `13` |
-| **WICK — OOS** | `46` | `43.48%` | `1.958` | `+$1,053.79` | `+0.4158R` (`+1.13`) | `+1.9188R` / `-0.7403R` | `-0.2566R` | `5` |
-| **WICK — FULL** | `107` | `31.78%` | `1.413` | `+$1,011.34` | `+0.1450R` (`+0.68`) | `+2.0770R` / `-0.7548R` | `-0.5065R` | `13` |
-
-### Per-Symbol Breakdown (`FULL 373d`)
-
-| Symbol | Tier | Trades | Win % | PF | Net PnL | `E[R]` (`t-stat`) | Max Consec Loss |
-|---|---|---:|---:|---:|---:|---:|---:|
-| `ETHUSDT` | Priority Major | `45` | `26.67%` | `3.628` | **`+$2,740.17`** | `+0.8421R` (`+1.54`) | `8` |
-| `SOLUSDT` | Core Alt | `31` | `38.71%` | `2.103` | `+$746.69` | `+0.3287R` (`+1.34`) | `6` |
-| `ZECUSDT` | Satellite | `32` | `28.12%` | `2.153` | `+$472.02` | `+0.2236R` (`+0.85`) | `7` |
-| `BTCUSDT` | Priority Major | `45` | `24.44%` | `1.352` | `+$416.93` | `+0.0710R` (`+0.40`) | `11` |
-| `LINKUSDT` | Core Alt | `24` | `25.00%` | `1.185` | `+$125.87` | `-0.0016R` (`-0.01`) | `8` |
-| `XRPUSDT` | Core Alt | `37` | `24.32%` | `1.004` | `+$3.70` | `+0.0031R` (`+0.02`) | `7` |
-| `BNBUSDT` | Core Alt | `32` | `21.88%` | `0.968` | `-$24.74` | `+0.0762R` (`+0.38`) | `10` |
-| `1000PEPEUSDT` | Satellite | `39` | `15.38%` | `0.404` | **`-$336.14`** | `-0.2372R` (`-1.86`) | `10` |
-
-### Monthly PnL (`FULL 373d`, Realized & MTM)
-
-| Month | Trades | Win % | Realized PnL | MTM PnL | MTM Return % |
-|---|---:|---:|---:|---:|---:|
-| `2025-11` | `8` | `25.0%` | `-$37.83` | `-$39.52` | `-0.40%` |
-| `2025-12` | `25` | `16.0%` | `-$312.72` | `-$324.30` | `-3.26%` |
-| `2026-01` | `25` | `4.0%` | `-$671.52` | `-$126.34` | `-1.31%` |
-| `2026-02` | `23` | `39.1%` | `+$1,312.77` | `+$776.93` | `+8.17%` |
-| `2026-03` | `24` | `4.2%` | `-$529.11` | `-$525.18` | `-5.11%` |
-| `2026-04` | `20` | `35.0%` | `+$54.01` | `+$43.63` | `+0.45%` |
-| `2026-05` | `29` | `17.2%` | `-$166.11` | `-$155.74` | `-1.59%` |
-| `2026-06` | `19` | `68.4%` | `+$1,289.23` | `+$1,277.08` | `+13.23%` |
-| `2026-07` | `23` | `17.4%` | `-$362.74` | `-$183.69` | `-1.68%` |
-| `2026-08` | `26` | `38.5%` | **`+$3,691.95`** | **`+$3,519.94`** | **`+32.77%`** |
-| `2026-09` | `21` | `28.6%` | `-$159.37` | `-$154.27` | `-1.08%` |
-| `2026-10` | `19` | `10.5%` | `-$734.68` | `-$577.89` | `-4.10%` |
-| `2026-11` | `23` | `34.8%` | `+$770.61` | `+$613.82` | `+4.54%` |
+| Question | Status | Evidence |
+|---|---|---|
+| Reproducible historical results? | **PASS** | `engine/backtest/basket_4h.py` == `analysis/sim_harness.py` (`100%` exact parity on both 365d [`285` trades, `14144.48`] and 2023–2025 holdout [`794` trades, `22514.00`]); `code_hash` + Registry v2 enforced. |
+| No-lookahead and causal alignment? | **PASS** | Indicators (`EMA50/150`, `ATR14`, `StochRSI`, `7d VP`, `Spot CVD`, `funding_z`) verified causal in `test_no_lookahead.py` & Phase A/B audit. |
+| Realistic fill assumptions? | **NEEDS INVESTIGATION** | Strategy survives `+5m` latency (`PF 1.61`) and Core `3/5 bps` slip, but `basket_4h.py` / `paper_loop.py` still assume `close_t`, `1.5 bps` flat slip, `0 bps` pyramid add slip, and no open-gap stop fills (`8` gap stops on 365d). |
+| Correct pyramid risk? | **FAIL** | Confirmed `A-01` bug: 50/30/20 adds do not move `trail_stop` to breakeven (`1.56R` gross theoretical risk). Offline BE-on-add remediation (`cta_move_sl_to_be_on_add`) changes 365d Net to `+3.29%` (`PF 1.06`). |
+| Correct aggregate portfolio risk? | **FAIL** | Up to `7` concurrent slots (`5.5%` theoretical / `4.97%` observed same-dir initial heat); `88.4%` (`14d` bootstrap) prob of breaching PRD `12%` DD; `basket_4h.py` omits `CircuitBreaker`. |
+| Funding and fee accuracy? | **NEEDS INVESTIGATION** | `0.10%` RT taker fee + exact 8h Binance funding in backtest, but `paper_loop.py` fetches `15d` funding for a `90`-point (`30d`) z-score (`A-03`) and funding cashflows pushed 3 WICK stops beyond `-1.0R`. |
+| Correct exchange position behavior? | **NEEDS INVESTIGATION** | `basket_4h.py` / `paper_loop.py` allow simultaneous `sym` (`CTA`) + `sym:WICK` (`WICK`) virtual positions (`A-06`/`G1`), which collide in Binance One-Way Mode without Phase G position-ownership unification. |
+| Reliable state recovery? | **FAIL** | Confirmed `A-07` & `A-03`: non-atomic `paper_state.json` write, no missed-bar catchup in `paper_loop.py`, SQLite does not own live paper positions yet. |
+| PAPER signal parity? | **FAIL** | Confirmed `A-03` divergence across `CircuitBreaker` (`cb_locked` checked once before loop), `15d` vs `30d` funding window, `now_utc` vs bar-close ISO week, and interleaved vs batch exits. |
+| Statistical edge supported? | **NEEDS INVESTIGATION** | Untouched 2023–2025 holdout is positive (`+125.14%`, `CAGR +32.07%`, `PF 1.52`), supporting trend-following viability; however 365d sample shows `DSR 14.6%–24.7%`, `PBO 44.3%`, `92.8%` 5-trade profit concentration, and thin `WICK` edge. |
+| Ready for micro-LIVE consideration? | **FAIL** | **NO-GO.** Remediate `A-01`/`A-03`/`A-07`/Phase G One-Way ownership, apply `3.5%` same-dir heat cap, and complete a parity-verified clean PAPER soak first. |
 
 ---
 
-## C2. Statistical Dependence & Block-Bootstrap (`10,000` Resamples)
+## Phase C — 365d Baseline Recalculation, Block Bootstrap, Concentration & Jackknife
 
-Because simultaneous positions across correlated coins violate i.i.d. trade assumptions, we constructed the portfolio-level daily MTM return series (`374` UTC days, preserving cross-sectional co-movement) and ran `10,000` moving-block bootstrap resamples (`seed=42`) reconstructing `365`-day equity curves across **1-week (`7d`)**, **2-week (`14d`)**, and **4-week (`28d`)** contiguous blocks, plus a `52`-week trade-cluster bootstrap (`54` source ISO weeks):
+### C1. Portfolio, Sleeve & Symbol Summary (`373.00d` = `193.17d` IS + `179.83d` OOS)
 
-| Bootstrap Method | PF 90% CI | PF 95% CI | `P(PF < 1.0)` | Return 95% CI | `P(Return < 0)` | Max DD `p50 / p95 / p99` | `P(DD >= 12%)` | `P(DD >= 20%)` |
-|---|---|---|---:|---|---:|---|---:|---:|
-| **Daily MTM `7d` blocks** | `[0.835, 2.088]` | `[0.753, 2.233]` | **`14.71%`** | `[-21.83%, +211.07%]` | **`16.60%`** | `16.93% / 28.37% / 34.10%` | **`87.02%`** | `30.68%` |
-| **Daily MTM `14d` blocks** | `[0.851, 2.041]` | `[0.770, 2.180]` | **`13.40%`** | `[-19.55%, +210.45%]` | **`15.30%`** | `16.62% / 27.00% / 31.63%` | **`88.37%`** | `27.51%` |
-| **Daily MTM `28d` blocks** | `[0.849, 1.992]` | `[0.775, 2.112]` | **`13.55%`** | `[-19.04%, +192.38%]` | **`15.16%`** | `16.89% / 26.95% / 31.48%` | **`91.34%`** | `28.18%` |
-| **Weekly Trade-Cluster (`52w`)** | `[0.805, 2.768]` | `[0.687, 2.990]` | **`12.06%`** | `[-17.01%, +161.61%]` | **`12.84%`** | *(realized trade clusters)* | — | — |
+| Slice | Trades | Win % | Net Return | CAGR | Trade PF | Daily MTM PF | Realized DD | MTM DD | Ann. Calmar (MTM) | `E[R]` (`t-stat`) | Ann. Sharpe |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **IS** (`193.17d`) | 154 | 18.8% | -3.51% | -6.52% | 0.892 | 0.929 | 10.26% | 12.77% | -0.51 | `-0.0179R` (`-0.15`) | -0.25 |
+| **OOS** (`179.83d`) | 131 | 32.8% | +46.58% | +117.32% | 2.502 | 1.684 | 8.01% | 16.32% | 7.19 | `+0.4157R` (`+2.22`) | +2.04 |
+| **FULL** (`373.0d`) | 285 | 25.3% | +41.44% | +40.40% | 1.664 | 1.360 | 10.26% | 16.32% | 2.48 | `+0.1814R` (`+1.69`) | +1.20 |
 
-- **Additional DD Breach Probabilities (`7d / 14d / 28d`):** `P(DD >= 10%) = 96.1% / 97.4% / 98.5%`; `P(DD >= 15%) = 65.0% / 64.3% / 66.9%`; `P(DD >= 25%) = 11.3% / 8.7% / 8.7%`.
-- **Bootstrap Limitations:** The source dataset is a single `373`-day sample (`~53` non-overlapping weeks / `~13` 4-week blocks), which contains only one major expansion cluster (`Aug 2026`). Bootstrap cannot generate market regimes (e.g., prolonged 2022-style bear chop or flash-crash gaps) absent from `2025-11..2026-11`, and overlapping block sampling understates uncertainty in tail-event frequency. Even so, an `~87%–91%` probability of breaching the PRD's `<12%` drawdown threshold proves that a `<12%` live DD expectation is unrealistic without heat caps or reduced risk.
+### C2. 10,000x Cross-Asset Block Bootstrap (Daily MTM Blocks & 52-Week Trade Clusters)
 
----
+| Method (`10,000` resamples) | PF 90% CI | PF 95% CI | `P(PF < 1.0)` | Return 95% CI | `P(Ret < 0)` | Max DD `p50 / p95 / p99` | `P(DD >= 12%)` |
+|---|---|---|---:|---|---:|---|---:|
+| **Daily MTM `7d` (1w)** | `[0.835, 2.088]` | `[0.753, 2.233]` | 14.71% | `[-21.8%, +211.1%]` | 16.60% | `16.93% / 28.37% / 34.10%` | 87.02% |
+| **Daily MTM `14d` (2w)** | `[0.851, 2.041]` | `[0.770, 2.180]` | 13.40% | `[-19.6%, +210.4%]` | 15.30% | `16.62% / 27.00% / 31.63%` | 88.37% |
+| **Daily MTM `28d` (4w)** | `[0.849, 1.992]` | `[0.775, 2.112]` | 13.55% | `[-19.0%, +192.4%]` | 15.16% | `16.89% / 26.95% / 31.48%` | 91.34% |
+| **Weekly Trade-Cluster (`52w`)** | `[0.817, 2.763]` | `[0.701, 3.020]` | 11.12% | `[-16.5%, +163.3%]` | 12.02% | `12.81% / 23.41% / 29.02%` *(realized)* | — |
 
-## C3. Concentration, Direction Stacking, Correlation & Exposure
+### C3. Top-Trade Removal & Leave-One-Coin-Out Jackknife
 
-### Top-Trade & OOS-Week Concentration
-| Slice Removed | Trades Removed | Share of Net Profit | Share of Gross Profit | Remaining Net Return (Additive / Compounded) | Remaining PF |
-|---|---|---:|---:|---:|---:|
-| **Best 1 Trade** (`b4h_0218` ETH CTA, `+$1,543`, `+14.35R`) | `1` | **`37.23%`** | `14.85%` | `+26.01%` / `+25.94%` | `1.417` |
-| **Best 3 Trades** (`b4h_0218`, `b4h_0217`, `b4h_0064` — all `ETHUSDT`) | `3` | **`70.09%`** | `27.96%` | `+12.40%` / `+11.33%` | `1.199` |
-| **Best 5 Trades** (`4 ETHUSDT + 1 SOLUSDT`) | `5` | **`92.75%`** | `37.00%` | `+3.01%` / **`+2.98%`** | **`1.048`** |
-| **Top 10% Trades** | `29` | **`213.72%`** | `85.26%` | `-47.13%` / **`-35.03%`** | **`0.245`** |
+| Removal / Jackknife Scenario | Trades | IS Net (PF) | OOS Net (PF) | FULL Net | FULL PF | MTM DD | Ann. Calmar | Delta vs Base |
+|---|---:|---|---|---|---|---:|---:|---:|
+| **Remove Best 1 Trade** *(post-hoc)* | 284 | — | — | +25.94% | 1.417 | — | — | -15.50% |
+| **Remove Best 3 Trades** *(post-hoc)* | 282 | — | — | +11.33% | 1.199 | — | — | -30.11% |
+| **Remove Best 5 Trades** *(post-hoc)* | 280 | — | — | +2.98% | 1.048 | — | — | -38.46% |
+| **Remove Top 10% (29 Trades)** *(post-hoc)* | 256 | — | — | -35.03% | 0.245 | — | — | -76.47% |
+| **Drop `BTCUSDT`** | 259 | -3.42% (0.88) | +40.19% (2.56) | +35.40% | 1.66 | 14.75% | 2.34 | -6.04% |
+| **Drop `ETHUSDT`** | 260 | -3.78% (0.86) | +20.57% (1.77) | +16.02% | 1.30 | 14.41% | 1.09 | -25.42% |
+| **Drop `SOLUSDT`** | 267 | -1.19% (0.96) | +37.63% (2.35) | +35.99% | 1.62 | 13.35% | 2.63 | -5.45% |
+| **Drop `BNBUSDT`** | 262 | -5.32% (0.82) | +46.59% (2.63) | +38.79% | 1.69 | 15.93% | 2.37 | -2.65% |
+| **Drop `XRPUSDT`** | 259 | -0.68% (0.98) | +47.16% (2.65) | +46.15% | 1.82 | 16.89% | 2.66 | +4.71% |
+| **Drop `LINKUSDT`** | 263 | -2.23% (0.92) | +47.49% (2.75) | +44.20% | 1.79 | 14.06% | 3.06 | +2.76% |
+| **Drop `ZECUSDT`** | 265 | -6.90% (0.78) | +44.46% (2.49) | +34.50% | 1.58 | 17.03% | 1.98 | -6.94% |
+| **Drop `1000PEPEUSDT`** | 253 | -0.65% (0.98) | +47.16% (2.60) | +45.30% | 1.77 | 15.90% | 2.78 | +3.86% |
+| **Core-Only (Drop `ZEC` & `1000PEPE`)** | 219 | -3.51% (0.87) | +45.21% (2.67) | +39.25% | 1.73 | 15.64% | 2.45 | -2.19% |
 
-- **Best 4 OOS Weeks:** Top 4 individual OOS ISO weeks (`2026-W34`: `+$3,638.34`, `2026-W23`: `+$1,062.57`, `2026-W46`: `+$860.93`, `2026-W26`: `+$397.95`) generated `+$5,959.80` = **`132.59%`** of total OOS MTM PnL (`+$4,494.99` in continuous full-year run). The single best contiguous 28-day window (`2026-07-25` to `2026-08-22`) generated `+$5,305.27` = **`118.03%`** of OOS MTM PnL.
+### C4 & C5. OOS Contamination (`DSR` / `PBO`), Rolling 6-Fold WF & Baselines
 
-### Same-Direction Stacking, Correlation Regimes & Portfolio Heat (`2,239` 4H Bars)
+- **DSR (`Ann. SR = 1.2`, `skew = 6.392`, `kurt = 66.45`):** `N=15 -> 24.71%`, `N=20 -> 19.96%`, `N=30 -> 14.57%`. **CSCV PBO (`K=10, S=8`):** `44.29%`.
 
-| Regime / Metric | Bars (% Time) | MTM PnL | Share of Total MTM PnL | 4H Bar PF | Worst Single 4H Bar |
-|---|---:|---:|---:|---:|---:|
-| `0` open positions (flat) | `425` (`19.0%`) | `-$1,822.69` | `-43.98%` | `0.00` | `-$307.17` |
-| `1–2` same-direction positions | `1,200` (`53.6%`) | `-$3,574.09` | `-86.24%` | `0.63` | `-$279.27` |
-| **`>= 3` same-direction positions** | `614` (`27.4%`) | **`+$9,541.27`** | **`+230.22%`** | `1.75` | **`-$1,228.58`** |
-| **`>= 4` same-direction positions** | `351` (`15.7%`) | **`+$9,990.36`** | **`+241.05%`** | `2.24` | `-$317.30` |
-| **High-Corr `Q4` (`avg pairwise corr >= 0.804`)** | `550` (`25.0%`) | `+$479.99` | `+11.58%` | **`1.09`** | `-$226.36` |
-| **Normal-Corr `Q1–Q3` (`corr < 0.804`)** | `1,647` (`75.0%`) | `+$3,657.66` | `+88.25%` | **`1.20`** | `-$1,228.58` |
+| Benchmark (`373d` FULL) | Net Return | Trade PF | Max DD (MTM) | Ann. Vol | Ann. Sharpe | Vol-Matched Net |
+|---|---:|---:|---:|---:|---:|---:|
+| **`cta-wick-4h-v3.1` (Frozen)** | +41.44% | 1.66 | 16.32% | 32.32% | +1.20 | +41.44% |
+| **Basic Donchian-24 + EMA50/150** | +20.65% | 1.27 | 22.15% | 31.47% | +0.73 | — |
+| **BTC Buy & Hold** | -32.55% | — | 41.67% | 44.26% | -0.65 | -23.57% |
+| **Equal-Weight 8-Coin B&H** | -30.96% | — | 48.48% | 62.16% | -0.28 | -13.53% |
 
-*(Note: `0_flat` shows negative bar MTM PnL only on bars where a position opened and immediately incurred accrued exit fee / close-to-close slip before closing flat or when a trade closed at a loss on that bar.)*
+## Phase D — Sleeve Attribution, Conditional Gate Ablation & Universe-Selection Bias
 
-- **Exposure & Heat Distribution (`mean / p95 / max`):**
-  - Concurrent open positions: `1.92 / 5.0 / 7.0`
-  - Same-direction open positions: `1.83 / 5.0 / 7.0`
-  - Gross notional (% equity): `25.04% / 74.41% / 164.87%`
-  - Initial risk heat (% equity): `1.33% / 3.89% / 4.97%`
-  - Current mark-to-stop open heat (% equity): `0.83% / 2.74% / 11.91%`
-  - Stressed heat (`20 bps` gap + pending adds): `1.49% / 4.66% / 12.18%`
+### D1. Sleeve Attribution & Risk-Matched Comparison
 
----
+- **Daily MTM Correlation (`A+NOT_PINNED_95` vs `WICK`):** `r = +0.6285`  | **7d Bootstrap `P(PF<1)`:** Sleeve A = `15.61%`, Sleeve B = `19.78%`.
 
-## C4. OOS Contamination, Rolling Walk-Forward, DSR & CSCV PBO
+| Configuration | Trades | IS Net (PF) | OOS Net (PF) | FULL Net | FULL PF | Realized DD | MTM DD | Ann. Calmar | Mean Init Heat | `E[R]` |
+|---|---:|---|---|---|---|---:|---:|---:|---:|---:|
+| **A: CTA (no NOT_PINNED_95)** | 196 | -5.09% (0.75) | +33.92% (2.58) | +26.97% | 1.66 | 7.29% | 14.31% | 1.84 | 1.19% | +0.166R |
+| **A + NOT_PINNED_95 (v3.0)** | 178 | -3.11% (0.83) | +35.37% (2.87) | +31.16% | 1.85 | 7.15% | 14.88% | 2.04 | 1.06% | +0.203R |
+| **B: WICK Standalone (0.5%)** | 107 | +0.11% (1.01) | +9.88% (2.09) | +10.00% | 1.43 | 5.45% | 6.64% | 1.47 | 0.28% | +0.145R |
+| **B: WICK Standalone (1.0% matched)** | 107 | -0.42% (0.98) | +19.89% (2.03) | +19.38% | 1.40 | 10.65% | 12.86% | 1.47 | 0.55% | +0.145R |
+| **A + B (Shared 3 Core Slots)** | 260 | -4.57% (0.85) | +40.39% (2.50) | +33.98% | 1.60 | 9.50% | 12.70% | 2.61 | 1.21% | +0.172R |
+| **A + B (Independent Slots = v3.1)** | 285 | -3.51% (0.89) | +46.58% (2.50) | +41.44% | 1.66 | 10.26% | 16.32% | 2.48 | 1.33% | +0.181R |
+| **A + B (Risk-Matched to A Mean Heat, x0.80)** | 285 | -2.61% (0.90) | +36.74% (2.56) | +33.17% | 1.68 | 8.26% | 13.68% | 2.36 | 1.06% | +0.181R |
 
-### Experiment Lineage & Contamination Inventory
-From [trial_registry.jsonl](file:///c:/Users/Admin/AIOS/ATV/btc-perp-aios/data/trial_registry.jsonl) (`31` total rows including Phase C A-03 diagnostic `#31`):
-- **Historical v1 runs (`10` rows):** `3` identical deterministic reruns (`#3–#5`), `6` unique `config_hash` values (`7` distinct behaviors due to the `#6/#7` hash collision), all iterated after observing OOS (`#2–#10`).
-- **Backfilled PRD §6.1 ablations (`2` rows) & §6.2 graveyard (`8` rows):** Brings total documented historical hypotheses/configs on this exact 365d dataset to **`>= 17` independent experiments** (plus pre-v2.0 tuning iterations).
-- **Contamination Verdict:** The `2026-05-31 .. 2026-11-27` OOS slice is **contaminated** as an unbiased estimator. Future promotions require a **new untouched forward evaluation period (`post-2026-11-27`, minimum 90–180 days or >= 50 closed trades per sleeve)** under frozen rules.
+### D2. Conditional Gate Rejection, Sole-Veto & Leave-One-Gate-Out Ablation
 
-### Rolling Chronological Walk-Forward (`6 x ~62d` Slices, Frozen v3.1)
+- **CTA Bar Scan (`1333` Donchian-24 directional triggers -> `454` pass all 6 gates):** `Outside 7d VAH/VAL` passes on **`92.42%`** of Donchian-24 breakouts (high structural overlap).
 
-| Fold | Period UTC | Trades | MTM Return % | Trade PF | MTM Max DD % | Ann. Sharpe |
-|---:|---|---:|---:|---:|---:|---:|
-| 1 | `2025-11-19 .. 2026-01-20` | `49` | `-7.04%` | `0.31` | `9.66%` | `-2.84` |
-| 2 | `2026-01-20 .. 2026-03-23` | `50` | `+6.38%` | `1.54` | `9.67%` | `+2.01` |
-| 3 | `2026-03-23 .. 2026-05-24` | `49` | `-1.17%` | `0.88` | `4.34%` | `-0.48` |
-| 4 | `2026-05-24 .. 2026-07-25` | `43` | `+8.61%` | `2.26` | `6.16%` | `+2.22` |
-| 5 | `2026-07-26 .. 2026-09-26` | `48` | **`+34.02%`** | **`4.45`** | `11.38%` | **`+4.06`** |
-| 6 | `2026-09-26 .. 2026-11-27` | `46` | `-0.57%` | `0.93` | `6.83%` | `-0.12` |
+| Sleeve & Ablated Gate | Cond. Reject Rate | Sole-Veto Count | Trades (No Gate) | IS Net (PF) | OOS Net (PF) | FULL Net (PF) | MTM DD |
+|---|---:|---:|---:|---|---|---|---|---:|
+| **Baseline `v3.1` (All Gates Active)** | — | — | 285 | -3.51% (0.89) | +46.58% (2.50) | +41.44% (1.66) | 16.32% |
+| **CTA: EMA50/150 Trend** | 41.49% | 229 | 364 | -5.52% (0.86) | +42.72% (2.14) | +34.85% (1.46) | 19.09% |
+| **CTA: Volume >= 1.05x** | 10.95% | 28 | 288 | -3.22% (0.90) | +45.83% (2.45) | +41.13% (1.65) | 16.58% |
+| **CTA: Spot 3-bar CVD** | 16.05% | 71 | 297 | -2.84% (0.92) | +48.51% (2.48) | +44.29% (1.66) | 17.27% |
+| **CTA: Outside 7d VAH/VAL** | 7.58% | 20 | 294 | -3.93% (0.88) | +46.47% (2.45) | +40.71% (1.64) | 16.94% |
+| **CTA: NOT_PINNED_95** | 28.28% | 151 | 303 | -5.45% (0.84) | +44.99% (2.34) | +36.94% (1.56) | 15.78% |
+| **WICK: EMA50/150 Trend** | *(base filter)* | 125 | 340 | +2.03% (1.06) | +37.75% (1.92) | +37.21% (1.48) | 20.13% |
+| **WICK: Range >= 0.9*ATR** | *(base filter)* | 235 | 356 | +0.59% (1.01) | +45.66% (2.08) | +46.52% (1.56) | 17.52% |
+| **WICK: Wick Ratio >= 0.50** | 87.64% | 666 | 409 | +6.68% (1.14) | +51.78% (2.07) | +57.15% (1.58) | 17.73% |
+| **WICK: Close Top/Bot 35%** | 63.81% | 81 | 332 | -8.30% (0.79) | +51.96% (2.42) | +39.35% (1.54) | 17.56% |
+| **WICK: StochRSI Flush <=25/>=75** | 58.29% | 170 | 346 | -5.89% (0.86) | +52.78% (2.32) | +43.78% (1.55) | 19.47% |
+| **WICK: Spot 2-bar CVD** | 45.49% | 163 | 353 | +1.66% (1.04) | +42.61% (2.04) | +43.98% (1.54) | 18.17% |
 
-### Deflated Sharpe Ratio (DSR) & CSCV PBO
-- **DSR Assumptions:** `N_days = 374`, daily Sharpe `SR = 0.0627` (`Ann. SR = 1.20`), skewness `= +6.392`, kurtosis `= 66.45`, `SE(daily SR) = 0.0422`, standard null cross-trial Sharpe variance `Var(SR_0) = 1 / N_days`:
-  - `N = 15` trials: `E[max SR_ann] = 1.75` -> `z = -0.684` -> **`DSR = 24.71%`**
-  - `N = 20` trials: `E[max SR_ann] = 1.88` -> `z = -0.843` -> **`DSR = 19.96%`**
-  - `N = 30` trials: `E[max SR_ann] = 2.05` -> `z = -1.055` -> **`DSR = 14.57%`**
-- **CSCV PBO (`K = 10` variants, `S = 8` contiguous blocks, `70` balanced splits):**
-  - Variants tested: `v3.1_frozen`, `v3.0_cta_only`, `wick_only_2slot`, `naive_donchian_ema`, `cta_2slot_cap`, `cta_4slot_cap`, `wick_1slot_cap`, `wick_3slot_cap`, `parity_cb_macro_lev`, `stress_3bps_slip`.
-  - **`PBO = 44.29%`** (`median logit = +0.182`, `5th pct logit = -2.303`). `v3.1_frozen` was selected IS-best in `0.0%` of the 70 balanced half-splits. *(Limitation: CSCV evaluates 10 structural/slot variants rather than all 17+ historical rule experiments; true PBO across the full search space may be higher.)*
+### D3 & D4. Parameter Stability (Report-Only)
 
----
+| Parameter Sweep | Trades | IS Net (PF) | OOS Net (PF) | FULL Net | FULL PF | MTM DD |
+|---|---:|---|---|---:|---:|---:|
+| `not_pinned_90` | 273 | -5.57% (0.82) | +46.42% (2.63) | +37.41% | 1.66 | 15.57% |
+| `not_pinned_93` | 277 | -7.05% (0.77) | +45.28% (2.55) | +35.03% | 1.60 | 15.57% |
+| `not_pinned_95` | 285 | -3.51% (0.89) | +46.58% (2.50) | +41.44% | 1.66 | 16.32% |
+| `not_pinned_97` | 292 | -4.67% (0.86) | +45.37% (2.43) | +38.43% | 1.60 | 16.50% |
+| `wick_ratio_0.40` | 315 | +2.80% (1.08) | +42.50% (2.15) | +46.49% | 1.64 | 17.12% |
+| `wick_ratio_0.50` | 285 | -3.51% (0.89) | +46.58% (2.50) | +41.44% | 1.66 | 16.32% |
+| `wick_ratio_0.60` | 267 | -8.72% (0.71) | +48.25% (2.69) | +35.32% | 1.63 | 14.50% |
+| `stoch_flush_20` | 271 | -1.49% (0.95) | +47.93% (2.63) | +45.72% | 1.77 | 15.64% |
+| `stoch_flush_25` | 285 | -3.51% (0.89) | +46.58% (2.50) | +41.44% | 1.66 | 16.32% |
+| `stoch_flush_30` | 292 | -1.20% (0.96) | +47.16% (2.46) | +45.39% | 1.68 | 16.60% |
+| `wick_prev_bar_atr` | 282 | -8.11% (0.74) | +46.95% (2.53) | +35.03% | 1.59 | 16.32% |
 
-## C5. Baselines & Benchmarks (`IS`, `OOS`, `FULL`)
+### Universe-Selection Bias Check (Dropped Cached Satellites: `AVAX`, `DOGE`, `HYPE`)
 
-| Strategy / Benchmark | IS (`193d`) Net / MaxDD | OOS (`180d`) Net / MaxDD | FULL (`373d`) Net / MaxDD | FULL Ann. Vol / Sharpe | FULL Vol-Matched Net / DD |
-|---|---:|---:|---:|---:|---:|
-| **`cta-wick-4h-v3.1` (Frozen)** | `-3.51%` / `12.77%` MTM | `+46.58%` / `16.32%` MTM | **`+41.44%` / `16.32%` MTM** | `32.32%` / **`1.20`** | `+41.44%` / `16.32%` |
-| **Basic Donchian-24 + EMA50/150** | `-10.24%` / `20.98%` MTM | `+34.69%` / `20.40%` MTM | `+20.65%` / `22.15%` MTM | `31.47%` / `0.73` | — *(31.5% ~ 32.3% vol)* |
-| **BTC Buy & Hold** | `-19.44%` / `35.34%` | `-16.28%` / `34.57%` | `-32.55%` / `41.67%` | `44.26%` / `-0.65` | `-23.57%` / `29.93%` |
-| **Equal-Weight 8-Coin B&H** | `-28.35%` / `44.56%` | `-5.04%` / `43.65%` | `-30.96%` / `48.48%` | `62.16%` / `-0.28` | `-13.53%` / `27.04%` |
-| **Cash / No-Trade** | `0.00%` / `0.00%` | `0.00%` / `0.00%` | `0.00%` / `0.00%` | `0.00%` / `0.00` | `0.00%` / `0.00` |
+- **Data Note:** `AVAXUSDT` (`2399/2399` perp/spot) and `DOGEUSDT` (`2399/2399`) have full Spot coverage; `HYPEUSDT` has `2399` Perp bars but only **`390` Spot bars** (`2026-09-24T08:00:00+00:00` onward), causing Spot CVD to evaluate to `0.0` (blocking entries) prior to `2026-09-24`.
 
----
+| Satellite Basket Substitution | Sat Trades | Sat Net `$` | Total Trades | IS Net (PF) | OOS Net (PF) | FULL Net | FULL PF | MTM DD |
+|---|---:|---:|---:|---|---|---:|---:|---:|
+| `actual_ZEC_1000PEPE` | 71 | `$+135.88` | 285 | -3.51% (0.89) | +46.58% (2.50) | +41.44% | 1.66 | 16.32% |
+| `sub_AVAX_DOGE` | 63 | `$-509.99` | 275 | -7.27% (0.77) | +44.06% (2.45) | +33.59% | 1.57 | 15.93% |
+| `sub_AVAX_HYPE` | 41 | `$-397.13` | 256 | -6.34% (0.79) | +44.14% (2.46) | +34.99% | 1.60 | 15.51% |
+| `sub_DOGE_HYPE` | 44 | `$-107.66` | 256 | -6.15% (0.80) | +47.41% (2.64) | +38.34% | 1.67 | 15.29% |
+| `sub_all3_AVAX_DOGE_HYPE` | 67 | `$-575.51` | 279 | -7.27% (0.77) | +43.37% (2.38) | +32.95% | 1.55 | 15.75% |
+| `core_only_no_satellites` | 0 | `$+0.00` | 219 | -3.51% (0.87) | +45.21% (2.67) | +39.25% | 1.73 | 15.64% |
 
-## A-03 Diagnostic Run: Backtest vs. Paper Parity (Read-Only in `analysis/`)
+**Single-Satellite Isolation (`6 Core + 1 Satellite`):**
 
-Logged in `data/trial_registry.jsonl` as **Trial #31** (`cta-wick-4h-v3.1-a03-parity-diag`, `exploratory`):
+| Single Satellite Added | Sat Trades | Sat Net `$` | Sat PF | Sat `E[R]` | Portfolio FULL Net (PF) |
+|---|---:|---:|---:|---:|---|
+| `ZECUSDT` | 36 | `$+408.66` | 1.84 | `+0.165R` | +45.30% (`PF 1.77`) |
+| `1000PEPEUSDT` | 50 | `$-383.35` | 0.46 | `-0.201R` | +34.50% (`PF 1.58`) |
+| `AVAXUSDT` | 36 | `$-341.44` | 0.35 | `-0.278R` | +34.86% (`PF 1.61`) |
+| `DOGEUSDT` | 40 | `$-150.05` | 0.72 | `-0.180R` | +37.86% (`PF 1.67`) |
+| `HYPEUSDT` | 8 | `$-17.20` | 0.86 | `+0.098R` | +39.83% (`PF 1.73`) |
 
-| Variant | Trades | IS Net (PF / DD) | OOS Net (PF / DD) | FULL Net (PF) | Realized DD / MTM DD | `E[R]` |
-|---|---:|---|---|---|---:|---:|
-| **Frozen `basket_4h.py` Baseline** | `285` | `-3.51%` (`0.89` / `10.26%`) | `+46.58%` (`2.50` / `8.01%`) | `+41.44%` (`1.66`) | `10.26%` / `16.32%` | `+0.1814R` |
-| **Parity-Aligned (`CB + Macro + 5x-20x Lev + 30d Funding`)** | `273` | `+0.05%` (`1.00` / `7.81%`) | `+45.73%` (`2.48` / `8.01%`) | **`+45.80%` (`1.75`)** | `8.01%` / `16.32%` | `+0.2153R` |
-| **Parity w/ `15d` Funding Bug (`paper_loop.py` current)** | `273` | `+0.39%` (`1.01` / `7.81%`) | `+45.75%` (`2.49` / `7.63%`) | `+46.32%` (`1.77`) | `7.81%` / `15.97%` | `+0.2153R` |
-| **Circuit Breaker Only** | `273` | `+0.05%` (`1.00` / `7.81%`) | `+45.73%` (`2.48` / `8.01%`) | `+45.80%` (`1.75`) | `8.01%` / `16.32%` | `+0.2153R` |
-| **Smart `5x–20x` Leverage Only** | `285` | `-3.51%` (`0.89` / `10.26%`) | `+46.58%` (`2.50` / `8.01%`) | `+41.44%` (`1.66`) | `10.26%` / `16.32%` | `+0.1814R` |
-| **Parity + 17 Synthetic Macro Blackouts** | `272` | — | — | `+46.08%` (`1.76`) | `8.01%` / `16.32%` | — |
+## Phase E — Execution Realism (`E1` Latency, `E2` Asymmetric Slippage & Break-Even, `E4/E5` Intrabar & Triggers)
 
-**Key Diagnostic Findings:**
-- `smart_lev_only` (`5x–20x` vs `3.0x` cap) made **zero difference** (`285` trades, `+41.44%`) because `1%` risk divided by `>= 1.5%` stop floor yields `<= 0.67x` notional per position, well below `3.0x`.
-- `CircuitBreaker` (`-3.0%` daily / `3` consecutive losses) blocked `12` trades (`10` in IS, `2` in OOS) and improved IS from `-3.51%` (`DD 10.26%`) to `+0.05%` (`DD 7.81%`).
-- `paper_loop.py`'s `15d` funding lookback bug shifted `fr_z` throttling enough to change Full return by `+0.52pp` (`+46.32%` vs `+45.80%`).
-- `config/macro_calendar.json` had zero historical events in `2025-11..2026-11`; injecting 17 synthetic monthly FOMC/CPI dates blocked 1 trade (`273 -> 272`).
+### E1. Signal-to-Fill Delay (`597` candidate signals cached via Binance 1m klines)
 
----
+| Fill Mode | Trades | IS Net (PF) | OOS Net (PF) | FULL Net | FULL PF | MTM DD | `E[R]` | Mean / Med Drift (bps) | CTA / WICK Mean Drift |
+|---|---:|---|---|---:|---:|---:|---:|---|---|
+| `close_t` | 285 | -3.51% (0.89) | +46.58% (2.50) | +41.44% | 1.66 | 16.32% | +0.181R | `+0.00 / +0.00` | `+0.00 / +0.00` |
+| `delay_1m` | 285 | -3.57% (0.89) | +45.50% (2.44) | +40.31% | 1.64 | 16.42% | +0.178R | `+1.55 / +0.00` | `+2.92 / -0.73` |
+| `delay_5m` | 285 | -4.62% (0.86) | +44.90% (2.42) | +38.20% | 1.61 | 16.63% | +0.168R | `+0.71 / +1.58` | `+2.71 / -2.62` |
+| `delay_5m_sig_stop` | 285 | -4.62% (0.86) | +44.45% (2.41) | +37.78% | 1.60 | 16.74% | +0.166R | `+0.71 / +1.58` | `+2.71 / -2.62` |
+| `delay_15m` | 286 | -4.30% (0.87) | +41.41% (2.29) | +35.33% | 1.56 | 16.67% | +0.150R | `+0.04 / -2.65` | `+1.85 / -2.94` |
+| `next_bar_open` | 285 | -3.49% (0.89) | +46.59% (2.50) | +41.47% | 1.66 | 16.32% | +0.181R | `-0.01 / -0.00` | `-0.02 / -0.00` |
 
-## Recommendations Before Moving to Session 3 / Phase D–G
+### E2. Asymmetric Tiered Slippage Sweep & Break-Even Slippage per Sleeve
 
-1. **Do NOT promote to micro-LIVE** on the back of `+41.44%` / `PF 1.66` or a `20–30` trade soak with `<12%` DD expectation (`87%–91%` probability of breaching `12%` MTM DD in a single year).
-2. **Session 3 Clean Fixes (Approved Scope):**
-   - Fix `paper_loop.py` `days=35` funding fetch, per-symbol `cb_locked` refresh, `wk_key` from bar `close_time_ms`, and atomic JSON + SQLite ownership (`A-07`).
-   - Run the separate post-Phase-C experiment testing moving `trail_stop` to breakeven on Leg 2/3 (`A-01`).
-   - Batch PRD wording corrections (`Trial #6 -> #10`, `IS -5.09% -> -5.19%`, `185d/365d -> 193.17d/373.00d`, `6 -> 7` slots / `5.5%` heat, annualized Calmar, bootstrap-grounded soak DD expectations).
-3. **Next Research Phases (Phase D & E):** Quantify gate ablation / WICK standalone value (`D1–D4`) and 5-minute cron latency + Tier-2 asymmetric stop slippage (`E1–E5`) before redesigning the PAPER soak gate (`Phase H`).
+**Break-Even One-Way Slippage (`FULL 373d`):**
+
+| Sleeve | Symmetric 1-Way BE (bps) | Stop-Only BE at `3.0 bps` Entry (bps) |
+|---|---:|---:|
+| `CTA_standalone` | **65.9 bps** | **122.4 bps** |
+| `WICK_standalone` | **20.6 bps** | **51.2 bps** |
+| `AB_combined_v31` | **51.3 bps** | **89.0 bps** |
+
+**Universal Entry × Stop Slippage Matrix (`FULL 373d`):**
+
+| Entry Slip (bps) | Stop Slip (bps) | IS Net (PF) | OOS Net (PF) | FULL Net | FULL PF | MTM DD | `E[R]` |
+|---:|---:|---|---|---:|---:|---:|---:|
+| 1.5 | 1.5 | -3.51% (0.89) | +46.58% (2.50) | +41.44% | 1.66 | 16.32% | +0.181R |
+| 1.5 | 5.0 | -4.06% (0.88) | +44.86% (2.45) | +38.97% | 1.62 | 16.44% | +0.171R |
+| 1.5 | 10.0 | -4.84% (0.85) | +42.51% (2.38) | +35.62% | 1.57 | 16.60% | +0.156R |
+| 1.5 | 20.0 | -6.31% (0.81) | +38.18% (2.24) | +29.47% | 1.48 | 16.91% | +0.129R |
+| 3.0 | 1.5 | -3.74% (0.89) | +45.79% (2.48) | +40.34% | 1.65 | 16.34% | +0.177R |
+| 3.0 | 5.0 | -4.29% (0.87) | +44.10% (2.43) | +37.92% | 1.61 | 16.46% | +0.166R |
+| 3.0 | 10.0 | -5.06% (0.84) | +41.80% (2.36) | +34.63% | 1.56 | 16.62% | +0.152R |
+| 3.0 | 20.0 | -6.51% (0.80) | +37.54% (2.22) | +28.59% | 1.46 | 16.92% | +0.125R |
+| 5.0 | 1.5 | -4.05% (0.88) | +44.77% (2.45) | +38.90% | 1.63 | 16.36% | +0.170R |
+| 5.0 | 5.0 | -4.59% (0.86) | +43.12% (2.40) | +36.55% | 1.59 | 16.48% | +0.160R |
+| 5.0 | 10.0 | -5.34% (0.84) | +40.87% (2.33) | +33.34% | 1.54 | 16.64% | +0.146R |
+| 5.0 | 20.0 | -6.77% (0.79) | +36.71% (2.20) | +27.46% | 1.45 | 16.94% | +0.120R |
+| 8.0 | 20.0 | -7.15% (0.78) | +35.51% (2.17) | +25.82% | 1.42 | 16.96% | +0.112R |
+
+**Tier-2 (`ZECUSDT`, `1000PEPEUSDT`) Separate Slippage Grid (`8–15+ bps`) & Pyramid Add-Leg Slip:**
+
+| Scenario | Core (Entry/Stop bps) | Tier-2 (Entry/Stop bps) | Add-Leg Slip | Sat Net `$` | FULL Net | FULL PF | MTM DD |
+|---|---|---|---|---:|---:|---:|---:|
+| `core_1.5_1.5__sat_8_8` | `1.5/1.5` | `8.0/8.0` | `False` | `$+99.48` | +40.99% | 1.66 | 16.34% |
+| `core_1.5_1.5__sat_10_10` | `1.5/1.5` | `10.0/10.0` | `False` | `$+88.62` | +40.85% | 1.66 | 16.35% |
+| `core_1.5_1.5__sat_12_12` | `1.5/1.5` | `12.0/12.0` | `False` | `$+77.89` | +40.71% | 1.65 | 16.36% |
+| `core_1.5_1.5__sat_15_15` | `1.5/1.5` | `15.0/15.0` | `False` | `$+62.11` | +40.51% | 1.65 | 16.37% |
+| `core_3_5__sat_8_15` | `3.0/5.0` | `8.0/15.0` | `False` | `$+79.32` | +37.39% | 1.60 | 16.48% |
+| `core_3_5__sat_10_20` | `3.0/5.0` | `10.0/20.0` | `False` | `$+59.95` | +37.15% | 1.60 | 16.50% |
+| `core_5_10__sat_10_20` | `5.0/10.0` | `10.0/20.0` | `False` | `$+61.77` | +32.84% | 1.53 | 16.66% |
+| `core_3_5__sat_8_15_addslip` | `3.0/5.0` | `8.0/15.0` | `True` | `$+76.39` | +37.19% | 1.60 | 16.50% |
+
+### E4 & E5. Intrabar Sequencing & Stop Trigger Semantics
+
+- **Empirical 365d Intrabar Events:** Same-bar `add + stop` = **`0`**; same-bar multi-add (`+0.8R` & `+1.6R` in 1 bar) = **`2`**; bars opening past `trail_stop` = **`8`** (`-$21.05` extra gap shortfall).
+
+| Intrabar Mode | Trades | IS Net (PF) | OOS Net (PF) | FULL Net | FULL PF | MTM DD |
+|---|---:|---|---|---:|---:|---:|
+| `frozen` | 285 | -3.51% (0.89) | +46.58% (2.50) | +41.44% | 1.66 | 16.32% |
+| `conservative_stop_first` | 285 | -3.68% (0.89) | +46.53% (2.50) | +41.14% | 1.66 | 16.32% |
+| `worst_case_add_then_stop` | 285 | -3.68% (0.89) | +46.53% (2.50) | +41.14% | 1.66 | 16.32% |
+
+- **E5 Stop Trigger Semantics:** `basket_4h.py` & `paper_loop.py` trigger stops on **Perp OHLC `low`/`high` (last price)**, whereas Binance Futures defaults to `MARK_PRICE` (Spot index + basis). Across `285` stop-outs, Perp extreme wick dislocated past Spot extreme by median/p95/max = `0.0 / 11.74 / 754.17 bps` (Priority Majors p95 `9.35 bps`, Core Alts p95 `13.81 bps`, Satellites p95 `18.0 bps`).
+
+## Phase F — Pyramid Risk, Portfolio Heat Audit & Pre-Registered Heat Caps
+
+### F1. Pyramid Leg Decomposition (`178` CTA Trades) & Breakeven-on-Add Diagnostic
+
+| CTA Legs Filled | Count | Win % | Net PnL | Min R | Avg R | Max R |
+|---|---:|---:|---:|---:|---:|---:|
+| `1_leg` | 112 | 2.7% | `$-2971.96` | `-0.501R` | `-0.284R` | `+0.067R` |
+| `2_leg` | 37 | 24.3% | `$-679.68` | `-0.535R` | `-0.171R` | `+0.404R` |
+| `3_leg` | 29 | 89.7% | `$+6784.78` | `-0.100R` | `+2.561R` | `+14.352R` |
+- **Offline `A-01` Remediation Test (`move trail_stop to breakeven on Leg 2/3 fill`):** IS `-14.50%` (`PF 0.51`), OOS `+20.81%` (`PF 1.80`), FULL **`+3.29%`** (`PF 1.06`, `MTM DD 17.19%`) — vs `+41.44%` frozen.
+
+### F2. Portfolio Heat Distribution & Pre-Registered Heat Caps (`3.0%`, `3.5%`, `4.0%`)
+
+- **Observed Heat Across `2,239` 4H Bars (`mean / p95 / max`):** Total Initial Heat = `1.33% / 3.89% / 4.97%`; **Net Same-Direction Initial Heat** = **`1.28% / 3.89% / 4.97%`** (`>3.0%` on `13.2%` of bars, `>3.5%` on `7.2%`, `>4.0%` on `3.2%`); **Net Same-Direction Mark-to-Stop Heat** = `0.81% / 2.73% / 11.91%`; **Net Same-Direction Stressed Heat** = `1.44% / 4.65% / 12.18%`.
+
+| Heat Cap Scenario | Trades | Blocked | IS Net (PF) | OOS Net (PF) | FULL Net | FULL PF | Realized DD | MTM DD | Ann. Calmar | Max Same-Dir Init Heat |
+|---|---:|---:|---|---|---:|---:|---:|---:|---:|---:|
+| **Uncapped Frozen `v3.1`** | 285 | 0 | -3.51% (0.89) | +46.58% (2.50) | +41.44% | 1.66 | 10.26% | 16.32% | 2.48 | 4.97% |
+| `same_dir_cap_3.0pct` | 254 | 121 | +1.48% (1.05) | +33.39% (2.19) | +34.53% | 1.61 | 8.68% | 13.92% | 2.42 | 3.02% |
+| `total_cap_3.0pct` | 251 | 129 | -0.03% (1.00) | +34.23% (2.24) | +34.19% | 1.62 | 9.15% | 12.76% | 2.61 | 3.02% |
+| `same_dir_cap_3.5pct` | 268 | 65 | -1.82% (0.94) | +36.12% (2.23) | +33.64% | 1.57 | 9.80% | 15.83% | 2.07 | 3.51% |
+| `total_cap_3.5pct` | 268 | 71 | -1.82% (0.94) | +37.78% (2.29) | +35.28% | 1.60 | 9.80% | 15.05% | 2.29 | 3.51% |
+| `same_dir_cap_4.0pct` | 277 | 29 | -1.49% (0.95) | +38.00% (2.25) | +35.94% | 1.59 | 9.91% | 15.88% | 2.21 | 4.04% |
+| `total_cap_4.0pct` | 275 | 30 | -1.49% (0.95) | +38.83% (2.30) | +36.76% | 1.61 | 9.91% | 14.22% | 2.52 | 4.04% |
+
+### F3–F5. Satellite Risk Matrix, MTM Circuit Breaker & Leverage/MMR Safety
+
+- **F3 Effective Risk (Normal / Crowded `|fr_z|>=1.5` / Macro Caution):** Core/Major CTA = `1.00% / 0.50% / 0.25%`; Satellite CTA = `0.50% / 0.25% / 0.125%`; Core/Major WICK = `0.50% / 0.25% / 0.125%`; Satellite WICK = `0.25% / 0.125% / 0.0625%` (single discount verified).
+- **F4 Drawdown Controls (`-3%` daily / `3` consec losses):** Realized-only CB = `+45.80%` (`PF 1.75`, `MTM DD 16.32%`, `273` trades); MTM-aware CB = `+46.47%` (`PF 1.77`, `MTM DD 16.32%`, `272` trades).
+- **F5 Smart Isolated Leverage vs. Binance MMR:**
+
+| SL % | SL + 20 bps | Selected Lev | Model Liq (`0.4%` MMR) | `0.5%` MMR Liq (Safe?) | `1.0%` MMR Liq (Safe?) | `2.0%` MMR Liq (Safe?) |
+|---:|---:|---:|---:|---|---|---|
+| 1.5% | 1.70% | `20x` | 4.60% | 4.50% (`True`) | 4.00% (`True`) | 3.00% (`True`) |
+| 3.0% | 3.20% | `20x` | 4.60% | 4.50% (`True`) | 4.00% (`True`) | 3.00% (`False`) |
+| 5.0% | 5.20% | `13x` | 7.29% | 7.19% (`True`) | 6.69% (`True`) | 5.69% (`True`) |
+| 8.0% | 8.20% | `8x` | 12.10% | 12.00% (`True`) | 11.50% (`True`) | 10.50% (`True`) |
+| 12.0% | 12.20% | `5x` | 19.60% | 19.50% (`True`) | 19.00% (`True`) | 18.00% (`True`) |
+
+## Untouched Multi-Year Holdout (`2023-01-01` to `2025-11-30`) — Single-Shot Execution
+
+- **Registry Record:** Logged once to `data/trial_registry.jsonl` as **Trial `#32`** (`dataset_version: "binance-4h-8coin-2023-2025-holdout"`, `sha256: 6d275ba66c159217...`).
+- **Window & Parity:** `2023-01-01T00:00:00+00:00` to `2025-11-30T23:59:59.999000+00:00` (**`1065.00 days`**); `100%` parity verified between `engine/backtest/basket_4h.py` and `analysis/sim_harness.py`. (`1000PEPEUSDT` begins at Binance listing `2023-05-05T16:00Z`; all 8 symbols have `0` Perp gaps and `0` missing Spot bars).
+
+| Window / Slice | Trades | Win % | Net Return | CAGR | Trade PF | Realized DD | MTM DD | `E[R]` (`t-stat`) | Ann. Sharpe |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Full Holdout (`2023-01-01 .. 2025-11-30`)** | 794 | 30.0% | +125.14% | +32.07% | 1.524 | 11.28% | 12.96% | `+0.1180R` (`+2.25`) | +1.53 |
+| **Non-Overlapping (`2023-01-01 .. 2025-11-19`)** | 786 | — | +120.01% | +31.41% | 1.48 | — | 12.96% | — | — |
+| **Calendar Year `2023`** | 246 | 27.6% | +58.01% *(MTM)* | — | 2.06 | — | 7.01% | `+0.193R` | — |
+| **Calendar Year `2024`** | 290 | 30.7% | +6.78% *(MTM)* | — | 1.11 | — | 12.96% | `+0.033R` | — |
+| **Calendar Year `2025`** | 258 | 31.4% | +33.44% *(MTM)* | — | 1.63 | — | 12.26% | `+0.142R` | — |
+
+**Holdout Per-Sleeve & Per-Symbol Breakdown (`2023–2025`):**
+
+| Bucket | Trades | Win % | PF | Net PnL | `E[R]` (`t-stat`) | Max Consec Loss |
+|---|---:|---:|---:|---:|---:|---:|
+| **Sleeve `CTA`** | 515 | 29.7% | 1.977 | `$+12877.02` | `+0.1823R` (`+3.38`) | 26 |
+| **Sleeve `WICK`** | 279 | 30.5% | 0.966 | `$-362.72` | `-0.0006R` (`-0.01`) | 16 |
+| `BTCUSDT` | 111 | 27.0% | 1.805 | `$+2981.71` | `+0.1808R` (`+1.21`) | 15 |
+| `ETHUSDT` | 112 | 26.8% | 1.449 | `$+1797.79` | `+0.0995R` (`+0.78`) | 13 |
+| `SOLUSDT` | 112 | 33.9% | 1.557 | `$+1999.76` | `+0.1508R` (`+1.01`) | 9 |
+| `BNBUSDT` | 90 | 32.2% | 1.309 | `$+888.22` | `+0.0458R` (`+0.45`) | 10 |
+| `XRPUSDT` | 82 | 34.1% | 1.417 | `$+1127.48` | `+0.0542R` (`+0.40`) | 7 |
+| `LINKUSDT` | 89 | 36.0% | 2.167 | `$+3679.27` | `+0.4068R` (`+1.70`) | 7 |
+| `ZECUSDT` | 106 | 17.9% | 0.723 | `$-602.54` | `-0.1445R` (`-1.42`) | 28 |
+| `1000PEPEUSDT` | 92 | 34.8% | 1.385 | `$+642.61` | `+0.1759R` (`+1.17`) | 9 |
+
+- **Holdout 10,000x Block Bootstrap (Annual 365d Horizon):** `7d` blocks: PF 95% CI `[0.893, 1.982]`, `P(PF<1)=7.76%`, `P(Losing Year)=8.85%`, Max DD p50/p95/p99 `11.5% / 20.7% / 25.3%`; `14d` blocks: PF 95% CI `[0.883, 1.950]`, `P(PF<1)=7.97%`, Max DD p95 `20.7%`.
+- **Holdout Benchmarks (`2023-01-01 .. 2025-11-30`):** BTC Buy & Hold = `+446.43%` (`CAGR +78.97%`, `Max DD 34.36%`); 7-Coin Equal-Weight B&H (ex-1000PEPE) = `+545.15%` (`CAGR +89.45%`, `Max DD 53.84%`).
