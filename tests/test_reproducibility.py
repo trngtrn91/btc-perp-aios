@@ -107,6 +107,7 @@ class TestReproducibility(unittest.TestCase):
                 patch.object(paper_loop, "PAPER_STATE_PATH", state_path),
                 patch.object(paper_loop, "CALENDAR_PATH", cal_path),
                 patch.object(paper_loop, "fetch_perp_24hr_tickers", return_value={}),
+                patch.object(paper_loop, "fetch_perp_book_tickers", return_value={}),
                 patch.object(paper_loop, "fetch_klines", return_value=bars),
                 patch.object(paper_loop, "fetch_funding_history", return_value=funding),
             ):

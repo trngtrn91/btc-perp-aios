@@ -169,6 +169,36 @@ def fetch_perp_24hr_tickers(symbols: list[str] | None = None) -> dict[str, dict[
     return out
 
 
+def fetch_perp_book_tickers(symbols: list[str] | None = None) -> dict[str, dict[str, float]]:
+    """Fetch live Binance Futures best bid/ask snapshot (`/fapi/v1/ticker/bookTicker`)."""
+    raw = _http_get_json(f"{FAPI_BASE}/fapi/v1/ticker/bookTicker", timeout=10, retries=2)
+    rows = raw if isinstance(raw, list) else [raw]
+    wanted = set(symbols) if symbols else None
+    out: dict[str, dict[str, float]] = {}
+    for r in rows:
+        sym = str(r.get("symbol", ""))
+        if not sym or (wanted is not None and sym not in wanted):
+            continue
+        bid_price = float(r.get("bidPrice", 0.0) or 0.0)
+        ask_price = float(r.get("askPrice", 0.0) or 0.0)
+        mid_price = (
+            (bid_price + ask_price) / 2.0
+            if (bid_price > 0.0 and ask_price > 0.0)
+            else (bid_price or ask_price)
+        )
+        spread_bps = ((ask_price - bid_price) / mid_price) * 10000.0 if mid_price > 0.0 else 0.0
+        out[sym] = {
+            "bid_price": bid_price,
+            "bid_qty": float(r.get("bidQty", 0.0) or 0.0),
+            "ask_price": ask_price,
+            "ask_qty": float(r.get("askQty", 0.0) or 0.0),
+            "mid_price": mid_price,
+            "spread_bps": spread_bps,
+            "book_time_ms": float(r.get("time", 0) or 0),
+        }
+    return out
+
+
 def load_or_download_dataset(
     data_dir: Path,
     symbol: str = "BTCUSDT",

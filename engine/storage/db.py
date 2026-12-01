@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -72,17 +73,104 @@ CREATE TABLE IF NOT EXISTS paper_cycles (
     closed_count INTEGER NOT NULL DEFAULT 0,
     errors_json TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS paper_account_state (
+    account_key TEXT PRIMARY KEY,
+    strategy_version TEXT NOT NULL,
+    mode TEXT NOT NULL DEFAULT 'PAPER',
+    initial_equity_usdt REAL NOT NULL DEFAULT 10000.0,
+    equity_usdt REAL NOT NULL DEFAULT 10000.0,
+    closed_count INTEGER NOT NULL DEFAULT 0,
+    week_counts_json TEXT NOT NULL DEFAULT '{}',
+    last_bar_ms_json TEXT NOT NULL DEFAULT '{}',
+    version_identity_json TEXT NOT NULL DEFAULT '{}',
+    updated_at_utc TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS paper_positions (
+    pos_key TEXT PRIMARY KEY,
+    account_key TEXT NOT NULL DEFAULT 'default',
+    symbol TEXT NOT NULL,
+    sleeve TEXT NOT NULL,
+    tier TEXT NOT NULL,
+    direction TEXT NOT NULL,
+    strategy_version TEXT NOT NULL,
+    git_sha TEXT NOT NULL,
+    code_hash TEXT NOT NULL,
+    config_hash TEXT NOT NULL,
+    leverage REAL NOT NULL,
+    margin_allocated_usdt REAL NOT NULL,
+    est_liq_price REAL NOT NULL,
+    opened_at_ms INTEGER NOT NULL,
+    entry REAL NOT NULL,
+    qty REAL NOT NULL,
+    notional REAL NOT NULL,
+    risk_usdt REAL NOT NULL,
+    trail_stop REAL NOT NULL,
+    extreme REAL NOT NULL,
+    funding_pnl REAL NOT NULL DEFAULT 0.0,
+    legs_filled INTEGER NOT NULL DEFAULT 1,
+    pending_legs_json TEXT NOT NULL DEFAULT '[]',
+    payload_json TEXT NOT NULL,
+    updated_at_utc TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS paper_trades (
+    trade_id TEXT PRIMARY KEY,
+    account_key TEXT NOT NULL DEFAULT 'default',
+    mode TEXT NOT NULL DEFAULT 'PAPER',
+    strategy_version TEXT NOT NULL,
+    git_sha TEXT NOT NULL,
+    code_hash TEXT NOT NULL,
+    config_hash TEXT NOT NULL,
+    sleeve TEXT NOT NULL,
+    symbol TEXT NOT NULL,
+    direction TEXT NOT NULL,
+    leverage REAL NOT NULL,
+    legs_filled INTEGER NOT NULL,
+    opened_at_ms INTEGER NOT NULL,
+    closed_at_ms INTEGER NOT NULL,
+    entry REAL NOT NULL,
+    exit REAL NOT NULL,
+    net_pnl REAL NOT NULL,
+    net_r REAL NOT NULL,
+    fees REAL NOT NULL,
+    funding REAL NOT NULL,
+    equity_after REAL NOT NULL,
+    exit_reason TEXT NOT NULL,
+    payload_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS paper_quote_telemetry (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    cycle_id INTEGER,
+    scanned_at_utc TEXT NOT NULL,
+    symbol TEXT NOT NULL,
+    bar_close_ms INTEGER NOT NULL,
+    event_type TEXT NOT NULL,
+    direction TEXT,
+    close_t REAL NOT NULL,
+    best_bid REAL,
+    best_ask REAL,
+    mid_price REAL,
+    spread_bps REAL,
+    implementation_shortfall_bps REAL,
+    strategy_version TEXT NOT NULL
+);
 """
 
 
 class StateDB:
-    """Single ACID SQLite source of truth for risk state, trades, and Sheets outbox."""
+    """Single ACID SQLite source of truth for risk state, trades, live paper state, and Sheets outbox."""
 
     def __init__(self, db_path: str | Path) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self.conn = sqlite3.connect(str(self.db_path))
+        self.conn = sqlite3.connect(str(self.db_path), timeout=30.0)
         self.conn.row_factory = sqlite3.Row
+        self.conn.execute("PRAGMA journal_mode=WAL;")
+        self.conn.execute("PRAGMA busy_timeout=30000;")
+        self.conn.execute("PRAGMA synchronous=NORMAL;")
         self.conn.executescript(SCHEMA_SQL)
         self.conn.commit()
 
@@ -208,3 +296,255 @@ class StateDB:
         )
         self.conn.commit()
         return int(cur.lastrowid or 0)
+
+    def load_paper_state(self, account_key: str = "default") -> dict[str, Any] | None:
+        row = self.conn.execute(
+            "SELECT * FROM paper_account_state WHERE account_key = ?",
+            (account_key,),
+        ).fetchone()
+        if row is None:
+            return None
+
+        pos_rows = self.conn.execute(
+            "SELECT pos_key, payload_json FROM paper_positions WHERE account_key = ? ORDER BY opened_at_ms ASC, pos_key ASC",
+            (account_key,),
+        ).fetchall()
+        open_positions = {r["pos_key"]: json.loads(r["payload_json"]) for r in pos_rows}
+
+        trade_rows = self.conn.execute(
+            "SELECT payload_json FROM paper_trades WHERE account_key = ? ORDER BY closed_at_ms ASC, trade_id ASC",
+            (account_key,),
+        ).fetchall()
+        closed_trades = [json.loads(r["payload_json"]) for r in trade_rows]
+
+        return {
+            "strategy_version": row["strategy_version"],
+            "mode": row["mode"],
+            "initial_equity_usdt": float(row["initial_equity_usdt"]),
+            "equity_usdt": float(row["equity_usdt"]),
+            "open_positions": open_positions,
+            "week_counts": json.loads(row["week_counts_json"]),
+            "closed_count": int(row["closed_count"]),
+            "closed_trades": closed_trades,
+            "last_bar_ms_by_symbol": json.loads(row["last_bar_ms_json"]),
+            "version_identity": json.loads(row["version_identity_json"]),
+            "state_authority": "sqlite",
+        }
+
+    def save_paper_state(self, state: dict[str, Any], account_key: str = "default") -> None:
+        now_utc = datetime.now(tz=timezone.utc).isoformat()
+        open_positions = state.get("open_positions", {})
+        closed_trades = state.get("closed_trades", [])
+
+        with self.conn:
+            self.conn.execute(
+                """
+                INSERT INTO paper_account_state (
+                    account_key, strategy_version, mode, initial_equity_usdt, equity_usdt,
+                    closed_count, week_counts_json, last_bar_ms_json, version_identity_json, updated_at_utc
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(account_key) DO UPDATE SET
+                    strategy_version = excluded.strategy_version,
+                    mode = excluded.mode,
+                    initial_equity_usdt = excluded.initial_equity_usdt,
+                    equity_usdt = excluded.equity_usdt,
+                    closed_count = excluded.closed_count,
+                    week_counts_json = excluded.week_counts_json,
+                    last_bar_ms_json = excluded.last_bar_ms_json,
+                    version_identity_json = excluded.version_identity_json,
+                    updated_at_utc = excluded.updated_at_utc
+                """,
+                (
+                    account_key,
+                    str(state.get("strategy_version", "")),
+                    str(state.get("mode", "PAPER")),
+                    float(state.get("initial_equity_usdt", 10000.0)),
+                    float(state.get("equity_usdt", 10000.0)),
+                    int(state.get("closed_count", len(closed_trades))),
+                    json.dumps(state.get("week_counts", {})),
+                    json.dumps(state.get("last_bar_ms_by_symbol", {})),
+                    json.dumps(state.get("version_identity", {})),
+                    now_utc,
+                ),
+            )
+
+            existing_keys = {
+                r["pos_key"]
+                for r in self.conn.execute(
+                    "SELECT pos_key FROM paper_positions WHERE account_key = ?",
+                    (account_key,),
+                ).fetchall()
+            }
+            for stale_key in existing_keys - set(open_positions.keys()):
+                self.conn.execute(
+                    "DELETE FROM paper_positions WHERE pos_key = ? AND account_key = ?",
+                    (stale_key, account_key),
+                )
+
+            for pos_key, pos in open_positions.items():
+                self.conn.execute(
+                    """
+                    INSERT INTO paper_positions (
+                        pos_key, account_key, symbol, sleeve, tier, direction,
+                        strategy_version, git_sha, code_hash, config_hash,
+                        leverage, margin_allocated_usdt, est_liq_price, opened_at_ms,
+                        entry, qty, notional, risk_usdt, trail_stop, extreme,
+                        funding_pnl, legs_filled, pending_legs_json, payload_json, updated_at_utc
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(pos_key) DO UPDATE SET
+                        account_key = excluded.account_key,
+                        symbol = excluded.symbol,
+                        sleeve = excluded.sleeve,
+                        tier = excluded.tier,
+                        direction = excluded.direction,
+                        strategy_version = excluded.strategy_version,
+                        git_sha = excluded.git_sha,
+                        code_hash = excluded.code_hash,
+                        config_hash = excluded.config_hash,
+                        leverage = excluded.leverage,
+                        margin_allocated_usdt = excluded.margin_allocated_usdt,
+                        est_liq_price = excluded.est_liq_price,
+                        opened_at_ms = excluded.opened_at_ms,
+                        entry = excluded.entry,
+                        qty = excluded.qty,
+                        notional = excluded.notional,
+                        risk_usdt = excluded.risk_usdt,
+                        trail_stop = excluded.trail_stop,
+                        extreme = excluded.extreme,
+                        funding_pnl = excluded.funding_pnl,
+                        legs_filled = excluded.legs_filled,
+                        pending_legs_json = excluded.pending_legs_json,
+                        payload_json = excluded.payload_json,
+                        updated_at_utc = excluded.updated_at_utc
+                    """,
+                    (
+                        pos_key,
+                        account_key,
+                        str(pos["symbol"]),
+                        str(pos.get("sleeve", "CTA")),
+                        str(pos.get("tier", "CORE")),
+                        str(pos["direction"]),
+                        str(pos.get("strategy_version", state.get("strategy_version", ""))),
+                        str(pos.get("git_sha", "")),
+                        str(pos.get("code_hash", "")),
+                        str(pos.get("config_hash", "")),
+                        float(pos.get("leverage", 5.0)),
+                        float(pos.get("margin_allocated_usdt", 0.0)),
+                        float(pos.get("est_liq_price", 0.0)),
+                        int(pos["opened_at_ms"]),
+                        float(pos["entry"]),
+                        float(pos["qty"]),
+                        float(pos["notional"]),
+                        float(pos["risk_usdt"]),
+                        float(pos["trail_stop"]),
+                        float(pos["extreme"]),
+                        float(pos.get("funding_pnl", 0.0)),
+                        int(pos.get("legs_filled", 1)),
+                        json.dumps(pos.get("pending_legs", [])),
+                        json.dumps(pos),
+                        now_utc,
+                    ),
+                )
+
+            for tr in closed_trades:
+                self.conn.execute(
+                    """
+                    INSERT INTO paper_trades (
+                        trade_id, account_key, mode, strategy_version, git_sha, code_hash, config_hash,
+                        sleeve, symbol, direction, leverage, legs_filled, opened_at_ms, closed_at_ms,
+                        entry, exit, net_pnl, net_r, fees, funding, equity_after, exit_reason, payload_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(trade_id) DO UPDATE SET
+                        account_key = excluded.account_key,
+                        mode = excluded.mode,
+                        strategy_version = excluded.strategy_version,
+                        git_sha = excluded.git_sha,
+                        code_hash = excluded.code_hash,
+                        config_hash = excluded.config_hash,
+                        sleeve = excluded.sleeve,
+                        symbol = excluded.symbol,
+                        direction = excluded.direction,
+                        leverage = excluded.leverage,
+                        legs_filled = excluded.legs_filled,
+                        opened_at_ms = excluded.opened_at_ms,
+                        closed_at_ms = excluded.closed_at_ms,
+                        entry = excluded.entry,
+                        exit = excluded.exit,
+                        net_pnl = excluded.net_pnl,
+                        net_r = excluded.net_r,
+                        fees = excluded.fees,
+                        funding = excluded.funding,
+                        equity_after = excluded.equity_after,
+                        exit_reason = excluded.exit_reason,
+                        payload_json = excluded.payload_json
+                    """,
+                    (
+                        str(tr["trade_id"]),
+                        account_key,
+                        str(tr.get("mode", "PAPER")),
+                        str(tr.get("strategy_version", state.get("strategy_version", ""))),
+                        str(tr.get("git_sha", "")),
+                        str(tr.get("code_hash", "")),
+                        str(tr.get("config_hash", "")),
+                        str(tr.get("sleeve", "CTA")),
+                        str(tr["symbol"]),
+                        str(tr["direction"]),
+                        float(tr.get("leverage", 5.0)),
+                        int(tr.get("legs_filled", 1)),
+                        int(tr["opened_at_ms"]),
+                        int(tr["closed_at_ms"]),
+                        float(tr["entry"]),
+                        float(tr["exit"]),
+                        float(tr["net_pnl"]),
+                        float(tr["net_r"]),
+                        float(tr["fees"]),
+                        float(tr["funding"]),
+                        float(tr["equity_after"]),
+                        str(tr.get("exit_reason", "TRAIL_STOP")),
+                        json.dumps(tr),
+                    ),
+                )
+
+    def record_quote_telemetry(
+        self, records: list[dict[str, Any]], cycle_id: int | None = None
+    ) -> int:
+        if not records:
+            return 0
+        with self.conn:
+            for rec in records:
+                self.conn.execute(
+                    """
+                    INSERT INTO paper_quote_telemetry (
+                        cycle_id, scanned_at_utc, symbol, bar_close_ms, event_type, direction,
+                        close_t, best_bid, best_ask, mid_price, spread_bps,
+                        implementation_shortfall_bps, strategy_version
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        cycle_id,
+                        str(rec["scanned_at_utc"]),
+                        str(rec["symbol"]),
+                        int(rec["bar_close_ms"]),
+                        str(rec.get("event_type", "SCAN")),
+                        rec.get("direction"),
+                        float(rec["close_t"]),
+                        float(rec["best_bid"]) if rec.get("best_bid") is not None else None,
+                        float(rec["best_ask"]) if rec.get("best_ask") is not None else None,
+                        float(rec["mid_price"]) if rec.get("mid_price") is not None else None,
+                        float(rec["spread_bps"]) if rec.get("spread_bps") is not None else None,
+                        (
+                            float(rec["implementation_shortfall_bps"])
+                            if rec.get("implementation_shortfall_bps") is not None
+                            else None
+                        ),
+                        str(rec.get("strategy_version", "")),
+                    ),
+                )
+        return len(records)
+
+    def get_quote_telemetry(self, limit: int = 200) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            "SELECT * FROM paper_quote_telemetry ORDER BY id DESC LIMIT ?",
+            (int(limit),),
+        ).fetchall()
+        return [dict(r) for r in rows]

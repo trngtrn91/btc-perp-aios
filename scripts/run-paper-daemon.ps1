@@ -1,10 +1,10 @@
-# Hands-off 4H PAPER runner for Dual-Engine cta-wick-4h-v3.1
+# Hands-off 4H PAPER runner for v3.2-cta-core (CTA Core-6 + hardened paper soak)
 # Usage: powershell -ExecutionPolicy Bypass -File .\scripts\run-paper-daemon.ps1
 $ErrorActionPreference = "Continue"
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
 
-Write-Host "[BTCPERP.OS] Starting hands-off 4H PAPER daemon (cta-wick-4h-v3.1)..."
+Write-Host "[BTCPERP.OS] Starting hands-off 4H PAPER daemon (v3.2-cta-core)..."
 while ($true) {
   $ts = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
   Write-Host "`n[$ts] Running 4H PAPER cycle + $0 positioning refresh..."
