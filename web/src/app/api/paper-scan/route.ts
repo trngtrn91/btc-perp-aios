@@ -6,11 +6,25 @@ import { NextResponse } from "next/server";
 const PROJECT_ROOT = path.resolve(process.cwd(), "..");
 
 export async function POST() {
-  const run = spawnSync("python", ["-m", "engine.execution.paper_loop"], {
+  const run = spawnSync("python", ["-m", "engine.execution.paper_loop", "--lock-timeout", "2"], {
     cwd: PROJECT_ROOT,
     encoding: "utf8",
     timeout: 90_000,
   });
+
+  if (run.status === 3) {
+    return NextResponse.json(
+      { error: run.stderr || "PAPER scan already running", locked: true },
+      { status: 409 },
+    );
+  }
+
+  if (run.status === 2) {
+    return NextResponse.json(
+      { error: run.stderr || "Refused on dirty working tree", dirtyTree: true },
+      { status: 409 },
+    );
+  }
 
   if (run.status !== 0) {
     return NextResponse.json(

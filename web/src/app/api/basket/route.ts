@@ -22,9 +22,18 @@ export async function POST(req: Request) {
       String(maxPerWeek),
       "--risk-pct",
       String(riskPct),
+      "--lock-timeout",
+      "2",
     ],
     { cwd: PROJECT_ROOT, encoding: "utf8", timeout: 120_000 },
   );
+
+  if (run.status === 3) {
+    return NextResponse.json(
+      { error: run.stderr || "Basket backtest already running", locked: true },
+      { status: 409 },
+    );
+  }
 
   if (run.status !== 0) {
     return NextResponse.json(

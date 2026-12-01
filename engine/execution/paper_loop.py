@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import argparse
 import json
+import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -11,7 +13,6 @@ from engine.backtest.basket_4h import (
     PRIORITY_MAJORS,
     SATELLITE_SYMBOLS,
     SPOT_SYMBOL_MAP,
-    UNIVERSE,
     _causal_vp_va,
 )
 from engine.execution.circuit_breaker import CircuitBreaker
@@ -21,14 +22,25 @@ from engine.features.causal_smc import (
     compute_stoch_rsi_kd,
 )
 from engine.features.strategies import _funding_zscore
+from engine.learning.governance import (
+    DirtyWorkingTreeError,
+    compute_code_hash,
+    compute_config_hash,
+    get_git_sha,
+    require_clean_working_tree,
+)
 from engine.providers.binance_rest import (
     fetch_funding_history,
     fetch_klines,
     fetch_perp_24hr_tickers,
+    fetch_perp_book_tickers,
 )
 from engine.reporting.sheets_reporter import SheetsReporter
+from engine.storage.atomic import atomic_write_json
 from engine.storage.db import StateDB
+from engine.storage.locks import LockAcquisitionError, execution_lock
 from engine.strategy.macro_guard import evaluate_macro_regime
+from engine.strategy.profiles import ACTIVE_PAPER_PROFILE, StrategyProfile, get_strategy_profile
 from engine.strategy.sizing import compute_smart_isolated_leverage
 
 ROOT = Path(__file__).resolve().parent.parent.parent
@@ -43,14 +55,118 @@ SLIP_ONE_WAY = 0.00015
 MAX_WICK_SLOTS = 2
 WICK_RISK_PCT = 0.50
 
+PAPER_CANONICAL_CONFIG: dict[str, Any] = {
+    "strategy_version": FROZEN_STRATEGY_VERSION,
+    "mode": "PAPER",
+    "timeframe": "4h",
+    "priority_majors": list(PRIORITY_MAJORS),
+    "core_symbols": list(CORE_SYMBOLS),
+    "satellite_symbols": list(SATELLITE_SYMBOLS),
+    "spot_symbol_map": dict(SPOT_SYMBOL_MAP),
+    "cta_risk_pct": 1.0,
+    "max_core_slots": 3,
+    "priority_burst_slots": 1,
+    "max_sat_slots": 1,
+    "max_per_week": 5,
+    "max_wick_slots": MAX_WICK_SLOTS,
+    "wick_risk_pct": WICK_RISK_PCT,
+    "fee_rt": FEE_RT,
+    "slip_one_way": SLIP_ONE_WAY,
+    "leverage_bounds": [5.0, 20.0],
+    "daily_dd_limit_pct": 3.0,
+    "max_consecutive_losses": 3,
+}
 
-def _load_paper_state() -> dict[str, Any]:
-    if PAPER_STATE_PATH.exists():
-        st = json.loads(PAPER_STATE_PATH.read_text(encoding="utf-8"))
-        st["strategy_version"] = FROZEN_STRATEGY_VERSION
-        return st
+
+def _iso_week_key(ts_ms: int) -> str:
+    dt = datetime.fromtimestamp(ts_ms / 1000.0, tz=timezone.utc)
+    iso = dt.isocalendar()
+    return f"{iso[0]}-W{iso[1]:02d}"
+
+
+def build_paper_canonical_config(profile: StrategyProfile | None = None) -> dict[str, Any]:
+    """Return canonical paper config for the active profile (exact v3.1 hash when v3.1)."""
+    if profile is None or profile.name == "v3.1":
+        return dict(PAPER_CANONICAL_CONFIG)
     return {
-        "strategy_version": FROZEN_STRATEGY_VERSION,
+        "strategy_version": profile.strategy_version,
+        "profile_name": profile.name,
+        "mode": "PAPER",
+        "timeframe": "4h",
+        "priority_majors": list(profile.priority_majors),
+        "core_symbols": list(profile.core_symbols),
+        "satellite_symbols": list(profile.satellite_symbols),
+        "spot_symbol_map": dict(profile.spot_symbol_map),
+        "cta_risk_pct": profile.risk_pct,
+        "max_core_slots": profile.max_concurrent,
+        "priority_burst_slots": profile.priority_burst_slots,
+        "max_sat_slots": profile.max_sat_slots,
+        "max_per_week": profile.max_per_week,
+        "enable_wick_sleeve": profile.enable_wick_sleeve,
+        "max_wick_slots": profile.max_wick_slots,
+        "wick_risk_pct": profile.wick_risk_pct,
+        "max_same_dir_heat_pct": profile.max_same_dir_heat_pct,
+        "fee_rt": profile.fee_rt,
+        "slip_one_way": profile.slip_one_way,
+        "leverage_bounds": [5.0, 20.0],
+        "daily_dd_limit_pct": profile.daily_dd_limit_pct,
+        "max_consecutive_losses": profile.max_consecutive_losses,
+    }
+
+
+def compute_quote_drift_telemetry(
+    close_t: float,
+    book_ticker: dict[str, float] | None,
+    direction: str | None = None,
+) -> dict[str, Any]:
+    """
+    Compute non-invasive live quote drift & implementation shortfall vs bar `close_t`.
+    Positive `implementation_shortfall_bps` means adverse cost relative to `close_t`:
+    - LONG: `(best_ask - close_t) / close_t * 10000`
+    - SHORT: `(close_t - best_bid) / close_t * 10000`
+    - Neutral (no directional bias): `(mid_price - close_t) / close_t * 10000`
+    """
+    if not book_ticker or close_t <= 0.0:
+        return {
+            "close_t": round(float(close_t), 6),
+            "best_bid": None,
+            "best_ask": None,
+            "mid_price": None,
+            "spread_bps": None,
+            "implementation_shortfall_bps": None,
+        }
+
+    best_bid = float(book_ticker.get("bid_price", 0.0) or 0.0)
+    best_ask = float(book_ticker.get("ask_price", 0.0) or 0.0)
+    mid_price = float(book_ticker.get("mid_price", 0.0) or 0.0)
+    if mid_price <= 0.0 and best_bid > 0.0 and best_ask > 0.0:
+        mid_price = (best_bid + best_ask) / 2.0
+    elif mid_price <= 0.0:
+        mid_price = best_bid or best_ask
+
+    spread_bps = ((best_ask - best_bid) / mid_price) * 10000.0 if mid_price > 0.0 else 0.0
+    if direction == "LONG" and best_ask > 0.0:
+        shortfall_bps = ((best_ask - close_t) / close_t) * 10000.0
+    elif direction == "SHORT" and best_bid > 0.0:
+        shortfall_bps = ((close_t - best_bid) / close_t) * 10000.0
+    elif mid_price > 0.0:
+        shortfall_bps = ((mid_price - close_t) / close_t) * 10000.0
+    else:
+        shortfall_bps = None
+
+    return {
+        "close_t": round(float(close_t), 6),
+        "best_bid": round(best_bid, 6) if best_bid > 0.0 else None,
+        "best_ask": round(best_ask, 6) if best_ask > 0.0 else None,
+        "mid_price": round(mid_price, 6) if mid_price > 0.0 else None,
+        "spread_bps": round(spread_bps, 3) if mid_price > 0.0 else None,
+        "implementation_shortfall_bps": round(shortfall_bps, 3) if shortfall_bps is not None else None,
+    }
+
+
+def _default_paper_state(strategy_version: str = FROZEN_STRATEGY_VERSION) -> dict[str, Any]:
+    return {
+        "strategy_version": strategy_version,
         "mode": "PAPER",
         "initial_equity_usdt": 10000.0,
         "equity_usdt": 10000.0,
@@ -59,12 +175,56 @@ def _load_paper_state() -> dict[str, Any]:
         "closed_count": 0,
         "closed_trades": [],
         "last_bar_ms_by_symbol": {},
+        "state_authority": "sqlite",
     }
 
 
+def _load_paper_state(
+    db: StateDB | None = None,
+    strategy_version: str = FROZEN_STRATEGY_VERSION,
+    account_key: str = "default",
+) -> dict[str, Any]:
+    """
+    Load live paper state with SQLite (`state.sqlite`) as authoritative store.
+    Performs a one-time bootstrap migration from legacy `paper_state.json` if SQLite
+    has no `paper_account_state` row for `account_key` yet.
+    """
+    if db is not None:
+        st = db.load_paper_state(account_key=account_key)
+        if st is not None:
+            st["strategy_version"] = strategy_version
+            st["state_authority"] = "sqlite"
+            return st
+
+        if account_key == "default" and PAPER_STATE_PATH.exists():
+            st = json.loads(PAPER_STATE_PATH.read_text(encoding="utf-8"))
+            st.setdefault("mode", "PAPER")
+            st.setdefault("initial_equity_usdt", 10000.0)
+            st.setdefault("equity_usdt", 10000.0)
+            st.setdefault("open_positions", {})
+            st.setdefault("week_counts", {})
+            st.setdefault("closed_count", len(st.get("closed_trades", [])))
+            st.setdefault("closed_trades", [])
+            st.setdefault("last_bar_ms_by_symbol", {})
+            st["strategy_version"] = strategy_version
+            st["state_authority"] = "sqlite"
+            db.save_paper_state(st, account_key=account_key)
+            return st
+
+        st = _default_paper_state(strategy_version=strategy_version)
+        db.save_paper_state(st, account_key=account_key)
+        return st
+
+    if PAPER_STATE_PATH.exists():
+        st = json.loads(PAPER_STATE_PATH.read_text(encoding="utf-8"))
+        st["strategy_version"] = strategy_version
+        return st
+    return _default_paper_state(strategy_version=strategy_version)
+
+
 def _save_paper_state(state: dict[str, Any]) -> None:
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    PAPER_STATE_PATH.write_text(json.dumps(state, indent=2), encoding="utf-8")
+    """Persist derived `paper_state.json` snapshot atomically via temp-file + fsync + os.replace."""
+    atomic_write_json(PAPER_STATE_PATH, state, indent=2)
 
 
 def _manage_position_on_bar(
@@ -78,11 +238,16 @@ def _manage_position_on_bar(
     cb: CircuitBreaker,
     reporter: SheetsReporter,
     closed_now: list[dict[str, Any]],
+    *,
+    fee_rt: float = FEE_RT,
+    slip_one_way: float = SLIP_ONE_WAY,
+    strategy_version: str = FROZEN_STRATEGY_VERSION,
 ) -> None:
     b = perp[idx]
     sym = pos["symbol"]
     is_long = pos["direction"] == "LONG"
 
+    # Keep Chandelier 3.0x ATR trail intact — do NOT move trail_stop to breakeven on pyramid fills.
     for leg in pos.get("pending_legs", []):
         if not leg["filled"]:
             triggered = (is_long and b.high >= leg["px"]) or ((not is_long) and b.low <= leg["px"])
@@ -95,8 +260,9 @@ def _manage_position_on_bar(
                 pos["margin_allocated_usdt"] = round(pos["notional"] / pos["leverage"], 2)
                 pos["legs_filled"] += 1
 
+    prev_ms = prev_seen_ms if prev_seen_ms > 0 else (perp[idx - 1].close_time_ms if idx >= 1 else 0)
     for fp in funding:
-        if prev_seen_ms < fp.funding_time_ms <= b.close_time_ms:
+        if prev_ms < fp.funding_time_ms <= b.close_time_ms:
             pay = (pos["qty"] * b.close) * fp.funding_rate
             pos["funding_pnl"] += -pay if is_long else pay
 
@@ -105,7 +271,7 @@ def _manage_position_on_bar(
     if is_long:
         if b.low <= pos["trail_stop"]:
             hit = True
-            exit_px = pos["trail_stop"] * (1.0 - SLIP_ONE_WAY)
+            exit_px = pos["trail_stop"] * (1.0 - slip_one_way)
         else:
             pos["extreme"] = max(pos["extreme"], b.high)
             cur_atr = b.close * (compute_causal_atr_pct(perp, idx, 14) / 100.0)
@@ -113,7 +279,7 @@ def _manage_position_on_bar(
     else:
         if b.high >= pos["trail_stop"]:
             hit = True
-            exit_px = pos["trail_stop"] * (1.0 + SLIP_ONE_WAY)
+            exit_px = pos["trail_stop"] * (1.0 + slip_one_way)
         else:
             pos["extreme"] = min(pos["extreme"], b.low)
             cur_atr = b.close * (compute_causal_atr_pct(perp, idx, 14) / 100.0)
@@ -121,7 +287,7 @@ def _manage_position_on_bar(
 
     if hit:
         gross = (exit_px - pos["entry"]) * pos["qty"] if is_long else (pos["entry"] - exit_px) * pos["qty"]
-        fees = pos["notional"] * FEE_RT
+        fees = pos["notional"] * fee_rt
         net = gross - fees + pos["funding_pnl"]
         net_r = net / pos["risk_usdt"] if pos["risk_usdt"] > 0 else 0.0
         eq_before = state["equity_usdt"]
@@ -132,6 +298,10 @@ def _manage_position_on_bar(
         closed_rec = {
             "trade_id": f"paper_{state['closed_count']:04d}",
             "mode": "PAPER",
+            "strategy_version": pos.get("strategy_version", strategy_version),
+            "git_sha": pos.get("git_sha", state.get("version_identity", {}).get("git_sha", "untracked")),
+            "code_hash": pos.get("code_hash", state.get("version_identity", {}).get("code_hash", "")),
+            "config_hash": pos.get("config_hash", state.get("version_identity", {}).get("config_hash", "")),
             "sleeve": pos.get("sleeve", "CTA"),
             "symbol": sym,
             "direction": pos["direction"],
@@ -141,6 +311,9 @@ def _manage_position_on_bar(
             "closed_at_ms": b.close_time_ms,
             "entry": round(pos["entry"], 6),
             "exit": round(exit_px, 6),
+            "qty": round(pos["qty"], 6),
+            "initial_stop": round(pos.get("initial_stop", pos["entry"]), 6),
+            "risk_usdt": round(pos["risk_usdt"], 2),
             "net_pnl": round(net, 2),
             "net_r": round(net_r, 2),
             "fees": round(fees, 2),
@@ -154,400 +327,755 @@ def _manage_position_on_bar(
         del state["open_positions"][pos_key]
 
 
-def run_paper_cycle(days_warmup: int = 35) -> dict[str, Any]:
+def process_paper_bar_cycle(
+    *,
+    state: dict[str, Any],
+    cb: CircuitBreaker,
+    reporter: SheetsReporter,
+    profile: StrategyProfile,
+    symbol_datasets: dict[str, dict[str, Any]],
+    macro: dict[str, Any],
+    version_identity: dict[str, Any],
+    now_utc: datetime,
+    live_tickers: dict[str, dict[str, float]] | None = None,
+    book_tickers: dict[str, dict[str, float]] | None = None,
+) -> dict[str, Any]:
     """
-    Stateful hands-off 4H PAPER cycle for Dual-Engine `cta-wick-4h-v3.1`:
-    - Sleeve A (CTA): 4H Donchian24 breakout + EMA50/150 + Vol>=1.05x + Spot CVD + Outside 7d VAH/VAL
-      + StochRSI NOT_PINNED_95 guard + 3-leg Pyramid (50/30/20) + 3.0x ATR trail (1.0% Core / 0.5% Sat).
-    - Sleeve B (WICK): Independent 2-slot Trend Liquidation Wick (>=50% wick, range>=0.9x ATR, strong 35% close)
-      + StochRSI flush (<=25 / >=75) + Spot CVD + 3.0x ATR trail (0.5% Core / 0.25% Sat).
-    - Evaluates Tier-1 Macro Blackout + SQLite Circuit Breaker + Google Sheets outbox sync.
+    Pure two-phase bar cycle shared by live `run_paper_cycle` and `parity_replay.py`:
+      Phase 0: Precompute strictly causal bar features per symbol.
+      Phase 1: Settle ALL open position exits across ALL symbols BEFORE any new entry scans,
+               refreshing `cb_locked` after each symbol's bar management.
+      Phase 2A/2B: Scan Sleeve A (CTA) and Sleeve B (WICK, if enabled) using bar `close_time_ms`
+               for `wk_key` and refreshing `cb_locked` per symbol.
+      Phase 3: Update `last_bar_ms_by_symbol`, diagnostics, and non-invasive quote drift telemetry.
     """
-    now_ms = int(time.time() * 1000)
-    now_utc = datetime.now(tz=timezone.utc)
-    wk_key = f"{now_utc.isocalendar()[0]}-W{now_utc.isocalendar()[1]:02d}"
-
-    state = _load_paper_state()
-    macro = evaluate_macro_regime(CALENDAR_PATH, now_utc=now_utc)
-    CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    (CACHE_DIR / "macro_regime.json").write_text(json.dumps(macro, indent=2), encoding="utf-8")
-
-    db = StateDB(DATA_DIR / "state.sqlite")
-    cb = CircuitBreaker(db, daily_dd_limit_pct=3.0, max_consecutive_losses=3)
-    reporter = SheetsReporter(db)
-
+    live_tickers = live_tickers or {}
+    book_tickers = book_tickers or {}
     new_entries: list[dict[str, Any]] = []
     closed_now: list[dict[str, Any]] = []
     diagnostics: dict[str, dict[str, Any]] = {}
-    errors: list[str] = []
+    telemetry_rows: list[dict[str, Any]] = []
+    entry_dirs_by_sym: dict[str, str] = {}
 
-    try:
-        live_tickers = fetch_perp_24hr_tickers(UNIVERSE)
-    except Exception as exc:
-        live_tickers = {}
-        errors.append(f"live_tickers: {exc}")
+    git_sha = str(version_identity.get("git_sha", "untracked"))
+    code_hash = str(version_identity.get("code_hash", ""))
+    config_hash = str(version_identity.get("config_hash", ""))
+    strategy_version = profile.strategy_version
+    fee_rt = profile.fee_rt
+    slip_one_way = profile.slip_one_way
 
-    try:
-        cb_locked, cb_reason = cb.is_locked(now_ms, state["equity_usdt"])
+    # Phase 0: Precompute strictly causal features for each symbol with sufficient history
+    frames: dict[str, dict[str, Any]] = {}
+    for sym in profile.universe:
+        ds = symbol_datasets.get(sym)
+        if not ds:
+            continue
+        perp = ds.get("perp", [])
+        spot = ds.get("spot", [])
+        funding = ds.get("funding", [])
+        if len(perp) < 165:
+            continue
 
-        for sym in UNIVERSE:
-            try:
-                spot_sym = SPOT_SYMBOL_MAP.get(sym, sym)
-                perp = fetch_klines(sym, "4h", days=days_warmup, market="perp", end_time_ms=now_ms)
-                spot = fetch_klines(spot_sym, "4h", days=days_warmup, market="spot", end_time_ms=now_ms)
-                funding = fetch_funding_history(sym, days=15, end_time_ms=now_ms)
-            except Exception as exc:
-                errors.append(f"{sym}: {exc}")
+        idx = len(perp) - 1
+        b = perp[idx]
+        prev_seen_ms = int(state.get("last_bar_ms_by_symbol", {}).get(sym, 0))
+
+        closes = [c.close for c in perp]
+        ema50_d = compute_ema_series(closes, 50)[idx]
+        ema150_d = compute_ema_series(closes, 150)[idx]
+        stoch_k_series, _ = compute_stoch_rsi_kd(closes)
+        stoch_k_now = stoch_k_series[idx]
+        stoch_k_prev = stoch_k_series[idx - 1]
+        recent_os = min(stoch_k_series[idx - 2 : idx + 1]) <= 25.0
+        recent_ob = max(stoch_k_series[idx - 2 : idx + 1]) >= 75.0
+
+        win_d = perp[idx - 24 : idx]
+        hi_d = max(c.high for c in win_d)
+        lo_d = min(c.low for c in win_d)
+        avg_vol_d = sum(c.volume for c in win_d) / len(win_d)
+        vol_ratio_d = (b.volume / avg_vol_d) if avg_vol_d > 0 else 0.0
+        vah_d, val_d = _causal_vp_va(perp, idx, lookback=42, bins=28)
+        spot_map = ds.get("spot_map") or {c.open_time_ms: c for c in spot}
+        sbs_d = [spot_map[perp[k].open_time_ms] for k in range(idx - 2, idx + 1) if perp[k].open_time_ms in spot_map]
+        sv_d = sum(x.volume for x in sbs_d)
+        si_d = (sum(x.cvd_delta for x in sbs_d) / sv_d) if sv_d > 0 else 0.0
+        sbs_2 = [spot_map[perp[k].open_time_ms] for k in range(idx - 1, idx + 1) if perp[k].open_time_ms in spot_map]
+        sv_2 = sum(x.volume for x in sbs_2)
+        si_2 = (sum(x.cvd_delta for x in sbs_2) / sv_2) if sv_2 > 0 else 0.0
+        atr = b.close * (compute_causal_atr_pct(perp, idx, 14) / 100.0)
+
+        frames[sym] = {
+            "perp": perp,
+            "funding": funding,
+            "idx": idx,
+            "bar": b,
+            "prev_seen_ms": prev_seen_ms,
+            "ema50_d": ema50_d,
+            "ema150_d": ema150_d,
+            "stoch_k_now": stoch_k_now,
+            "stoch_k_prev": stoch_k_prev,
+            "recent_os": recent_os,
+            "recent_ob": recent_ob,
+            "hi_d": hi_d,
+            "lo_d": lo_d,
+            "vol_ratio_d": vol_ratio_d,
+            "vah_d": vah_d,
+            "val_d": val_d,
+            "si_d": si_d,
+            "si_2": si_2,
+            "atr": atr,
+            "pinned_long": stoch_k_now >= 95.0 and stoch_k_prev >= 95.0,
+            "pinned_short": stoch_k_now <= 5.0 and stoch_k_prev <= 5.0,
+        }
+
+    cycle_eval_ms = (
+        max(f["bar"].close_time_ms for f in frames.values())
+        if frames
+        else int(now_utc.timestamp() * 1000)
+    )
+    # Anchor daily CB starting equity before any exits settle in Phase 1
+    cb_locked, cb_reason = cb.is_locked(cycle_eval_ms, state["equity_usdt"])
+
+    # Phase 1: Settle ALL open positions / exits across ALL symbols BEFORE scanning any entries
+    seen_pos_keys: set[str] = set()
+    ordered_pos_keys: list[str] = []
+    for sym in profile.universe:
+        for pkey in (sym, f"{sym}:WICK"):
+            if pkey in state["open_positions"]:
+                ordered_pos_keys.append(pkey)
+                seen_pos_keys.add(pkey)
+    for pkey in list(state["open_positions"].keys()):
+        if pkey not in seen_pos_keys:
+            ordered_pos_keys.append(pkey)
+
+    for pkey in ordered_pos_keys:
+        if pkey not in state["open_positions"]:
+            continue
+        pos = state["open_positions"][pkey]
+        sym = pos["symbol"]
+        fr = frames.get(sym)
+        if fr is None:
+            continue
+        b = fr["bar"]
+        if b.close_time_ms > fr["prev_seen_ms"]:
+            _manage_position_on_bar(
+                pkey,
+                pos,
+                fr["perp"],
+                fr["idx"],
+                fr["funding"],
+                fr["prev_seen_ms"],
+                state,
+                cb,
+                reporter,
+                closed_now,
+                fee_rt=fee_rt,
+                slip_one_way=slip_one_way,
+                strategy_version=strategy_version,
+            )
+            cb_locked, cb_reason = cb.is_locked(b.close_time_ms, state["equity_usdt"])
+
+    # Phase 2A: Scan Sleeve A (CTA) across universe AFTER all exits are settled
+    for sym in profile.universe:
+        fr = frames.get(sym)
+        if fr is None:
+            continue
+        b = fr["bar"]
+        cb_locked, cb_reason = cb.is_locked(b.close_time_ms, state["equity_usdt"])
+        if sym in state["open_positions"] or cb_locked or macro["regime"] == "HALT" or fr["atr"] <= 0:
+            continue
+
+        is_priority = sym in profile.priority_majors
+        is_sat = sym in profile.satellite_symbols
+        bar_wk_key = _iso_week_key(b.close_time_ms)
+        open_core = sum(
+            1
+            for p in state["open_positions"].values()
+            if p.get("sleeve", "CTA") == "CTA" and p["symbol"] in profile.core_symbols
+        )
+        open_sat = sum(
+            1
+            for p in state["open_positions"].values()
+            if p.get("sleeve", "CTA") == "CTA" and p["symbol"] in profile.satellite_symbols
+        )
+        wk_used = int(state["week_counts"].get(bar_wk_key, 0))
+
+        core_cap = profile.max_concurrent + profile.priority_burst_slots if is_priority else profile.max_concurrent
+        slot_ok = (
+            (open_sat < profile.max_sat_slots)
+            if is_sat
+            else ((open_core < core_cap) and (is_priority or wk_used < profile.max_per_week))
+        )
+        d = (
+            "LONG"
+            if (b.close > fr["hi_d"] and b.close > b.open)
+            else ("SHORT" if (b.close < fr["lo_d"] and b.close < b.open) else None)
+        )
+        if not (slot_ok and d):
+            continue
+
+        is_long = d == "LONG"
+        macro_ok = (is_long and fr["ema50_d"] > fr["ema150_d"]) or ((not is_long) and fr["ema50_d"] < fr["ema150_d"])
+        vol_ok = fr["vol_ratio_d"] >= 1.05
+        spot_ok = (fr["si_d"] > 0.0) if is_long else (fr["si_d"] < 0.0)
+        vp_ok = (b.close > fr["vah_d"]) if is_long else (b.close < fr["val_d"])
+        not_pinned = not ((is_long and fr["pinned_long"]) or ((not is_long) and fr["pinned_short"]))
+        if not (macro_ok and vol_ok and spot_ok and vp_ok and not_pinned):
+            continue
+
+        _, fr_z = _funding_zscore(fr["funding"], b.close_time_ms)
+        with_crowd = (is_long and fr_z >= 1.5) or ((not is_long) and fr_z <= -1.5)
+        rmult = (0.5 if is_sat else 1.0) * (0.5 if with_crowd else 1.0) * float(macro["size_multiplier"])
+        if rmult <= 0:
+            continue
+
+        entry = b.close * (1.0 + slip_one_way if is_long else 1.0 - slip_one_way)
+        sl_dist = max(b.close * 0.015, fr["atr"] * 3.0)
+        risk_usdt = state["equity_usdt"] * (profile.risk_pct / 100.0) * rmult
+
+        if profile.max_same_dir_heat_pct is not None and state["equity_usdt"] > 0:
+            cur_dir_heat = (
+                sum(p["risk_usdt"] for p in state["open_positions"].values() if p["direction"] == d)
+                / state["equity_usdt"]
+            ) * 100.0
+            cand_heat = (risk_usdt / state["equity_usdt"]) * 100.0
+            if (cur_dir_heat + cand_heat) > profile.max_same_dir_heat_pct + 1e-9:
                 continue
 
-            if len(perp) < 165:
+        sl_pct = (sl_dist / entry) * 100.0
+        leverage, est_liq_pct = compute_smart_isolated_leverage(sl_pct, min_leverage=5.0, max_leverage=20.0)
+        est_liq_price = entry * (1.0 - est_liq_pct / 100.0) if is_long else entry * (1.0 + est_liq_pct / 100.0)
+
+        full_qty = min(
+            risk_usdt / (sl_dist + entry * (fee_rt + 2.0 * slip_one_way)),
+            (state["equity_usdt"] * leverage) / entry,
+        )
+        q1 = full_qty * 0.50
+        notional_1 = q1 * entry
+        margin_1 = round(notional_1 / leverage, 2)
+        p2 = entry + 0.80 * sl_dist if is_long else entry - 0.80 * sl_dist
+        p3 = entry + 1.60 * sl_dist if is_long else entry - 1.60 * sl_dist
+        init_stop = entry - sl_dist if is_long else entry + sl_dist
+
+        pos_obj = {
+            "sleeve": "CTA",
+            "strategy_version": strategy_version,
+            "git_sha": git_sha,
+            "code_hash": code_hash,
+            "config_hash": config_hash,
+            "symbol": sym,
+            "tier": "SATELLITE" if is_sat else "CORE",
+            "direction": d,
+            "leverage": leverage,
+            "margin_allocated_usdt": margin_1,
+            "est_liq_price": round(est_liq_price, 6),
+            "opened_at_ms": b.close_time_ms,
+            "initial_stop": init_stop,
+            "entry": entry,
+            "qty": q1,
+            "notional": notional_1,
+            "risk_usdt": risk_usdt,
+            "trail_stop": init_stop,
+            "extreme": entry,
+            "funding_pnl": 0.0,
+            "legs_filled": 1,
+            "pending_legs": [
+                {"px": p2, "qty": full_qty * 0.30, "filled": False},
+                {"px": p3, "qty": full_qty * 0.20, "filled": False},
+            ],
+        }
+        state["open_positions"][sym] = pos_obj
+        state["week_counts"][bar_wk_key] = wk_used + 1
+        entry_dirs_by_sym[sym] = d
+        qt_entry = compute_quote_drift_telemetry(b.close, book_tickers.get(sym), direction=d)
+        new_entries.append(
+            {
+                "sleeve": "CTA",
+                "symbol": sym,
+                "tier": pos_obj["tier"],
+                "direction": d,
+                "leverage": leverage,
+                "margin_allocated_usdt": margin_1,
+                "entry": round(entry, 6),
+                "trail_stop": round(pos_obj["trail_stop"], 6),
+                "est_liq_price": round(est_liq_price, 6),
+                "risk_usdt": round(risk_usdt, 2),
+                **qt_entry,
+            }
+        )
+
+    # Phase 2B: Scan Independent Sleeve B (WICK) if enabled in active profile
+    if profile.enable_wick_sleeve:
+        for sym in profile.universe:
+            fr = frames.get(sym)
+            if fr is None:
                 continue
-
-            idx = len(perp) - 1
-            b = perp[idx]
-            prev_seen_ms = int(state["last_bar_ms_by_symbol"].get(sym, 0))
-            state["last_bar_ms_by_symbol"][sym] = b.close_time_ms
-
-            closes = [c.close for c in perp]
-            ema50_d = compute_ema_series(closes, 50)[idx]
-            ema150_d = compute_ema_series(closes, 150)[idx]
-            stoch_k_series, _ = compute_stoch_rsi_kd(closes)
-            stoch_k_now = stoch_k_series[idx]
-            stoch_k_prev = stoch_k_series[idx - 1]
-            recent_os = min(stoch_k_series[idx - 2 : idx + 1]) <= 25.0
-            recent_ob = max(stoch_k_series[idx - 2 : idx + 1]) >= 75.0
-
-            win_d = perp[idx - 24 : idx]
-            hi_d = max(c.high for c in win_d)
-            lo_d = min(c.low for c in win_d)
-            avg_vol_d = sum(c.volume for c in win_d) / len(win_d)
-            vol_ratio_d = (b.volume / avg_vol_d) if avg_vol_d > 0 else 0.0
-            vah_d, val_d = _causal_vp_va(perp, idx, lookback=42, bins=28)
-            spot_map = {c.open_time_ms: c for c in spot}
-            sbs_d = [spot_map[perp[k].open_time_ms] for k in range(idx - 2, idx + 1) if perp[k].open_time_ms in spot_map]
-            sv_d = sum(x.volume for x in sbs_d)
-            si_d = (sum(x.cvd_delta for x in sbs_d) / sv_d) if sv_d > 0 else 0.0
-            sbs_2 = [spot_map[perp[k].open_time_ms] for k in range(idx - 1, idx + 1) if perp[k].open_time_ms in spot_map]
-            sv_2 = sum(x.volume for x in sbs_2)
-            si_2 = (sum(x.cvd_delta for x in sbs_2) / sv_2) if sv_2 > 0 else 0.0
-
-            dist_hi_pct = ((hi_d - b.close) / b.close) * 100.0 if b.close > 0 else 0.0
-            dist_lo_pct = ((b.close - lo_d) / b.close) * 100.0 if b.close > 0 else 0.0
-            macro_bias_d = "BULL" if ema50_d > ema150_d else "BEAR"
-            va_pos_d = "ABOVE_VAH" if b.close > vah_d else ("BELOW_VAL" if b.close < val_d else "INSIDE_VA")
-            pinned_long = stoch_k_now >= 95.0 and stoch_k_prev >= 95.0
-            pinned_short = stoch_k_now <= 5.0 and stoch_k_prev <= 5.0
-            stoch_pinned = (macro_bias_d == "BULL" and pinned_long) or (macro_bias_d == "BEAR" and pinned_short)
-
-            # 1. Manage existing open PAPER positions (both CTA `sym` and WICK `sym:WICK`)
-            if b.close_time_ms > prev_seen_ms:
-                for pkey in (sym, f"{sym}:WICK"):
-                    if pkey in state["open_positions"]:
-                        _manage_position_on_bar(
-                            pkey,
-                            state["open_positions"][pkey],
-                            perp,
-                            idx,
-                            funding,
-                            prev_seen_ms,
-                            state,
-                            cb,
-                            reporter,
-                            closed_now,
-                        )
-
-            atr = b.close * (compute_causal_atr_pct(perp, idx, 14) / 100.0)
-            is_priority = sym in PRIORITY_MAJORS
-            is_sat = sym in SATELLITE_SYMBOLS
-
-            # 2A. Scan Sleeve A: Breakout CTA + StochRSI NOT_PINNED_95 guard
-            if sym not in state["open_positions"] and (not cb_locked) and macro["regime"] != "HALT" and atr > 0:
-                open_core = sum(
-                    1
-                    for p in state["open_positions"].values()
-                    if p.get("sleeve", "CTA") == "CTA" and p["symbol"] in CORE_SYMBOLS
-                )
-                open_sat = sum(
-                    1
-                    for p in state["open_positions"].values()
-                    if p.get("sleeve", "CTA") == "CTA" and p["symbol"] in SATELLITE_SYMBOLS
-                )
-                wk_used = int(state["week_counts"].get(wk_key, 0))
-
-                slot_ok = (
-                    (open_sat < 1)
-                    if is_sat
-                    else (
-                        (open_core < 4 if is_priority else open_core < 3)
-                        and (is_priority or wk_used < 5)
-                    )
-                )
-                d = (
-                    "LONG"
-                    if (b.close > hi_d and b.close > b.open)
-                    else ("SHORT" if (b.close < lo_d and b.close < b.open) else None)
-                )
-                if slot_ok and d:
-                    is_long = d == "LONG"
-                    macro_ok = (is_long and ema50_d > ema150_d) or ((not is_long) and ema50_d < ema150_d)
-                    vol_ok = vol_ratio_d >= 1.05
-                    spot_ok = (si_d > 0.0) if is_long else (si_d < 0.0)
-                    vp_ok = (b.close > vah_d) if is_long else (b.close < val_d)
-                    not_pinned = not ((is_long and pinned_long) or ((not is_long) and pinned_short))
-
-                    if macro_ok and vol_ok and spot_ok and vp_ok and not_pinned:
-                        _, fr_z = _funding_zscore(funding, b.close_time_ms)
-                        with_crowd = (is_long and fr_z >= 1.5) or ((not is_long) and fr_z <= -1.5)
-                        rmult = (0.5 if is_sat else 1.0) * (0.5 if with_crowd else 1.0) * float(macro["size_multiplier"])
-                        if rmult > 0:
-                            entry = b.close * (1.0 + SLIP_ONE_WAY if is_long else 1.0 - SLIP_ONE_WAY)
-                            sl_dist = max(b.close * 0.015, atr * 3.0)
-                            sl_pct = (sl_dist / entry) * 100.0
-                            leverage, est_liq_pct = compute_smart_isolated_leverage(sl_pct, min_leverage=5.0, max_leverage=20.0)
-                            est_liq_price = entry * (1.0 - est_liq_pct / 100.0) if is_long else entry * (1.0 + est_liq_pct / 100.0)
-
-                            risk_usdt = state["equity_usdt"] * 0.01 * rmult
-                            full_qty = min(
-                                risk_usdt / (sl_dist + entry * (FEE_RT + 2.0 * SLIP_ONE_WAY)),
-                                (state["equity_usdt"] * leverage) / entry,
-                            )
-                            q1 = full_qty * 0.50
-                            notional_1 = q1 * entry
-                            margin_1 = round(notional_1 / leverage, 2)
-                            p2 = entry + 0.80 * sl_dist if is_long else entry - 0.80 * sl_dist
-                            p3 = entry + 1.60 * sl_dist if is_long else entry - 1.60 * sl_dist
-
-                            pos_obj = {
-                                "sleeve": "CTA",
-                                "symbol": sym,
-                                "tier": "SATELLITE" if is_sat else "CORE",
-                                "direction": d,
-                                "leverage": leverage,
-                                "margin_allocated_usdt": margin_1,
-                                "est_liq_price": round(est_liq_price, 6),
-                                "opened_at_ms": b.close_time_ms,
-                                "entry": entry,
-                                "qty": q1,
-                                "notional": notional_1,
-                                "risk_usdt": risk_usdt,
-                                "trail_stop": entry - sl_dist if is_long else entry + sl_dist,
-                                "extreme": entry,
-                                "funding_pnl": 0.0,
-                                "legs_filled": 1,
-                                "pending_legs": [
-                                    {"px": p2, "qty": full_qty * 0.30, "filled": False},
-                                    {"px": p3, "qty": full_qty * 0.20, "filled": False},
-                                ],
-                            }
-                            state["open_positions"][sym] = pos_obj
-                            state["week_counts"][wk_key] = wk_used + 1
-                            new_entries.append(
-                                {
-                                    "sleeve": "CTA",
-                                    "symbol": sym,
-                                    "tier": pos_obj["tier"],
-                                    "direction": d,
-                                    "leverage": leverage,
-                                    "margin_allocated_usdt": margin_1,
-                                    "entry": round(entry, 6),
-                                    "trail_stop": round(pos_obj["trail_stop"], 6),
-                                    "est_liq_price": round(est_liq_price, 6),
-                                    "risk_usdt": round(risk_usdt, 2),
-                                }
-                            )
-
-            # 2B. Scan Independent Sleeve B: Trend Liquidation Wick + StochRSI Flush (W1B)
+            b = fr["bar"]
+            cb_locked, cb_reason = cb.is_locked(b.close_time_ms, state["equity_usdt"])
             w_key = f"{sym}:WICK"
             open_wick = sum(1 for p in state["open_positions"].values() if p.get("sleeve") == "WICK")
             rng = b.high - b.low
+            atr = fr["atr"]
+            if (
+                w_key in state["open_positions"]
+                or open_wick >= profile.max_wick_slots
+                or cb_locked
+                or macro["regime"] == "HALT"
+                or atr <= 0
+                or rng < 0.9 * atr
+            ):
+                continue
+
             lw_ratio = ((min(b.open, b.close) - b.low) / rng) if rng > 0 else 0.0
             uw_ratio = ((b.high - max(b.open, b.close)) / rng) if rng > 0 else 0.0
             close_pos = ((b.close - b.low) / rng) if rng > 0 else 0.5
-
+            w_dir = None
+            raw_sl = b.close
             if (
-                w_key not in state["open_positions"]
-                and open_wick < MAX_WICK_SLOTS
-                and (not cb_locked)
-                and macro["regime"] != "HALT"
-                and atr > 0
-                and rng >= 0.9 * atr
+                fr["ema50_d"] > fr["ema150_d"]
+                and lw_ratio >= 0.50
+                and close_pos >= 0.65
+                and fr["recent_os"]
+                and fr["si_2"] > 0.0
             ):
-                w_dir = None
-                raw_sl = b.close
-                if ema50_d > ema150_d and lw_ratio >= 0.50 and close_pos >= 0.65 and recent_os and si_2 > 0.0:
-                    w_dir = "LONG"
-                    raw_sl = min(b.low - 0.25 * atr, b.close - 1.5 * atr)
-                elif ema50_d < ema150_d and uw_ratio >= 0.50 and close_pos <= 0.35 and recent_ob and si_2 < 0.0:
-                    w_dir = "SHORT"
-                    raw_sl = max(b.high + 0.25 * atr, b.close + 1.5 * atr)
+                w_dir = "LONG"
+                raw_sl = min(b.low - 0.25 * atr, b.close - 1.5 * atr)
+            elif (
+                fr["ema50_d"] < fr["ema150_d"]
+                and uw_ratio >= 0.50
+                and close_pos <= 0.35
+                and fr["recent_ob"]
+                and fr["si_2"] < 0.0
+            ):
+                w_dir = "SHORT"
+                raw_sl = max(b.high + 0.25 * atr, b.close + 1.5 * atr)
 
-                if w_dir is not None:
-                    is_long = w_dir == "LONG"
-                    _, fr_z = _funding_zscore(funding, b.close_time_ms)
-                    with_crowd = (is_long and fr_z >= 1.5) or ((not is_long) and fr_z <= -1.5)
-                    rmult = (0.5 if is_sat else 1.0) * (0.5 if with_crowd else 1.0) * float(macro["size_multiplier"])
-                    if rmult > 0:
-                        entry = b.close * (1.0 + SLIP_ONE_WAY if is_long else 1.0 - SLIP_ONE_WAY)
-                        sl_dist = max(abs(entry - raw_sl), b.close * 0.015, atr * 1.0)
-                        sl_pct = (sl_dist / entry) * 100.0
-                        leverage, est_liq_pct = compute_smart_isolated_leverage(sl_pct, min_leverage=5.0, max_leverage=20.0)
-                        est_liq_price = entry * (1.0 - est_liq_pct / 100.0) if is_long else entry * (1.0 + est_liq_pct / 100.0)
+            if w_dir is None:
+                continue
 
-                        risk_usdt = state["equity_usdt"] * (WICK_RISK_PCT / 100.0) * rmult
-                        qty = min(
-                            risk_usdt / (sl_dist + entry * (FEE_RT + 2.0 * SLIP_ONE_WAY)),
-                            (state["equity_usdt"] * leverage) / entry,
-                        )
-                        notional = qty * entry
-                        margin = round(notional / leverage, 2)
+            is_long = w_dir == "LONG"
+            is_sat = sym in profile.satellite_symbols
+            _, fr_z = _funding_zscore(fr["funding"], b.close_time_ms)
+            with_crowd = (is_long and fr_z >= 1.5) or ((not is_long) and fr_z <= -1.5)
+            rmult = (0.5 if is_sat else 1.0) * (0.5 if with_crowd else 1.0) * float(macro["size_multiplier"])
+            if rmult <= 0:
+                continue
 
-                        w_obj = {
-                            "sleeve": "WICK",
-                            "symbol": sym,
-                            "tier": "SATELLITE" if is_sat else "CORE",
-                            "direction": w_dir,
-                            "leverage": leverage,
-                            "margin_allocated_usdt": margin,
-                            "est_liq_price": round(est_liq_price, 6),
-                            "opened_at_ms": b.close_time_ms,
-                            "entry": entry,
-                            "qty": qty,
-                            "notional": notional,
-                            "risk_usdt": risk_usdt,
-                            "trail_stop": entry - sl_dist if is_long else entry + sl_dist,
-                            "extreme": entry,
-                            "funding_pnl": 0.0,
-                            "legs_filled": 1,
-                            "pending_legs": [],
-                        }
-                        state["open_positions"][w_key] = w_obj
-                        new_entries.append(
-                            {
-                                "sleeve": "WICK",
-                                "symbol": sym,
-                                "tier": w_obj["tier"],
-                                "direction": w_dir,
-                                "leverage": leverage,
-                                "margin_allocated_usdt": margin,
-                                "entry": round(entry, 6),
-                                "trail_stop": round(w_obj["trail_stop"], 6),
-                                "est_liq_price": round(est_liq_price, 6),
-                                "risk_usdt": round(risk_usdt, 2),
-                            }
-                        )
+            entry = b.close * (1.0 + slip_one_way if is_long else 1.0 - slip_one_way)
+            sl_dist = max(abs(entry - raw_sl), b.close * 0.015, atr * 1.0)
+            risk_usdt = state["equity_usdt"] * (profile.wick_risk_pct / 100.0) * rmult
 
-            # 3. Build rich live per-coin diagnostic telemetry (CTA + WICK + StochRSI)
-            active_pos = state["open_positions"].get(sym) or state["open_positions"].get(w_key)
-            if active_pos:
-                block_msg = f"OPEN {active_pos.get('sleeve', 'CTA')} {active_pos['direction']}"
-            elif macro["regime"] == "HALT":
-                block_msg = "MACRO HALT"
-            elif cb_locked:
-                block_msg = "KILL-SWITCH LOCKED"
-            elif stoch_pinned:
-                block_msg = f"StochRSI pinned ({stoch_k_now:.0f})"
-            elif macro_bias_d == "BULL" and b.close <= hi_d:
-                block_msg = f"Need +{dist_hi_pct:.2f}% to 4d High"
-            elif macro_bias_d == "BEAR" and b.close >= lo_d:
-                block_msg = f"Need -{dist_lo_pct:.2f}% to 4d Low"
-            elif vol_ratio_d < 1.05:
-                block_msg = f"Low vol ({vol_ratio_d:.2f}x < 1.05x)"
-            elif (macro_bias_d == "BULL" and va_pos_d != "ABOVE_VAH") or (macro_bias_d == "BEAR" and va_pos_d != "BELOW_VAL"):
-                block_msg = f"VP gate ({va_pos_d})"
-            elif (macro_bias_d == "BULL" and si_d <= 0) or (macro_bias_d == "BEAR" and si_d >= 0):
-                block_msg = f"Spot CVD opposed ({si_d:+.2f})"
-            else:
-                block_msg = "READY / TRIGGERED"
+            if profile.max_same_dir_heat_pct is not None and state["equity_usdt"] > 0:
+                cur_dir_heat = (
+                    sum(p["risk_usdt"] for p in state["open_positions"].values() if p["direction"] == w_dir)
+                    / state["equity_usdt"]
+                ) * 100.0
+                cand_heat = (risk_usdt / state["equity_usdt"]) * 100.0
+                if (cur_dir_heat + cand_heat) > profile.max_same_dir_heat_pct + 1e-9:
+                    continue
 
-            if w_key in state["open_positions"]:
-                wick_status = f"OPEN WICK {state['open_positions'][w_key]['direction']}"
-            elif macro_bias_d == "BULL":
-                wick_status = "FLUSH ARMED (<=25)" if recent_os else f"Await Stoch<=25 ({stoch_k_now:.0f})"
-            else:
-                wick_status = "SPIKE ARMED (>=75)" if recent_ob else f"Await Stoch>=75 ({stoch_k_now:.0f})"
+            sl_pct = (sl_dist / entry) * 100.0
+            leverage, est_liq_pct = compute_smart_isolated_leverage(sl_pct, min_leverage=5.0, max_leverage=20.0)
+            est_liq_price = entry * (1.0 - est_liq_pct / 100.0) if is_long else entry * (1.0 + est_liq_pct / 100.0)
 
-            ticker = live_tickers.get(sym, {})
-            live_px = float(ticker.get("last_price", b.close))
-            change_24h = float(ticker.get("price_change_pct_24h", 0.0))
-            live_dist_hi_pct = ((hi_d - live_px) / live_px) * 100.0 if live_px > 0 else 0.0
-            live_dist_lo_pct = ((live_px - lo_d) / live_px) * 100.0 if live_px > 0 else 0.0
-            live_va_pos = "ABOVE_VAH" if live_px > vah_d else ("BELOW_VAL" if live_px < val_d else "INSIDE_VA")
-            live_breaking = (macro_bias_d == "BULL" and live_px > hi_d) or (macro_bias_d == "BEAR" and live_px < lo_d)
+            qty = min(
+                risk_usdt / (sl_dist + entry * (fee_rt + 2.0 * slip_one_way)),
+                (state["equity_usdt"] * leverage) / entry,
+            )
+            notional = qty * entry
+            margin = round(notional / leverage, 2)
+            init_stop = entry - sl_dist if is_long else entry + sl_dist
 
-            unrealized_pnl = None
-            if active_pos:
-                upnl = (
-                    (live_px - active_pos["entry"]) * active_pos["qty"]
-                    if active_pos["direction"] == "LONG"
-                    else (active_pos["entry"] - live_px) * active_pos["qty"]
-                )
-                unrealized_pnl = round(upnl, 2)
-                live_status = f"OPEN {active_pos.get('sleeve', 'CTA')} {active_pos['direction']} ({'+' if upnl >= 0 else ''}${upnl:.2f})"
-            elif macro["regime"] == "HALT":
-                live_status = "MACRO HALT"
-            elif cb_locked:
-                live_status = "KILL-SWITCH LOCKED"
-            elif macro_bias_d == "BULL":
-                if live_px > hi_d:
-                    live_status = f"BREAKING 4d HI (+{-live_dist_hi_pct:.2f}%) · AWAIT 4H"
-                else:
-                    live_status = f"LIVE +{live_dist_hi_pct:.2f}% to 4d High"
-            else:
-                if live_px < lo_d:
-                    live_status = f"BREAKING 4d LO (-{-live_dist_lo_pct:.2f}%) · AWAIT 4H"
-                else:
-                    live_status = f"LIVE -{live_dist_lo_pct:.2f}% to 4d Low"
-
-            diagnostics[sym] = {
-                "live_price": round(live_px, 6),
-                "change_24h_pct": round(change_24h, 2),
-                "close": round(b.close, 6),
-                "macro_bias": macro_bias_d,
-                "stoch_rsi_k": round(stoch_k_now, 1),
-                "stoch_pinned": stoch_pinned,
-                "wick_status": wick_status,
-                "dist_to_high_pct": round(dist_hi_pct, 2),
-                "dist_to_low_pct": round(dist_lo_pct, 2),
-                "live_dist_to_high_pct": round(live_dist_hi_pct, 2),
-                "live_dist_to_low_pct": round(live_dist_lo_pct, 2),
-                "vol_ratio": round(vol_ratio_d, 2),
-                "va_position": va_pos_d,
-                "live_va_position": live_va_pos,
-                "live_breaking": live_breaking,
-                "live_status": live_status,
-                "unrealized_pnl_usdt": unrealized_pnl,
-                "spot_cvd": round(si_d, 3),
-                "blocking_reason": block_msg,
-                "bar_close_ms": b.close_time_ms,
-                "price_updated_utc": now_utc.isoformat(),
+            w_obj = {
+                "sleeve": "WICK",
+                "strategy_version": strategy_version,
+                "git_sha": git_sha,
+                "code_hash": code_hash,
+                "config_hash": config_hash,
+                "symbol": sym,
+                "tier": "SATELLITE" if is_sat else "CORE",
+                "direction": w_dir,
+                "leverage": leverage,
+                "margin_allocated_usdt": margin,
+                "est_liq_price": round(est_liq_price, 6),
+                "opened_at_ms": b.close_time_ms,
+                "initial_stop": init_stop,
+                "entry": entry,
+                "qty": qty,
+                "notional": notional,
+                "risk_usdt": risk_usdt,
+                "trail_stop": init_stop,
+                "extreme": entry,
+                "funding_pnl": 0.0,
+                "legs_filled": 1,
+                "pending_legs": [],
             }
+            state["open_positions"][w_key] = w_obj
+            entry_dirs_by_sym.setdefault(sym, w_dir)
+            qt_entry = compute_quote_drift_telemetry(b.close, book_tickers.get(sym), direction=w_dir)
+            new_entries.append(
+                {
+                    "sleeve": "WICK",
+                    "symbol": sym,
+                    "tier": w_obj["tier"],
+                    "direction": w_dir,
+                    "leverage": leverage,
+                    "margin_allocated_usdt": margin,
+                    "entry": round(entry, 6),
+                    "trail_stop": round(w_obj["trail_stop"], 6),
+                    "est_liq_price": round(est_liq_price, 6),
+                    "risk_usdt": round(risk_usdt, 2),
+                    **qt_entry,
+                }
+            )
 
-        _save_paper_state(state)
-        outbox = reporter.get_outbox_stats()
-        flush = reporter.flush_pending(dry_run=not outbox["configured"])
-    finally:
-        db.close()
+    # Phase 3: Update bar watermarks, live diagnostics, and quote drift telemetry
+    cb_locked, cb_reason = cb.is_locked(cycle_eval_ms, state["equity_usdt"])
+    for sym in profile.universe:
+        fr = frames.get(sym)
+        if fr is None:
+            continue
+        b = fr["bar"]
+        state.setdefault("last_bar_ms_by_symbol", {})[sym] = b.close_time_ms
+
+        hi_d = fr["hi_d"]
+        lo_d = fr["lo_d"]
+        vah_d = fr["vah_d"]
+        val_d = fr["val_d"]
+        si_d = fr["si_d"]
+        vol_ratio_d = fr["vol_ratio_d"]
+        stoch_k_now = fr["stoch_k_now"]
+        stoch_pinned = (fr["ema50_d"] > fr["ema150_d"] and fr["pinned_long"]) or (
+            fr["ema50_d"] <= fr["ema150_d"] and fr["pinned_short"]
+        )
+        macro_bias_d = "BULL" if fr["ema50_d"] > fr["ema150_d"] else "BEAR"
+        va_pos_d = "ABOVE_VAH" if b.close > vah_d else ("BELOW_VAL" if b.close < val_d else "INSIDE_VA")
+        dist_hi_pct = ((hi_d - b.close) / b.close) * 100.0 if b.close > 0 else 0.0
+        dist_lo_pct = ((b.close - lo_d) / b.close) * 100.0 if b.close > 0 else 0.0
+
+        w_key = f"{sym}:WICK"
+        active_pos = state["open_positions"].get(sym) or state["open_positions"].get(w_key)
+        if active_pos:
+            block_msg = f"OPEN {active_pos.get('sleeve', 'CTA')} {active_pos['direction']}"
+        elif macro["regime"] == "HALT":
+            block_msg = "MACRO HALT"
+        elif cb_locked:
+            block_msg = "KILL-SWITCH LOCKED"
+        elif stoch_pinned:
+            block_msg = f"StochRSI pinned ({stoch_k_now:.0f})"
+        elif macro_bias_d == "BULL" and b.close <= hi_d:
+            block_msg = f"Need +{dist_hi_pct:.2f}% to 4d High"
+        elif macro_bias_d == "BEAR" and b.close >= lo_d:
+            block_msg = f"Need -{dist_lo_pct:.2f}% to 4d Low"
+        elif vol_ratio_d < 1.05:
+            block_msg = f"Low vol ({vol_ratio_d:.2f}x < 1.05x)"
+        elif (macro_bias_d == "BULL" and va_pos_d != "ABOVE_VAH") or (
+            macro_bias_d == "BEAR" and va_pos_d != "BELOW_VAL"
+        ):
+            block_msg = f"VP gate ({va_pos_d})"
+        elif (macro_bias_d == "BULL" and si_d <= 0) or (macro_bias_d == "BEAR" and si_d >= 0):
+            block_msg = f"Spot CVD opposed ({si_d:+.2f})"
+        else:
+            block_msg = "READY / TRIGGERED"
+
+        if not profile.enable_wick_sleeve:
+            wick_status = "DISABLED (CTA-ONLY)"
+        elif w_key in state["open_positions"]:
+            wick_status = f"OPEN WICK {state['open_positions'][w_key]['direction']}"
+        elif macro_bias_d == "BULL":
+            wick_status = "FLUSH ARMED (<=25)" if fr["recent_os"] else f"Await Stoch<=25 ({stoch_k_now:.0f})"
+        else:
+            wick_status = "SPIKE ARMED (>=75)" if fr["recent_ob"] else f"Await Stoch>=75 ({stoch_k_now:.0f})"
+
+        ticker = live_tickers.get(sym, {})
+        live_px = float(ticker.get("last_price", b.close))
+        change_24h = float(ticker.get("price_change_pct_24h", 0.0))
+        live_dist_hi_pct = ((hi_d - live_px) / live_px) * 100.0 if live_px > 0 else 0.0
+        live_dist_lo_pct = ((live_px - lo_d) / live_px) * 100.0 if live_px > 0 else 0.0
+        live_va_pos = "ABOVE_VAH" if live_px > vah_d else ("BELOW_VAL" if live_px < val_d else "INSIDE_VA")
+        live_breaking = (macro_bias_d == "BULL" and live_px > hi_d) or (
+            macro_bias_d == "BEAR" and live_px < lo_d
+        )
+
+        unrealized_pnl = None
+        if active_pos:
+            upnl = (
+                (live_px - active_pos["entry"]) * active_pos["qty"]
+                if active_pos["direction"] == "LONG"
+                else (active_pos["entry"] - live_px) * active_pos["qty"]
+            )
+            unrealized_pnl = round(upnl, 2)
+            live_status = (
+                f"OPEN {active_pos.get('sleeve', 'CTA')} {active_pos['direction']} "
+                f"({'+' if upnl >= 0 else ''}${upnl:.2f})"
+            )
+        elif macro["regime"] == "HALT":
+            live_status = "MACRO HALT"
+        elif cb_locked:
+            live_status = "KILL-SWITCH LOCKED"
+        elif macro_bias_d == "BULL":
+            if live_px > hi_d:
+                live_status = f"BREAKING 4d HI (+{-live_dist_hi_pct:.2f}%) · AWAIT 4H"
+            else:
+                live_status = f"LIVE +{live_dist_hi_pct:.2f}% to 4d High"
+        else:
+            if live_px < lo_d:
+                live_status = f"BREAKING 4d LO (-{-live_dist_lo_pct:.2f}%) · AWAIT 4H"
+            else:
+                live_status = f"LIVE -{live_dist_lo_pct:.2f}% to 4d Low"
+
+        t_dir = entry_dirs_by_sym.get(sym) or ("LONG" if macro_bias_d == "BULL" else "SHORT")
+        event_type = "ENTRY" if sym in entry_dirs_by_sym else "SCAN"
+        qt = compute_quote_drift_telemetry(b.close, book_tickers.get(sym), direction=t_dir)
+        qt_record = {
+            "scanned_at_utc": now_utc.isoformat(),
+            "symbol": sym,
+            "bar_close_ms": b.close_time_ms,
+            "event_type": event_type,
+            "direction": t_dir,
+            "strategy_version": strategy_version,
+            **qt,
+        }
+        telemetry_rows.append(qt_record)
+
+        diagnostics[sym] = {
+            "live_price": round(live_px, 6),
+            "change_24h_pct": round(change_24h, 2),
+            "close": round(b.close, 6),
+            "macro_bias": macro_bias_d,
+            "stoch_rsi_k": round(stoch_k_now, 1),
+            "stoch_pinned": stoch_pinned,
+            "wick_status": wick_status,
+            "dist_to_high_pct": round(dist_hi_pct, 2),
+            "dist_to_low_pct": round(dist_lo_pct, 2),
+            "live_dist_to_high_pct": round(live_dist_hi_pct, 2),
+            "live_dist_to_low_pct": round(live_dist_lo_pct, 2),
+            "vol_ratio": round(vol_ratio_d, 2),
+            "va_position": va_pos_d,
+            "live_va_position": live_va_pos,
+            "live_breaking": live_breaking,
+            "live_status": live_status,
+            "unrealized_pnl_usdt": unrealized_pnl,
+            "spot_cvd": round(si_d, 3),
+            "blocking_reason": block_msg,
+            "bar_close_ms": b.close_time_ms,
+            "price_updated_utc": now_utc.isoformat(),
+            "quote_telemetry": qt,
+        }
+
+    return {
+        "new_entries": new_entries,
+        "closed_now": closed_now,
+        "diagnostics": diagnostics,
+        "telemetry_rows": telemetry_rows,
+        "cb_locked": cb_locked,
+        "cb_reason": cb_reason,
+    }
+
+
+def run_paper_cycle(
+    days_warmup: int = 35,
+    *,
+    allow_dirty: bool = False,
+    repo_root: Path | None = None,
+    profile_name: str | None = None,
+    lock_timeout_sec: float = 5.0,
+) -> dict[str, Any]:
+    """
+    Stateful hands-off 4H PAPER cycle:
+    - Enforces clean git working tree unless allow_dirty=True (dev override).
+    - Acquires file/OS mutex lock (`paper_execution.lock`) so cron and web API cannot race.
+    - Persists authoritative paper positions/trades in SQLite (`state.sqlite`) and writes
+      atomic derived snapshots (`paper_state.json`, `paper_scan_latest.json`, `macro_regime.json`).
+    - Logs non-invasive live `/fapi/v1/ticker/bookTicker` quote drift telemetry.
+    """
+    active_root = repo_root or ROOT
+    profile = get_strategy_profile(profile_name, default_profile=ACTIVE_PAPER_PROFILE)
+    tree_info = require_clean_working_tree(active_root, allow_dirty=allow_dirty)
+    git_sha = get_git_sha(active_root)
+    code_hash = compute_code_hash(active_root)
+    canonical_cfg = build_paper_canonical_config(profile)
+    config_hash = compute_config_hash(canonical_cfg)
+
+    with execution_lock(DATA_DIR, "paper_execution", timeout_sec=lock_timeout_sec):
+        now_ms = int(time.time() * 1000)
+        now_utc = datetime.now(tz=timezone.utc)
+        account_key = profile.name
+        version_identity = {
+            "strategy_version": profile.strategy_version,
+            "profile": profile.name,
+            "git_sha": git_sha,
+            "code_hash": code_hash,
+            "config_hash": config_hash,
+            "working_tree_status": str(tree_info["status"]),
+            "allow_dirty": allow_dirty,
+        }
+
+        macro = evaluate_macro_regime(CALENDAR_PATH, now_utc=now_utc)
+        atomic_write_json(CACHE_DIR / "macro_regime.json", macro)
+
+        db = StateDB(DATA_DIR / "state.sqlite")
+        try:
+            state = _load_paper_state(
+                db=db,
+                strategy_version=profile.strategy_version,
+                account_key=account_key,
+            )
+            state["version_identity"] = version_identity
+
+            cb = CircuitBreaker(
+                db,
+                daily_dd_limit_pct=profile.daily_dd_limit_pct,
+                max_consecutive_losses=profile.max_consecutive_losses,
+            )
+            reporter = SheetsReporter(db)
+            errors: list[str] = []
+
+            universe_list = list(profile.universe)
+            try:
+                live_tickers = fetch_perp_24hr_tickers(universe_list)
+            except Exception as exc:
+                live_tickers = {}
+                errors.append(f"live_tickers: {exc}")
+
+            try:
+                book_tickers = fetch_perp_book_tickers(universe_list)
+            except Exception as exc:
+                book_tickers = {}
+                errors.append(f"book_tickers: {exc}")
+
+            funding_days = max(35, days_warmup)
+            symbol_datasets: dict[str, dict[str, Any]] = {}
+            for sym in profile.universe:
+                try:
+                    spot_sym = profile.spot_symbol_map.get(sym, sym)
+                    perp = fetch_klines(sym, "4h", days=days_warmup, market="perp", end_time_ms=now_ms)
+                    spot = fetch_klines(spot_sym, "4h", days=days_warmup, market="spot", end_time_ms=now_ms)
+                    funding = fetch_funding_history(sym, days=funding_days, end_time_ms=now_ms)
+                    symbol_datasets[sym] = {
+                        "perp": perp,
+                        "spot": spot,
+                        "spot_map": {c.open_time_ms: c for c in spot},
+                        "funding": funding,
+                    }
+                except Exception as exc:
+                    errors.append(f"{sym}: {exc}")
+
+            cycle_res = process_paper_bar_cycle(
+                state=state,
+                cb=cb,
+                reporter=reporter,
+                profile=profile,
+                symbol_datasets=symbol_datasets,
+                macro=macro,
+                version_identity=version_identity,
+                now_utc=now_utc,
+                live_tickers=live_tickers,
+                book_tickers=book_tickers,
+            )
+
+            # SQLite is authoritative; JSON is derived atomic snapshot
+            db.save_paper_state(state, account_key=account_key)
+            if profile.name == ACTIVE_PAPER_PROFILE or account_key == "default":
+                _save_paper_state(state)
+
+            outbox = reporter.get_outbox_stats()
+            flush = reporter.flush_pending(dry_run=not outbox["configured"])
+            cycle_id = db.record_paper_cycle(
+                {
+                    "scanned_at_utc": now_utc.isoformat(),
+                    "strategy_version": profile.strategy_version,
+                    "git_sha": git_sha,
+                    "working_tree_status": str(tree_info["status"]),
+                    "allow_dirty": allow_dirty,
+                    "config_hash": config_hash,
+                    "code_hash": code_hash,
+                    "equity_usdt": state["equity_usdt"],
+                    "macro_regime": macro["regime"],
+                    "cb_locked": cycle_res["cb_locked"],
+                    "open_positions_count": len(state["open_positions"]),
+                    "new_entries_count": len(cycle_res["new_entries"]),
+                    "closed_count": len(cycle_res["closed_now"]),
+                    "errors": errors,
+                }
+            )
+            db.record_quote_telemetry(cycle_res["telemetry_rows"], cycle_id=cycle_id)
+        finally:
+            db.close()
+
+    shortfalls = [
+        r["implementation_shortfall_bps"]
+        for r in cycle_res["telemetry_rows"]
+        if r.get("implementation_shortfall_bps") is not None
+    ]
+    quote_drift_summary = {
+        "samples": len(shortfalls),
+        "mean_shortfall_bps": round(sum(shortfalls) / len(shortfalls), 3) if shortfalls else None,
+        "records": cycle_res["telemetry_rows"],
+    }
 
     summary = {
-        "strategy_version": FROZEN_STRATEGY_VERSION,
+        "strategy_version": profile.strategy_version,
+        "profile": profile.name,
+        "state_authority": "sqlite",
+        "git_sha": git_sha,
+        "code_hash": code_hash,
+        "config_hash": config_hash,
+        "working_tree_status": str(tree_info["status"]),
+        "allow_dirty": allow_dirty,
         "mode": "PAPER",
         "scanned_at_utc": now_utc.isoformat(),
         "equity_usdt": state["equity_usdt"],
         "macro_regime": macro["regime"],
-        "circuit_breaker_locked": cb_locked,
-        "circuit_breaker_reason": cb_reason,
+        "circuit_breaker_locked": cycle_res["cb_locked"],
+        "circuit_breaker_reason": cycle_res["cb_reason"],
         "open_positions_count": len(state["open_positions"]),
         "open_positions": list(state["open_positions"].keys()),
-        "new_entries": new_entries,
-        "closed_now": closed_now,
-        "diagnostics": diagnostics,
+        "new_entries": cycle_res["new_entries"],
+        "closed_now": cycle_res["closed_now"],
+        "diagnostics": cycle_res["diagnostics"],
+        "quote_drift_telemetry": quote_drift_summary,
         "sheets_outbox": outbox,
         "sheets_flush": flush,
         "errors": errors,
     }
-    (CACHE_DIR / "paper_scan_latest.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    atomic_write_json(CACHE_DIR / "paper_scan_latest.json", summary)
     return summary
 
 
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Run one 4H PAPER cycle")
+    parser.add_argument(
+        "--allow-dirty",
+        action="store_true",
+        help="Development override: allow execution on a dirty or untracked git working tree.",
+    )
+    parser.add_argument("--days-warmup", type=int, default=35)
+    parser.add_argument(
+        "--profile",
+        type=str,
+        default=None,
+        help=f"Strategy profile (default: BTCPERP_PROFILE or {ACTIVE_PAPER_PROFILE})",
+    )
+    parser.add_argument("--lock-timeout", type=float, default=5.0, help="Mutex lock wait timeout in seconds")
+    args = parser.parse_args()
+
+    try:
+        summary = run_paper_cycle(
+            days_warmup=args.days_warmup,
+            allow_dirty=args.allow_dirty,
+            profile_name=args.profile,
+            lock_timeout_sec=args.lock_timeout,
+        )
+    except DirtyWorkingTreeError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        raise SystemExit(2) from exc
+    except LockAcquisitionError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        raise SystemExit(3) from exc
+
+    print(json.dumps(summary, indent=2))
+
+
 if __name__ == "__main__":
-    print(json.dumps(run_paper_cycle(), indent=2))
+    main()
