@@ -118,7 +118,8 @@ async def brief_scheduler_loop(
         due, date_ict = is_brief_due(now, brief_time_ict=brief_time_ict)
         if due and not db.has_sent_brief(date_ict):
             try:
-                run_brief_once(
+                await asyncio.to_thread(
+                    run_brief_once,
                     builder,
                     db,
                     bot_client,

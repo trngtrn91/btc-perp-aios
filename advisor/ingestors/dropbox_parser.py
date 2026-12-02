@@ -4,10 +4,13 @@ import html
 import ipaddress
 import json
 import re
+import socket
 import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
+
+MAX_HTTP_BYTES = 512 * 1024
 
 from advisor.config import (
     X_INTEL_MAX_TTL_HOURS,
@@ -38,11 +41,17 @@ def extract_urls(text: str) -> list[str]:
     return [m.group(0).rstrip(".,);]") for m in _URL_RE.finditer(text or "")]
 
 
-def validate_allowed_url(url: str) -> IntelSourceType:
-    """SSRF allowlist: accepts ONLY https:// URLs on X/Twitter or YouTube public hosts."""
+def _assert_safe_fetch_url(
+    url: str, *, allow_hosts: frozenset[str], resolve_dns: bool = True
+) -> tuple[str, str]:
+    """Validate https:// scheme, no credentials, port 443, host allowlist, and global DNS IPs."""
     parsed = urllib.parse.urlsplit(url.strip())
     if parsed.scheme.lower() != "https":
         raise ValueError(f"Only https:// URLs are permitted (got {parsed.scheme!r})")
+    if parsed.username or parsed.password:
+        raise ValueError("URL credentials are forbidden")
+    if parsed.port not in (None, 443):
+        raise ValueError(f"Non-443 port forbidden: {parsed.port}")
     host = (parsed.hostname or "").lower()
     if not host:
         raise ValueError("URL missing hostname")
@@ -52,28 +61,43 @@ def validate_allowed_url(url: str) -> IntelSourceType:
     except ValueError as exc:
         if "Direct IP hosts are forbidden" in str(exc):
             raise
+    if host not in allow_hosts:
+        raise ValueError(f"Host {host!r} is outside Drop-Box SSRF allowlist")
+    if resolve_dns:
+        infos = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+        if not infos:
+            raise ValueError(f"DNS resolution returned no addresses for {host}")
+        for info in infos:
+            addr_raw = str(info[4][0]).split("%", 1)[0]
+            ip = ipaddress.ip_address(addr_raw)
+            if not ip.is_global:
+                raise ValueError(f"Blocked non-global resolved IP {ip} for host {host}")
+    return parsed.scheme.lower(), host
 
+
+def validate_allowed_url(url: str) -> IntelSourceType:
+    """SSRF allowlist: accepts ONLY https:// URLs on X/Twitter or YouTube public hosts."""
+    _, host = _assert_safe_fetch_url(
+        url, allow_hosts=ALLOWED_X_HOSTS | ALLOWED_YT_HOSTS, resolve_dns=False
+    )
     if host in ALLOWED_X_HOSTS:
         return "X"
-    if host in ALLOWED_YT_HOSTS:
-        return "YOUTUBE"
-    raise ValueError(f"Host {host!r} is outside Drop-Box SSRF allowlist")
+    return "YOUTUBE"
 
 
 class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
-        parsed = urllib.parse.urlsplit(newurl)
-        host = (parsed.hostname or "").lower()
-        if parsed.scheme.lower() != "https" or host not in ALLOWED_FETCH_HOSTS:
-            raise ValueError(f"Blocked unsafe redirect to {newurl}")
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+        resolved_url = urllib.parse.urljoin(req.full_url, newurl)
+        _assert_safe_fetch_url(resolved_url, allow_hosts=ALLOWED_FETCH_HOSTS, resolve_dns=True)
+        return super().redirect_request(req, fp, code, msg, headers, resolved_url)
 
 
 def default_http_get_text(url: str, *, timeout: int = 15) -> str:
+    _assert_safe_fetch_url(url, allow_hosts=ALLOWED_FETCH_HOSTS, resolve_dns=True)
     opener = urllib.request.build_opener(_SafeRedirectHandler())
     req = urllib.request.Request(url, headers={"User-Agent": "btc-perp-advisor/0.1"})
     with opener.open(req, timeout=timeout) as resp:
-        return resp.read().decode("utf-8", errors="replace")
+        return resp.read(MAX_HTTP_BYTES).decode("utf-8", errors="replace")
 
 
 def extract_youtube_video_id(url: str) -> str | None:
@@ -141,13 +165,14 @@ def ingest_dropbox_url(
 ) -> IntelItem:
     """Ingest an allowlisted X/Twitter or YouTube URL into an expiring IntelItem."""
     now = (now_utc or datetime.now(tz=timezone.utc)).astimezone(timezone.utc)
-    source_type = validate_allowed_url(url)
+    clean_url = url.strip()
+    source_type = validate_allowed_url(clean_url)
     parser_backend = ""
     raw_excerpt = ""
     distilled: dict[str, Any] | None = None
 
     if source_type == "X":
-        oembed_url = f"https://publish.x.com/oembed?url={urllib.parse.quote(url, safe='')}&omit_script=1&dnt=true"
+        oembed_url = f"https://publish.x.com/oembed?url={urllib.parse.quote(clean_url, safe='')}&omit_script=1&dnt=true"
         try:
             oembed_raw = http_get_text(oembed_url)
             oembed_obj = json.loads(oembed_raw)
@@ -159,7 +184,7 @@ def ingest_dropbox_url(
             raw_excerpt = ""
 
         if not raw_excerpt:
-            jina_url = f"https://r.jina.ai/{url}"
+            jina_url = f"https://r.jina.ai/{clean_url}"
             raw_excerpt = http_get_text(jina_url)[:8000]
             parser_backend = "x_jina_reader"
 

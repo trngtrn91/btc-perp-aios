@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -49,6 +50,12 @@ class TelegramBotClient:
         self.bot_token = bot_token.strip()
         self.min_send_interval_sec = min_send_interval_sec
         self._last_send_ts = 0.0
+        self._send_lock = threading.Lock()
+
+    def _redact(self, text: str) -> str:
+        if self.bot_token and self.bot_token in text:
+            return text.replace(self.bot_token, "<REDACTED>")
+        return text
 
     def _api_call(self, method: str, payload: dict[str, Any], *, timeout: int = 35) -> Any:
         if not self.bot_token:
@@ -66,7 +73,7 @@ class TelegramBotClient:
                 with urllib.request.urlopen(req, timeout=timeout) as resp:
                     parsed = json.loads(resp.read().decode("utf-8"))
                 if not parsed.get("ok"):
-                    raise RuntimeError(f"Telegram Bot API error: {parsed}")
+                    raise RuntimeError(self._redact(f"Telegram Bot API error: {parsed}"))
                 return parsed.get("result")
             except urllib.error.HTTPError as exc:
                 if exc.code == 429 and attempt < 2:
@@ -78,7 +85,13 @@ class TelegramBotClient:
                         pass
                     time.sleep(min(retry_after, 15.0))
                     continue
-                raise
+                raise RuntimeError(
+                    self._redact(f"Telegram Bot API {method} HTTP {exc.code}: {exc.reason}")
+                ) from None
+            except urllib.error.URLError as exc:
+                raise RuntimeError(
+                    self._redact(f"Telegram Bot API {method} network error: {exc.reason}")
+                ) from None
         raise RuntimeError(f"Telegram Bot API {method} failed")
 
     def get_updates(self, *, offset: int | None = None, timeout_sec: int = 30) -> list[dict[str, Any]]:
@@ -90,18 +103,19 @@ class TelegramBotClient:
 
     def send_message(self, chat_id: str, text: str) -> str | None:
         last_msg_id: str | None = None
-        for chunk in split_telegram_text(text):
-            elapsed = time.monotonic() - self._last_send_ts
-            if elapsed < self.min_send_interval_sec:
-                time.sleep(self.min_send_interval_sec - elapsed)
-            res = self._api_call(
-                "sendMessage",
-                {"chat_id": str(chat_id), "text": chunk, "disable_web_page_preview": True},
-                timeout=15,
-            )
-            self._last_send_ts = time.monotonic()
-            if isinstance(res, dict) and res.get("message_id") is not None:
-                last_msg_id = str(res["message_id"])
+        with self._send_lock:
+            for chunk in split_telegram_text(text):
+                elapsed = time.monotonic() - self._last_send_ts
+                if elapsed < self.min_send_interval_sec:
+                    time.sleep(self.min_send_interval_sec - elapsed)
+                res = self._api_call(
+                    "sendMessage",
+                    {"chat_id": str(chat_id), "text": chunk, "disable_web_page_preview": True},
+                    timeout=15,
+                )
+                self._last_send_ts = time.monotonic()
+                if isinstance(res, dict) and res.get("message_id") is not None:
+                    last_msg_id = str(res["message_id"])
         return last_msg_id
 
     def dispatch_dm(self, chat_id: str, text: str) -> str | None:

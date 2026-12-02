@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -129,24 +130,28 @@ class AdvisorDB:
     def __init__(self, db_path: str | Path) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self.conn = sqlite3.connect(str(self.db_path), timeout=15.0)
+        self._lock = threading.RLock()
+        self.conn = sqlite3.connect(str(self.db_path), timeout=15.0, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
-        self.conn.execute("PRAGMA journal_mode=WAL;")
-        self.conn.execute("PRAGMA busy_timeout=15000;")
-        self.conn.execute("PRAGMA foreign_keys=ON;")
-        self.conn.execute("PRAGMA synchronous=NORMAL;")
-        self.conn.executescript(ADVISOR_SCHEMA_SQL)
-        self.conn.commit()
+        with self._lock:
+            self.conn.execute("PRAGMA journal_mode=WAL;")
+            self.conn.execute("PRAGMA busy_timeout=15000;")
+            self.conn.execute("PRAGMA foreign_keys=ON;")
+            self.conn.execute("PRAGMA synchronous=NORMAL;")
+            self.conn.executescript(ADVISOR_SCHEMA_SQL)
+            self.conn.commit()
 
     def close(self) -> None:
-        self.conn.close()
+        with self._lock:
+            self.conn.close()
 
     def has_signal(self, source_chat_id: str, source_message_id: str) -> bool:
-        row = self.conn.execute(
-            "SELECT 1 FROM advisor_signals WHERE source_chat_id = ? AND source_message_id = ?",
-            (str(source_chat_id), str(source_message_id)),
-        ).fetchone()
-        return row is not None
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT 1 FROM advisor_signals WHERE source_chat_id = ? AND source_message_id = ?",
+                (str(source_chat_id), str(source_message_id)),
+            ).fetchone()
+            return row is not None
 
     def record_signal(
         self,
@@ -163,7 +168,7 @@ class AdvisorDB:
         expires_at_utc: datetime,
         source_chat_name: str = "",
     ) -> tuple[int, bool]:
-        with self.conn:
+        with self._lock, self.conn:
             cur = self.conn.execute(
                 """
                 INSERT OR IGNORE INTO advisor_signals (
@@ -200,7 +205,7 @@ class AdvisorDB:
     def record_manual_card(
         self, card: ManualExecutionCard, signal_id: int, rendered_text: str
     ) -> str:
-        with self.conn:
+        with self._lock, self.conn:
             self.conn.execute(
                 """
                 INSERT OR IGNORE INTO advisor_manual_cards (
@@ -250,7 +255,7 @@ class AdvisorDB:
     def mark_card_delivered(
         self, card_id: str, telegram_message_id: str | None, delivered_at_utc: datetime
     ) -> None:
-        with self.conn:
+        with self._lock, self.conn:
             self.conn.execute(
                 """
                 UPDATE advisor_manual_cards
@@ -278,7 +283,7 @@ class AdvisorDB:
         expires_at_utc: datetime,
     ) -> tuple[int, bool]:
         url_hash = hashlib.sha256(source_url.strip().encode("utf-8")).hexdigest()
-        with self.conn:
+        with self._lock, self.conn:
             cur = self.conn.execute(
                 """
                 INSERT OR IGNORE INTO advisor_intel_items (
@@ -313,40 +318,43 @@ class AdvisorDB:
             return int(row["id"]), inserted
 
     def list_recent_signals(self, since_utc: datetime, now_utc: datetime) -> list[dict[str, Any]]:
-        rows = self.conn.execute(
-            """
-            SELECT * FROM advisor_signals
-            WHERE created_at_utc >= ? AND expires_at_utc > ?
-            ORDER BY created_at_utc DESC, id DESC
-            """,
-            (to_iso_utc(since_utc), to_iso_utc(now_utc)),
-        ).fetchall()
-        return [dict(r) for r in rows]
+        with self._lock:
+            rows = self.conn.execute(
+                """
+                SELECT * FROM advisor_signals
+                WHERE created_at_utc >= ? AND expires_at_utc > ?
+                ORDER BY created_at_utc DESC, id DESC
+                """,
+                (to_iso_utc(since_utc), to_iso_utc(now_utc)),
+            ).fetchall()
+            return [dict(r) for r in rows]
 
     def list_active_cards(self, now_utc: datetime) -> list[dict[str, Any]]:
-        rows = self.conn.execute(
-            """
-            SELECT * FROM advisor_manual_cards
-            WHERE expires_at_utc > ?
-            ORDER BY created_at_utc DESC
-            """,
-            (to_iso_utc(now_utc),),
-        ).fetchall()
-        return [dict(r) for r in rows]
+        with self._lock:
+            rows = self.conn.execute(
+                """
+                SELECT * FROM advisor_manual_cards
+                WHERE expires_at_utc > ?
+                ORDER BY created_at_utc DESC
+                """,
+                (to_iso_utc(now_utc),),
+            ).fetchall()
+            return [dict(r) for r in rows]
 
     def list_active_intel(self, now_utc: datetime) -> list[dict[str, Any]]:
-        rows = self.conn.execute(
-            """
-            SELECT * FROM advisor_intel_items
-            WHERE expires_at_utc > ?
-            ORDER BY ticker ASC, created_at_utc DESC
-            """,
-            (to_iso_utc(now_utc),),
-        ).fetchall()
-        return [dict(r) for r in rows]
+        with self._lock:
+            rows = self.conn.execute(
+                """
+                SELECT * FROM advisor_intel_items
+                WHERE expires_at_utc > ?
+                ORDER BY ticker ASC, created_at_utc DESC
+                """,
+                (to_iso_utc(now_utc),),
+            ).fetchall()
+            return [dict(r) for r in rows]
 
     def purge_expired_raw_excerpts(self, cutoff_utc: datetime) -> int:
-        with self.conn:
+        with self._lock, self.conn:
             cur = self.conn.execute(
                 """
                 UPDATE advisor_intel_items
@@ -358,17 +366,19 @@ class AdvisorDB:
             return int(cur.rowcount)
 
     def has_sent_brief(self, brief_date_ict: str) -> bool:
-        row = self.conn.execute(
-            "SELECT 1 FROM advisor_briefs WHERE brief_date_ict = ? AND status = 'SENT'",
-            (brief_date_ict,),
-        ).fetchone()
-        return row is not None
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT 1 FROM advisor_briefs WHERE brief_date_ict = ? AND status = 'SENT'",
+                (brief_date_ict,),
+            ).fetchone()
+            return row is not None
 
     def get_latest_brief(self) -> dict[str, Any] | None:
-        row = self.conn.execute(
-            "SELECT * FROM advisor_briefs ORDER BY id DESC LIMIT 1"
-        ).fetchone()
-        return dict(row) if row is not None else None
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT * FROM advisor_briefs ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            return dict(row) if row is not None else None
 
     def record_brief(
         self,
@@ -387,7 +397,7 @@ class AdvisorDB:
     ) -> int:
         sent_iso = to_iso_utc(sent_at_utc) if sent_at_utc is not None else None
         sched_iso = to_iso_utc(scheduled_for_utc)
-        with self.conn:
+        with self._lock, self.conn:
             existing = self.conn.execute(
                 "SELECT id, status FROM advisor_briefs WHERE brief_date_ict = ?",
                 (brief_date_ict,),
@@ -446,14 +456,15 @@ class AdvisorDB:
             return int(cur.lastrowid or 0)
 
     def get_kv(self, key: str, default: Any = None) -> Any:
-        row = self.conn.execute(
-            "SELECT value_json FROM advisor_kv_state WHERE key = ?",
-            (key,),
-        ).fetchone()
-        return json.loads(row["value_json"]) if row is not None else default
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT value_json FROM advisor_kv_state WHERE key = ?",
+                (key,),
+            ).fetchone()
+            return json.loads(row["value_json"]) if row is not None else default
 
     def set_kv(self, key: str, value: Any, now_utc: datetime) -> None:
-        with self.conn:
+        with self._lock, self.conn:
             self.conn.execute(
                 """
                 INSERT INTO advisor_kv_state (key, value_json, updated_at_utc)
@@ -466,25 +477,28 @@ class AdvisorDB:
             )
 
     def get_daily_llm_count(self, date_utc: str) -> int:
-        val = self.get_kv(f"llm_daily:{date_utc}", 0)
-        return int(val or 0)
+        with self._lock:
+            val = self.get_kv(f"llm_daily:{date_utc}", 0)
+            return int(val or 0)
 
     def increment_daily_llm_count(self, date_utc: str, now_utc: datetime | None = None) -> int:
-        count = self.get_daily_llm_count(date_utc) + 1
-        self.set_kv(f"llm_daily:{date_utc}", count, now_utc or datetime.now(tz=timezone.utc))
-        return count
+        with self._lock:
+            count = self.get_daily_llm_count(date_utc) + 1
+            self.set_kv(f"llm_daily:{date_utc}", count, now_utc or datetime.now(tz=timezone.utc))
+            return count
 
     def check_and_record_chat_rate(
         self, chat_id: str, *, now_ts: float, max_per_hour: int = 10
     ) -> bool:
-        key = f"chat_rate:{chat_id}"
-        timestamps = [float(t) for t in (self.get_kv(key, []) or []) if (now_ts - float(t)) < 3600.0]
-        if len(timestamps) >= max_per_hour:
+        with self._lock:
+            key = f"chat_rate:{chat_id}"
+            timestamps = [float(t) for t in (self.get_kv(key, []) or []) if (now_ts - float(t)) < 3600.0]
+            if len(timestamps) >= max_per_hour:
+                self.set_kv(key, timestamps, datetime.fromtimestamp(now_ts, tz=timezone.utc))
+                return False
+            timestamps.append(now_ts)
             self.set_kv(key, timestamps, datetime.fromtimestamp(now_ts, tz=timezone.utc))
-            return False
-        timestamps.append(now_ts)
-        self.set_kv(key, timestamps, datetime.fromtimestamp(now_ts, tz=timezone.utc))
-        return True
+            return True
 
 
 class ReadOnlyCoreReader:
@@ -511,7 +525,14 @@ class ReadOnlyCoreReader:
         except Exception:
             return None
 
-    def load_snapshot(self, account_key: str = "default") -> CoreStateSnapshot:
+    def load_snapshot(
+        self, account_key: str = "default", *, now_utc: datetime | None = None
+    ) -> CoreStateSnapshot:
+        today_utc = (
+            (now_utc or datetime.now(tz=timezone.utc))
+            .astimezone(timezone.utc)
+            .strftime("%Y-%m-%d")
+        )
         cache_dir = self.core_data_dir / "cache"
         scan_latest = self._read_json_optional(cache_dir / "paper_scan_latest.json") or {}
         positioning = self._read_json_optional(cache_dir / "positioning_state.json") or {}
@@ -566,9 +587,21 @@ class ReadOnlyCoreReader:
                 week_counts_raw = json.loads(acc["week_counts_json"]) if acc is not None else {}
                 week_counts = {str(k): int(v) for k, v in week_counts_raw.items()}
 
-                cb_locked = bool(dr_row["locked"]) if dr_row is not None else False
-                cb_reason = str(dr_row["lock_reason"]) if (dr_row and dr_row["lock_reason"]) else None
-                if cyc_row is not None and bool(cyc_row["cb_locked"]):
+                cb_locked = (
+                    bool(dr_row["locked"])
+                    if (dr_row is not None and str(dr_row["date_utc"]) == today_utc)
+                    else False
+                )
+                cb_reason = (
+                    str(dr_row["lock_reason"])
+                    if (cb_locked and dr_row is not None and dr_row["lock_reason"])
+                    else None
+                )
+                if (
+                    cyc_row is not None
+                    and str(cyc_row["scanned_at_utc"]).startswith(today_utc)
+                    and bool(cyc_row["cb_locked"])
+                ):
                     cb_locked = True
 
                 return CoreStateSnapshot(

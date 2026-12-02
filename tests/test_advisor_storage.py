@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import tempfile
+import threading
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -309,6 +310,42 @@ class TestAdvisorStorage(unittest.TestCase):
                     conn.execute("DELETE FROM paper_account_state")
             finally:
                 conn.close()
+
+    def test_advisor_db_is_thread_safe_and_cb_lock_resets_next_utc_day(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = AdvisorDB(root / "advisor.sqlite")
+            errors: list[Exception] = []
+            try:
+                def worker(i: int) -> None:
+                    try:
+                        now = datetime(2026, 12, 2, 12, 0, tzinfo=timezone.utc)
+                        db.set_kv(f"thread_key_{i}", i, now)
+                        _ = db.get_kv(f"thread_key_{i}")
+                    except Exception as exc:
+                        errors.append(exc)
+
+                threads = [threading.Thread(target=worker, args=(i,)) for i in range(8)]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join()
+                self.assertEqual(errors, [])
+            finally:
+                db.close()
+
+            state_db_path = root / "state.sqlite"
+            sdb = StateDB(state_db_path)
+            sdb.save_paper_state({"strategy_version": "v3.2-cta-core", "mode": "PAPER", "equity_usdt": 10000.0})
+            sdb.get_or_init_daily_state("2026-12-01", 10000.0)
+            sdb.update_daily_state("2026-12-01", -350.0, 3, True, "DAILY_DD")
+            sdb.close()
+
+            reader = ReadOnlyCoreReader(state_db_path)
+            same_day = reader.load_snapshot(now_utc=datetime(2026, 12, 1, 23, 0, tzinfo=timezone.utc))
+            next_day = reader.load_snapshot(now_utc=datetime(2026, 12, 2, 0, 5, tzinfo=timezone.utc))
+            self.assertTrue(same_day.cb_locked)
+            self.assertFalse(next_day.cb_locked)
 
 
 if __name__ == "__main__":

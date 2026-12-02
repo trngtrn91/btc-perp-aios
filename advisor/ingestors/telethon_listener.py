@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timedelta, timezone
 from typing import Any, Protocol
 
@@ -167,7 +168,8 @@ async def run_telethon_listener(config: AdvisorConfig, processor: TelethonSignal
             return
         chat = await event.get_chat()
         chat_title = str(getattr(chat, "title", None) or getattr(chat, "username", None) or "")
-        processor.process_message(
+        await asyncio.to_thread(
+            processor.process_message,
             chat_id=str(getattr(event, "chat_id", "")),
             chat_name=chat_title,
             message_id=str(getattr(event, "id", "")),

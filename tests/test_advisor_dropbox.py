@@ -1,17 +1,24 @@
 from __future__ import annotations
 
+import socket
 import tempfile
 import unittest
+import urllib.error
+import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest.mock import patch
 
 from advisor.config import AdvisorConfig
 from advisor.ingestors.dropbox_parser import (
+    ALLOWED_FETCH_HOSTS,
+    _SafeRedirectHandler,
+    _assert_safe_fetch_url,
     extract_urls,
     ingest_dropbox_url,
     validate_allowed_url,
 )
-from advisor.ingestors.telegram_bot import DropBoxBotService
+from advisor.ingestors.telegram_bot import DropBoxBotService, TelegramBotClient
 from advisor.models import (
     CoreStateSnapshot,
     SymbolMarketSnapshot,
@@ -264,6 +271,51 @@ class TestAdvisorDropbox(unittest.TestCase):
                 self.assertEqual(db.get_kv("bot_last_update_id"), 3)
             finally:
                 db.close()
+
+    def test_ssrf_blocks_redirects_private_dns_credentials_ports_and_redacts_token(self) -> None:
+        # Credentials and non-443 ports blocked
+        for bad in (
+            "https://user:pass@x.com/desk/status/1",
+            "https://x.com:8443/desk/status/1",
+        ):
+            with self.assertRaises(ValueError):
+                validate_allowed_url(bad)
+
+        # Redirect handler blocks redirects to loopback, metadata IP, or untrusted host
+        handler = _SafeRedirectHandler()
+        orig_req = urllib.request.Request("https://x.com/desk/status/1")
+        for redir in (
+            "http://127.0.0.1/admin",
+            "https://169.254.169.254/latest/meta-data",
+            "https://evil.example.com/steal",
+            "http://x.com/downgrade",
+        ):
+            with self.assertRaises(ValueError):
+                handler.redirect_request(orig_req, None, 302, "Found", {}, redir)
+
+        # DNS resolution returning private IP is blocked even for allowlisted hostname
+        with patch(
+            "advisor.ingestors.dropbox_parser.socket.getaddrinfo",
+            return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443))],
+        ):
+            with self.assertRaises(ValueError):
+                _assert_safe_fetch_url(
+                    "https://x.com/desk/status/1",
+                    allow_hosts=ALLOWED_FETCH_HOSTS,
+                    resolve_dns=True,
+                )
+
+        # TelegramBotClient redacts bot token from network errors
+        secret_tok = "999999:SECRET_TEST_TOKEN_XYZ"
+        client = TelegramBotClient(secret_tok)
+        with patch(
+            "advisor.ingestors.telegram_bot.urllib.request.urlopen",
+            side_effect=urllib.error.URLError(f"Failed connecting to https://api.telegram.org/bot{secret_tok}/sendMessage"),
+        ):
+            with self.assertRaises(RuntimeError) as ctx:
+                client.send_message("123456", "hello")
+            self.assertNotIn(secret_tok, str(ctx.exception))
+            self.assertIn("<REDACTED>", str(ctx.exception))
 
 
 if __name__ == "__main__":
