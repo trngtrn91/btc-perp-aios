@@ -362,6 +362,7 @@ Position Size (Paper Equity: $10,000.00 | Risk: $100.00 / 1.00%):
 Gates: Core-6 OK | 4H EMA OK | Lev 14x OK | fr_z +0.42 (1.0x) | Macro ALLOW (1.0x) | Heat 1.00%/3.50%
 Warnings:      None (or e.g. CROWDED_FUNDING_0.5X, LEVERAGE_CLAMPED 18x->14x, CALLER_LEVERAGE_IGNORED)
 Source: Group "Alpha Desk" (msg #4812) | Signal TP ref: $81.50 | Expires: 2026-12-02 15:25 UTC
+Leg 1 risk: 0.50R | Max 3-leg initial-stop risk: 1.56R
 ADVISORY ONLY — No order placed. Verify mark price & isolated margin mode before submitting.
 ```
 
@@ -376,7 +377,7 @@ ADVISORY ONLY — No order placed. Verify mark price & isolated margin mode befo
   - `/status` -> Paper equity, open positions, Core slots, CB status, today's Brief status, active intel count.
   - `/grade <signal text>` -> Runs `signal_extractor` + `grader`; replies with **Manual Execution Card** (`PASS`) or failing gate list (`REJECT`).
   - **X / Twitter URL (`x.com`, `twitter.com`):**
-    1. Fetch `https://publish.twitter.com/oembed?url=<encoded_url>&omit_script=1` (`$0`, zero auth).
+    1. Fetch `https://publish.x.com/oembed?url=<encoded_url>&omit_script=1&dnt=true` (`$0`, zero auth).
     2. If oEmbed fails or returns truncated content (`< 80` chars / thread link), fallback to `https://r.jina.ai/<url>` (`$0` Markdown proxy, capped at `8,000` chars).
     3. Pass sanitized text to `llm_client.py` -> structured `IntelItem`.
   - **YouTube URL (`youtube.com`, `youtu.be`):**
@@ -412,7 +413,7 @@ Triggered daily at `19:15:00 Asia/Bangkok` (`12:15:00 UTC`) with catch-up window
 | `ADVISOR_TELETHON_SESSION` | Path to local Telethon session file | Slice B (`listen`) | `data/advisor_telethon.session` | Secret file |
 | `ADVISOR_WATCH_CHAT_IDS` | Comma-separated Telegram group/channel IDs or usernames | Slice B (`listen`) | `""` | Config |
 | `ADVISOR_DB_PATH` | Path to isolated Advisor SQLite file | Optional | `data/advisor.sqlite` | Config |
-| `ADVISOR_STATE_DB_PATH` | Read-only path to frozen core `state.sqlite` | Optional | `data/state.sqlite` | Config |
+| `ADVISOR_STATE_DB_PATH` | Read-only path to frozen core `state.sqlite` (`../btc-perp-aios/data/state.sqlite` in advisor worktree) | Optional | `data/state.sqlite` | Config |
 | `ADVISOR_BRIEF_TIME_ICT` | Daily Pre-NYC brief trigger time (`HH:MM` in `Asia/Bangkok`) | Optional | `19:15` | Config |
 | `ADVISOR_LLM_DAILY_CAP` | Hard daily cap on LLM API calls | Optional | `60` | Config |
 
