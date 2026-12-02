@@ -104,6 +104,9 @@ class TelegramBotClient:
                 last_msg_id = str(res["message_id"])
         return last_msg_id
 
+    def dispatch_dm(self, chat_id: str, text: str) -> str | None:
+        return self.send_message(chat_id, text)
+
 
 class DropBoxBotService:
     """Single-owner private @BotFather Drop-Box & /grade handler."""

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -10,6 +11,7 @@ from advisor.config import AdvisorConfig, SIGNAL_TTL_HOURS, load_config
 from advisor.grader import grade_signal, normalize_symbol
 from advisor.ingestors.signal_extractor import extract_trade_signal
 from advisor.ingestors.telegram_bot import DropBoxBotService, TelegramBotClient
+from advisor.ingestors.telethon_listener import TelethonSignalProcessor, run_telethon_listener
 from advisor.llm_client import GeminiRESTClient
 from advisor.market_context import MarketContextProvider
 from advisor.storage import AdvisorDB, ReadOnlyCoreReader
@@ -114,6 +116,25 @@ def cmd_bot(config: AdvisorConfig) -> int:
         db.close()
 
 
+def cmd_listen(config: AdvisorConfig) -> int:
+    db = AdvisorDB(config.advisor_db_path)
+    try:
+        notifier = TelegramBotClient(config.bot_token) if config.bot_token else None
+        processor = TelethonSignalProcessor(
+            config=config,
+            db=db,
+            bot_notifier=notifier,
+            core_reader=ReadOnlyCoreReader(config.state_db_path, core_data_dir=config.core_data_dir),
+            market_provider=MarketContextProvider(config.calendar_path),
+            llm_client=_build_llm_client(config, db),
+        )
+        print("[advisor.listen] Starting strictly read-only Telethon listener...", flush=True)
+        asyncio.run(run_telethon_listener(config, processor))
+        return 0
+    finally:
+        db.close()
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="advisor.cli", description="Read-only Track 3 Advisor CLI")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -123,6 +144,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("status", help="Show read-only core desk and advisor store status")
     sub.add_parser("bot", help="Run private @BotFather Drop-Box long-polling bot")
+    sub.add_parser("listen", help="Run strictly read-only Telethon group listener")
     return parser
 
 
@@ -136,6 +158,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_status(config)
     if args.command == "bot":
         return cmd_bot(config)
+    if args.command == "listen":
+        return cmd_listen(config)
     return 1
 
 
