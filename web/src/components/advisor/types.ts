@@ -38,6 +38,35 @@ export interface ManualCardItem {
   expires_at_utc: string;
 }
 
+export interface AdvisorPaperPosition {
+  position_id: string;
+  card_id: string;
+  signal_id: number | null;
+  symbol: string;
+  direction: "LONG" | "SHORT";
+  status: "OPEN" | "CLOSED_MANUAL" | "CLOSED_SL" | "CLOSED_LIQ";
+  entry_price: number;
+  initial_stop: number;
+  trail_stop: number;
+  est_liq_price: number;
+  leverage: number;
+  legs_filled: number;
+  pyramid_legs: PyramidLeg[];
+  qty: number;
+  notional_usdt: number;
+  margin_allocated_usdt: number;
+  risk_usdt: number;
+  fees_paid_usdt: number;
+  opened_at_utc: string;
+  closed_at_utc: string | null;
+  exit_price: number | null;
+  realized_pnl_usdt: number | null;
+  realized_r_multiple: number | null;
+  mark_price: number | null;
+  unrealized_pnl_usdt: number | null;
+  unrealized_r: number | null;
+}
+
 export interface SignalAuditItem {
   id: number;
   source_type: string;
@@ -83,6 +112,9 @@ export interface AdvisorStatusSummary {
   active_card_count: number;
   active_intel_count: number;
   recent_signal_count: number;
+  open_paper_count: number;
+  closed_paper_count: number;
+  advisor_realized_pnl_usdt: number;
 }
 
 export interface AdvisorApiResponse {
@@ -94,4 +126,7 @@ export interface AdvisorApiResponse {
   recent_signals: SignalAuditItem[];
   active_intel: IntelItem[];
   latest_brief: PreNycBrief | null;
+  open_paper_positions: AdvisorPaperPosition[];
+  closed_paper_positions: AdvisorPaperPosition[];
+  approved_card_ids: string[];
 }

@@ -1,136 +1,29 @@
 import fs from "node:fs";
-import path from "node:path";
 import { NextResponse } from "next/server";
 import type {
   AdvisorApiResponse,
+  AdvisorPaperPosition,
   IntelItem,
   ManualCardItem,
   PreNycBrief,
-  PyramidLeg,
   SignalAuditItem,
 } from "@/components/advisor/types";
+import {
+  DEFAULT_LLM_DAILY_CAP,
+  fetchLiveMarkPrices,
+  isFutureIso,
+  mapPaperPositionRow,
+  openAdvisorDbReadOnly,
+  parseJsonStringArray,
+  parsePyramidLegs,
+  resolveDbPath,
+  resolveEnvConfig,
+  tableExists,
+  type NodeSqliteDatabase,
+} from "@/lib/advisorDb";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
-
-const PROJECT_ROOT = path.resolve(process.cwd(), "..");
-const DEFAULT_DB_REL = path.join("data", "advisor.sqlite");
-const DEFAULT_LLM_DAILY_CAP = 60;
-
-interface NodeSqliteStatement {
-  all: (...params: unknown[]) => Record<string, unknown>[];
-  get: (...params: unknown[]) => Record<string, unknown> | undefined;
-}
-
-interface NodeSqliteDatabase {
-  prepare: (sql: string) => NodeSqliteStatement;
-  close: () => void;
-}
-
-interface NodeSqliteModule {
-  DatabaseSync: new (
-    filename: string,
-    options?: { readOnly?: boolean; timeout?: number },
-  ) => NodeSqliteDatabase;
-}
-
-async function loadNodeSqlite(): Promise<NodeSqliteModule> {
-  const proc = process as unknown as {
-    getBuiltinModule?: (id: string) => unknown;
-  };
-  const builtin = proc.getBuiltinModule?.("node:sqlite");
-  if (builtin) {
-    return builtin as NodeSqliteModule;
-  }
-  return (await import(/* webpackIgnore: true */ "node:sqlite")) as unknown as NodeSqliteModule;
-}
-
-function readDotEnvValue(key: string): string | undefined {
-  const envPath = path.join(PROJECT_ROOT, ".env");
-  if (!fs.existsSync(envPath)) {
-    return undefined;
-  }
-  try {
-    const raw = fs.readFileSync(envPath, "utf8");
-    for (const line of raw.split(/\r?\n/)) {
-      const trimmed = line.trim();
-      if (!trimmed || trimmed.startsWith("#")) continue;
-      const eqIdx = trimmed.indexOf("=");
-      if (eqIdx === -1) continue;
-      const k = trimmed.slice(0, eqIdx).trim();
-      if (k !== key) continue;
-      let val = trimmed.slice(eqIdx + 1).trim();
-      if (
-        (val.startsWith('"') && val.endsWith('"')) ||
-        (val.startsWith("'") && val.endsWith("'"))
-      ) {
-        val = val.slice(1, -1);
-      }
-      return val;
-    }
-  } catch {
-    return undefined;
-  }
-  return undefined;
-}
-
-function resolveEnvConfig(key: string, fallback: string): string {
-  const fromProc = process.env[key];
-  if (fromProc !== undefined && fromProc.trim() !== "") {
-    return fromProc.trim();
-  }
-  const fromFile = readDotEnvValue(key);
-  if (fromFile !== undefined && fromFile.trim() !== "") {
-    return fromFile.trim();
-  }
-  return fallback;
-}
-
-function resolveDbPath(): { absolute: string; display: string } {
-  const configured = resolveEnvConfig("ADVISOR_DB_PATH", DEFAULT_DB_REL);
-  const absolute = path.isAbsolute(configured)
-    ? configured
-    : path.resolve(PROJECT_ROOT, configured);
-  const display = path.relative(PROJECT_ROOT, absolute) || configured;
-  return { absolute, display: display.replace(/\\/g, "/") };
-}
-
-function parseJsonStringArray(raw: unknown): string[] {
-  if (typeof raw !== "string" || !raw.trim()) return [];
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    return parsed.map((item) => String(item)).filter((s) => s.length > 0);
-  } catch {
-    return [];
-  }
-}
-
-function parsePyramidLegs(raw: unknown): PyramidLeg[] {
-  if (typeof raw !== "string" || !raw.trim()) return [];
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    return parsed
-      .filter((item): item is Record<string, unknown> => typeof item === "object" && item !== null)
-      .map((item, idx) => ({
-        leg_num: Number(item.leg_num ?? idx + 1),
-        allocation_pct: Number(item.allocation_pct ?? 0),
-        price: Number(item.price ?? 0),
-        qty: Number(item.qty ?? 0),
-        notional_usdt: Number(item.notional_usdt ?? 0),
-        margin_usdt: Number(item.margin_usdt ?? 0),
-      }));
-  } catch {
-    return [];
-  }
-}
-
-function isFutureIso(isoStr: unknown, nowMs: number): boolean {
-  if (typeof isoStr !== "string" || !isoStr.trim()) return false;
-  const parsed = Date.parse(isoStr);
-  return Number.isFinite(parsed) && parsed > nowMs;
-}
 
 function emptyPayload(dbDisplay: string, dailyCap: number): AdvisorApiResponse {
   return {
@@ -146,18 +39,25 @@ function emptyPayload(dbDisplay: string, dailyCap: number): AdvisorApiResponse {
       active_card_count: 0,
       active_intel_count: 0,
       recent_signal_count: 0,
+      open_paper_count: 0,
+      closed_paper_count: 0,
+      advisor_realized_pnl_usdt: 0,
     },
     active_cards: [],
     recent_signals: [],
     active_intel: [],
     latest_brief: null,
+    open_paper_positions: [],
+    closed_paper_positions: [],
+    approved_card_ids: [],
   };
 }
 
 export async function GET() {
   const { absolute: dbPath, display: dbDisplay } = resolveDbPath();
   const capRaw = Number(resolveEnvConfig("ADVISOR_LLM_DAILY_CAP", String(DEFAULT_LLM_DAILY_CAP)));
-  const llmDailyCap = Number.isFinite(capRaw) && capRaw > 0 ? Math.floor(capRaw) : DEFAULT_LLM_DAILY_CAP;
+  const llmDailyCap =
+    Number.isFinite(capRaw) && capRaw > 0 ? Math.floor(capRaw) : DEFAULT_LLM_DAILY_CAP;
 
   if (!fs.existsSync(dbPath)) {
     return NextResponse.json(emptyPayload(dbDisplay, llmDailyCap));
@@ -165,8 +65,7 @@ export async function GET() {
 
   let db: NodeSqliteDatabase | null = null;
   try {
-    const { DatabaseSync } = await loadNodeSqlite();
-    db = new DatabaseSync(dbPath, { readOnly: true, timeout: 5000 });
+    db = await openAdvisorDbReadOnly(dbPath);
     const nowMs = Date.now();
     const todayUtc = new Date(nowMs).toISOString().slice(0, 10);
 
@@ -287,6 +186,57 @@ export async function GET() {
         }
       : null;
 
+    let openPaperRows: Record<string, unknown>[] = [];
+    let closedPaperRows: Record<string, unknown>[] = [];
+    let approvedCardIds: string[] = [];
+    let totalClosedCount = 0;
+    let totalRealizedPnl = 0;
+
+    if (tableExists(db, "advisor_paper_positions")) {
+      openPaperRows = db
+        .prepare(
+          `SELECT * FROM advisor_paper_positions
+           WHERE status = 'OPEN'
+           ORDER BY opened_at_utc DESC`,
+        )
+        .all();
+
+      closedPaperRows = db
+        .prepare(
+          `SELECT * FROM advisor_paper_positions
+           WHERE status != 'OPEN'
+           ORDER BY closed_at_utc DESC
+           LIMIT 20`,
+        )
+        .all();
+
+      approvedCardIds = db
+        .prepare(`SELECT DISTINCT card_id FROM advisor_paper_positions`)
+        .all()
+        .map((r) => String(r.card_id ?? ""))
+        .filter((s) => s.length > 0);
+
+      const summaryRow = db
+        .prepare(
+          `SELECT COUNT(*) AS cnt, COALESCE(SUM(realized_pnl_usdt), 0.0) AS total_pnl
+           FROM advisor_paper_positions
+           WHERE status != 'OPEN'`,
+        )
+        .get();
+      totalClosedCount = Number(summaryRow?.cnt ?? 0);
+      totalRealizedPnl = Number(summaryRow?.total_pnl ?? 0);
+    }
+
+    const openSymbols = openPaperRows.map((r) => String(r.symbol ?? ""));
+    const livePrices = openSymbols.length > 0 ? await fetchLiveMarkPrices(openSymbols) : {};
+
+    const openPaperPositions: AdvisorPaperPosition[] = openPaperRows.map((row) =>
+      mapPaperPositionRow(row, livePrices),
+    );
+    const closedPaperPositions: AdvisorPaperPosition[] = closedPaperRows.map((row) =>
+      mapPaperPositionRow(row, {}),
+    );
+
     let llmCallsToday = 0;
     const kvRow = db
       .prepare(`SELECT value_json FROM advisor_kv_state WHERE key = ? LIMIT 1`)
@@ -318,11 +268,17 @@ export async function GET() {
         active_card_count: activeCards.length,
         active_intel_count: activeIntel.length,
         recent_signal_count: recentSignals.length,
+        open_paper_count: openPaperPositions.length,
+        closed_paper_count: totalClosedCount,
+        advisor_realized_pnl_usdt: totalRealizedPnl,
       },
       active_cards: activeCards,
       recent_signals: recentSignals,
       active_intel: activeIntel,
       latest_brief: latestBrief,
+      open_paper_positions: openPaperPositions,
+      closed_paper_positions: closedPaperPositions,
+      approved_card_ids: approvedCardIds,
     };
 
     return NextResponse.json(payload);

@@ -4,9 +4,12 @@ import hashlib
 import json
 import sqlite3
 import threading
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+ADVISOR_SIDE_FRICTION = 0.0006  # 0.04% taker fee + 0.02% slippage matching core paper loop
 
 from advisor.models import (
     CorePositionSnapshot,
@@ -121,6 +124,35 @@ CREATE TABLE IF NOT EXISTS advisor_kv_state (
     value_json TEXT NOT NULL,
     updated_at_utc TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS advisor_paper_positions (
+    position_id TEXT PRIMARY KEY,
+    card_id TEXT UNIQUE NOT NULL,
+    signal_id INTEGER,
+    symbol TEXT NOT NULL,
+    direction TEXT NOT NULL CHECK (direction IN ('LONG', 'SHORT')),
+    status TEXT NOT NULL CHECK (status IN ('OPEN', 'CLOSED_MANUAL', 'CLOSED_SL', 'CLOSED_LIQ')),
+    entry_price REAL NOT NULL,
+    initial_stop REAL NOT NULL,
+    trail_stop REAL NOT NULL,
+    est_liq_price REAL NOT NULL,
+    leverage REAL NOT NULL,
+    legs_filled INTEGER NOT NULL CHECK (legs_filled BETWEEN 1 AND 3),
+    pyramid_legs_json TEXT NOT NULL,
+    qty REAL NOT NULL,
+    notional_usdt REAL NOT NULL,
+    margin_allocated_usdt REAL NOT NULL,
+    risk_usdt REAL NOT NULL,
+    fees_paid_usdt REAL NOT NULL DEFAULT 0.0,
+    opened_at_utc TEXT NOT NULL,
+    closed_at_utc TEXT,
+    exit_price REAL,
+    realized_pnl_usdt REAL,
+    realized_r_multiple REAL
+);
+
+CREATE INDEX IF NOT EXISTS idx_advisor_paper_status_opened
+    ON advisor_paper_positions (status, opened_at_utc DESC);
 """
 
 
@@ -499,6 +531,283 @@ class AdvisorDB:
             timestamps.append(now_ts)
             self.set_kv(key, timestamps, datetime.fromtimestamp(now_ts, tz=timezone.utc))
             return True
+
+    @staticmethod
+    def _row_to_paper_position(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "position_id": str(row["position_id"]),
+            "card_id": str(row["card_id"]),
+            "signal_id": int(row["signal_id"]) if row["signal_id"] is not None else None,
+            "symbol": str(row["symbol"]),
+            "direction": str(row["direction"]),
+            "status": str(row["status"]),
+            "entry_price": float(row["entry_price"]),
+            "initial_stop": float(row["initial_stop"]),
+            "trail_stop": float(row["trail_stop"]),
+            "est_liq_price": float(row["est_liq_price"]),
+            "leverage": float(row["leverage"]),
+            "legs_filled": int(row["legs_filled"]),
+            "pyramid_legs": json.loads(row["pyramid_legs_json"]),
+            "qty": float(row["qty"]),
+            "notional_usdt": float(row["notional_usdt"]),
+            "margin_allocated_usdt": float(row["margin_allocated_usdt"]),
+            "risk_usdt": float(row["risk_usdt"]),
+            "fees_paid_usdt": float(row["fees_paid_usdt"]),
+            "opened_at_utc": str(row["opened_at_utc"]),
+            "closed_at_utc": str(row["closed_at_utc"]) if row["closed_at_utc"] is not None else None,
+            "exit_price": float(row["exit_price"]) if row["exit_price"] is not None else None,
+            "realized_pnl_usdt": (
+                float(row["realized_pnl_usdt"]) if row["realized_pnl_usdt"] is not None else None
+            ),
+            "realized_r_multiple": (
+                float(row["realized_r_multiple"]) if row["realized_r_multiple"] is not None else None
+            ),
+        }
+
+    def approve_card_to_paper(
+        self,
+        card_id: str,
+        *,
+        fill_price: float | None = None,
+        opened_at_utc: datetime | None = None,
+    ) -> dict[str, Any]:
+        now_dt = opened_at_utc or datetime.now(tz=timezone.utc)
+        with self._lock, self.conn:
+            card = self.conn.execute(
+                "SELECT * FROM advisor_manual_cards WHERE card_id = ?",
+                (card_id,),
+            ).fetchone()
+            if card is None:
+                raise KeyError(f"Manual execution card not found: {card_id}")
+
+            exp_dt = datetime.fromisoformat(str(card["expires_at_utc"]).replace("Z", "+00:00"))
+            if exp_dt <= now_dt:
+                raise ValueError(f"Manual execution card {card_id} has expired")
+
+            existing = self.conn.execute(
+                "SELECT 1 FROM advisor_paper_positions WHERE card_id = ?",
+                (card_id,),
+            ).fetchone()
+            if existing is not None:
+                raise ValueError(f"Manual execution card {card_id} is already in the paper book")
+
+            resolved_fill = (
+                float(fill_price)
+                if (fill_price is not None and float(fill_price) > 0.0)
+                else float(card["entry_ref"])
+            )
+            if resolved_fill <= 0.0:
+                raise ValueError("Resolved entry fill price must be positive")
+
+            notional = float(card["leg1_notional_usdt"] or 0.0)
+            if notional <= 0.0:
+                notional = float(card["full_notional_usdt"]) * 0.5
+            leverage = max(1.0, float(card["suggested_leverage"]))
+            qty = notional / resolved_fill
+            margin = notional / leverage
+            fees = notional * ADVISOR_SIDE_FRICTION
+            position_id = f"pos-{str(card['symbol']).lower()}-{uuid.uuid4().hex[:10]}"
+
+            self.conn.execute(
+                """
+                INSERT INTO advisor_paper_positions (
+                    position_id, card_id, signal_id, symbol, direction, status,
+                    entry_price, initial_stop, trail_stop, est_liq_price, leverage,
+                    legs_filled, pyramid_legs_json, qty, notional_usdt,
+                    margin_allocated_usdt, risk_usdt, fees_paid_usdt, opened_at_utc
+                ) VALUES (?, ?, ?, ?, ?, 'OPEN', ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    position_id,
+                    str(card["card_id"]),
+                    card["signal_id"],
+                    str(card["symbol"]),
+                    str(card["direction"]),
+                    resolved_fill,
+                    float(card["initial_stop"]),
+                    float(card["initial_stop"]),
+                    float(card["est_liq_price"]),
+                    leverage,
+                    str(card["pyramid_legs_json"]),
+                    qty,
+                    notional,
+                    margin,
+                    float(card["risk_usdt"]),
+                    fees,
+                    to_iso_utc(now_dt),
+                ),
+            )
+            created = self.conn.execute(
+                "SELECT * FROM advisor_paper_positions WHERE position_id = ?",
+                (position_id,),
+            ).fetchone()
+            assert created is not None
+            return self._row_to_paper_position(created)
+
+    def list_open_paper_positions(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self.conn.execute(
+                """
+                SELECT * FROM advisor_paper_positions
+                WHERE status = 'OPEN'
+                ORDER BY opened_at_utc DESC
+                """
+            ).fetchall()
+            return [self._row_to_paper_position(row) for row in rows]
+
+    def list_closed_paper_positions(self, limit: int = 20) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self.conn.execute(
+                """
+                SELECT * FROM advisor_paper_positions
+                WHERE status != 'OPEN'
+                ORDER BY closed_at_utc DESC
+                LIMIT ?
+                """,
+                (int(limit),),
+            ).fetchall()
+            return [self._row_to_paper_position(row) for row in rows]
+
+    def add_pyramid_leg(
+        self,
+        position_id: str,
+        *,
+        fill_price: float | None = None,
+    ) -> dict[str, Any]:
+        with self._lock, self.conn:
+            row = self.conn.execute(
+                "SELECT * FROM advisor_paper_positions WHERE position_id = ?",
+                (position_id,),
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"Advisor paper position not found: {position_id}")
+            if str(row["status"]) != "OPEN":
+                raise ValueError(f"Position {position_id} is not OPEN")
+
+            legs_filled = int(row["legs_filled"])
+            if legs_filled >= 3:
+                raise ValueError(f"Position {position_id} already has all 3 legs filled")
+
+            legs = json.loads(str(row["pyramid_legs_json"]))
+            next_leg_num = legs_filled + 1
+            next_leg = next(
+                (leg for leg in legs if int(leg.get("leg_num", 0)) == next_leg_num),
+                legs[legs_filled] if legs_filled < len(legs) else None,
+            )
+            if next_leg is None:
+                raise ValueError(f"No pyramid leg definition found for leg {next_leg_num}")
+
+            resolved_fill = (
+                float(fill_price)
+                if (fill_price is not None and float(fill_price) > 0.0)
+                else float(next_leg["price"])
+            )
+            if resolved_fill <= 0.0:
+                raise ValueError("Resolved leg fill price must be positive")
+
+            add_notional = float(next_leg["notional_usdt"])
+            add_qty = add_notional / resolved_fill
+            leverage = max(1.0, float(row["leverage"]))
+            add_margin = add_notional / leverage
+            add_fees = add_notional * ADVISOR_SIDE_FRICTION
+
+            old_qty = float(row["qty"])
+            old_entry = float(row["entry_price"])
+            new_qty = old_qty + add_qty
+            new_entry = ((old_entry * old_qty) + (resolved_fill * add_qty)) / new_qty
+
+            self.conn.execute(
+                """
+                UPDATE advisor_paper_positions
+                SET entry_price = ?,
+                    legs_filled = ?,
+                    qty = ?,
+                    notional_usdt = notional_usdt + ?,
+                    margin_allocated_usdt = margin_allocated_usdt + ?,
+                    fees_paid_usdt = fees_paid_usdt + ?
+                WHERE position_id = ?
+                """,
+                (
+                    new_entry,
+                    next_leg_num,
+                    new_qty,
+                    add_notional,
+                    add_margin,
+                    add_fees,
+                    position_id,
+                ),
+            )
+            updated = self.conn.execute(
+                "SELECT * FROM advisor_paper_positions WHERE position_id = ?",
+                (position_id,),
+            ).fetchone()
+            assert updated is not None
+            return self._row_to_paper_position(updated)
+
+    def close_paper_position(
+        self,
+        position_id: str,
+        *,
+        exit_price: float,
+        status: str = "CLOSED_MANUAL",
+        closed_at_utc: datetime | None = None,
+    ) -> dict[str, Any]:
+        if status not in ("CLOSED_MANUAL", "CLOSED_SL", "CLOSED_LIQ"):
+            raise ValueError(f"Invalid closed status: {status}")
+        resolved_exit = float(exit_price)
+        if resolved_exit <= 0.0:
+            raise ValueError("exit_price must be positive")
+        now_dt = closed_at_utc or datetime.now(tz=timezone.utc)
+
+        with self._lock, self.conn:
+            row = self.conn.execute(
+                "SELECT * FROM advisor_paper_positions WHERE position_id = ?",
+                (position_id,),
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"Advisor paper position not found: {position_id}")
+            if str(row["status"]) != "OPEN":
+                raise ValueError(f"Position {position_id} is already closed ({row['status']})")
+
+            qty = float(row["qty"])
+            entry = float(row["entry_price"])
+            risk_usdt = float(row["risk_usdt"])
+            exit_fees = resolved_exit * qty * ADVISOR_SIDE_FRICTION
+            total_fees = float(row["fees_paid_usdt"]) + exit_fees
+            if str(row["direction"]) == "LONG":
+                gross_pnl = (resolved_exit - entry) * qty
+            else:
+                gross_pnl = (entry - resolved_exit) * qty
+            net_pnl = gross_pnl - total_fees
+            net_r = (net_pnl / risk_usdt) if risk_usdt > 0.0 else 0.0
+
+            self.conn.execute(
+                """
+                UPDATE advisor_paper_positions
+                SET status = ?,
+                    closed_at_utc = ?,
+                    exit_price = ?,
+                    fees_paid_usdt = ?,
+                    realized_pnl_usdt = ?,
+                    realized_r_multiple = ?
+                WHERE position_id = ?
+                """,
+                (
+                    status,
+                    to_iso_utc(now_dt),
+                    resolved_exit,
+                    total_fees,
+                    net_pnl,
+                    net_r,
+                    position_id,
+                ),
+            )
+            updated = self.conn.execute(
+                "SELECT * FROM advisor_paper_positions WHERE position_id = ?",
+                (position_id,),
+            ).fetchone()
+            assert updated is not None
+            return self._row_to_paper_position(updated)
 
 
 class ReadOnlyCoreReader:

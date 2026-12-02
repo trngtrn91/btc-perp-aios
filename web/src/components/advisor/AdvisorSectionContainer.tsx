@@ -1,51 +1,38 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
-import { AlertTriangle, RefreshCw, Terminal } from "lucide-react";
+import { useState } from "react";
+import { AlertTriangle, RefreshCw, Terminal, X } from "lucide-react";
 import { TechBracketBox, TechButton } from "@/components/ui/TechPrimitives";
 import { ActiveIntelList } from "./ActiveIntelList";
 import { AdvisorStatusBar } from "./AdvisorStatusBar";
+import { ClosedAdvisorTradesPanel } from "./ClosedAdvisorTradesPanel";
 import { ManualExecutionCard } from "./ManualExecutionCard";
 import { PreNycBriefDrawer } from "./PreNycBriefDrawer";
 import { SignalAuditTable } from "./SignalAuditTable";
-import type { AdvisorApiResponse } from "./types";
+import { type UseAdvisorDataResult } from "./useAdvisorData";
 
-const POLL_INTERVAL_MS = 15_000;
+interface AdvisorSectionContainerProps {
+  advisor: UseAdvisorDataResult;
+}
 
-export function AdvisorSectionContainer() {
-  const [data, setData] = useState<AdvisorApiResponse | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [refreshing, setRefreshing] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+export function AdvisorSectionContainer({ advisor }: AdvisorSectionContainerProps) {
+  const {
+    data,
+    loading,
+    refreshing,
+    error,
+    actionError,
+    busyCardId,
+    nowMs,
+    refresh,
+    approveCard,
+    clearActionError,
+  } = advisor;
+
   const [briefOpen, setBriefOpen] = useState(false);
-  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [closedOpen, setClosedOpen] = useState(false);
 
-  const fetchAdvisor = useCallback(async (isInitial: boolean) => {
-    if (!isInitial) setRefreshing(true);
-    try {
-      const res = await fetch("/api/advisor", { cache: "no-store" });
-      if (!res.ok) {
-        throw new Error(`HTTP ${res.status}`);
-      }
-      const json = (await res.json()) as AdvisorApiResponse;
-      setData(json);
-      setNowMs(Date.now());
-      setError(null);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to load Advisor data");
-    } finally {
-      setLoading(false);
-      setRefreshing(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    void fetchAdvisor(true);
-    const id = setInterval(() => {
-      void fetchAdvisor(false);
-    }, POLL_INTERVAL_MS);
-    return () => clearInterval(id);
-  }, [fetchAdvisor]);
+  const approvedCardSet = new Set(data?.approved_card_ids ?? []);
 
   const isEmptyState =
     data !== null &&
@@ -53,14 +40,16 @@ export function AdvisorSectionContainer() {
       (data.active_cards.length === 0 &&
         data.recent_signals.length === 0 &&
         data.active_intel.length === 0 &&
-        data.latest_brief === null));
+        data.latest_brief === null &&
+        data.open_paper_positions.length === 0 &&
+        data.closed_paper_positions.length === 0));
 
   return (
     <section aria-labelledby="advisor-section-heading" className="space-y-4">
       <div className="flex flex-wrap items-end justify-between gap-2">
         <div>
           <span className="font-mono-tech text-[10px] tracking-[0.18em] text-[#5c6370] uppercase">
-            Module 02 · Read-Only Sidecar Desk
+            Module 02 · Isolated Sidecar Paper Desk
           </span>
           <h2
             id="advisor-section-heading"
@@ -70,7 +59,7 @@ export function AdvisorSectionContainer() {
           </h2>
         </div>
         <span className="font-mono-tech text-[11px] text-[#5c6370]">
-          AUTO-SYNC 15S · ZERO EXECUTION WRITES
+          AUTO-SYNC 15S · CORE ENGINE ISOLATED
         </span>
       </div>
 
@@ -84,12 +73,32 @@ export function AdvisorSectionContainer() {
             <span>Advisor API notice: {error}</span>
           </div>
           <TechButton
-            onClick={() => void fetchAdvisor(false)}
+            onClick={() => void refresh()}
             className="inline-flex items-center gap-1.5 border-rose-300 px-2.5 py-1 text-[10px] text-rose-800 hover:border-rose-500"
           >
             <RefreshCw aria-hidden="true" className="h-3 w-3" />
             RETRY
           </TechButton>
+        </div>
+      ) : null}
+
+      {actionError ? (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-3 border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-900"
+        >
+          <div className="flex items-center gap-2">
+            <AlertTriangle aria-hidden="true" className="h-4 w-4 shrink-0 text-amber-700" />
+            <span>Paper action notice: {actionError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={clearActionError}
+            className="font-mono-tech inline-flex cursor-pointer items-center gap-1 border border-amber-300 bg-white px-2 py-0.5 text-[10px] text-amber-900 uppercase hover:border-amber-500"
+          >
+            <X aria-hidden="true" className="h-3 w-3" />
+            DISMISS
+          </button>
         </div>
       ) : null}
 
@@ -110,7 +119,7 @@ export function AdvisorSectionContainer() {
             generatedAtUtc={data.generated_at_utc}
             status={data.status}
             isRefreshing={refreshing}
-            onRefresh={() => void fetchAdvisor(false)}
+            onRefresh={() => void refresh()}
           />
 
           {isEmptyState ? (
@@ -157,7 +166,14 @@ export function AdvisorSectionContainer() {
                 ) : (
                   <div className="space-y-4">
                     {data.active_cards.map((card) => (
-                      <ManualExecutionCard key={card.card_id} card={card} nowMs={nowMs} />
+                      <ManualExecutionCard
+                        key={card.card_id}
+                        card={card}
+                        nowMs={nowMs}
+                        isApproved={approvedCardSet.has(card.card_id)}
+                        isApproving={busyCardId === card.card_id}
+                        onApprove={(cid) => void approveCard(cid)}
+                      />
                     ))}
                   </div>
                 )}
@@ -167,6 +183,14 @@ export function AdvisorSectionContainer() {
                 <ActiveIntelList items={data.active_intel} nowMs={nowMs} />
                 <SignalAuditTable signals={data.recent_signals} />
               </div>
+
+              <ClosedAdvisorTradesPanel
+                positions={data.closed_paper_positions}
+                totalRealizedPnl={data.status.advisor_realized_pnl_usdt}
+                totalClosedCount={data.status.closed_paper_count}
+                isOpen={closedOpen}
+                onToggle={setClosedOpen}
+              />
 
               <PreNycBriefDrawer
                 brief={data.latest_brief}

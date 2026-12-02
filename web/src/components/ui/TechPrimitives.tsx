@@ -118,6 +118,9 @@ const BADGE_MAP: Record<string, string> = {
   SENT: "border-emerald-300 bg-emerald-50 text-emerald-800",
   DRY_RUN: "border-amber-300 bg-amber-50 text-amber-800",
   FAILED: "border-rose-300 bg-rose-50 text-rose-800",
+  ADVISOR: "border-amber-300 bg-amber-50 text-amber-800",
+  CLOSED_MANUAL: "border-[#dde1e7] bg-[#f4f5f7] text-[#5c6370]",
+  OPEN: "border-cyan-300 bg-cyan-50 text-cyan-800",
 };
 
 export function StatusBadge({ status, label }: { status: string; label?: string }) {

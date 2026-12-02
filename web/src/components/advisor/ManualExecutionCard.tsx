@@ -1,7 +1,16 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { AlertTriangle, Check, Copy, ShieldCheck, TrendingDown, TrendingUp } from "lucide-react";
+import {
+  AlertTriangle,
+  ArrowUpRight,
+  Check,
+  CheckCircle2,
+  Copy,
+  ShieldCheck,
+  TrendingDown,
+  TrendingUp,
+} from "lucide-react";
 import { StatusBadge, TechBracketBox } from "@/components/ui/TechPrimitives";
 import { formatUsd } from "@/lib/format";
 import {
@@ -16,9 +25,18 @@ import type { ManualCardItem } from "./types";
 interface ManualExecutionCardProps {
   card: ManualCardItem;
   nowMs: number;
+  isApproved?: boolean;
+  isApproving?: boolean;
+  onApprove?: (cardId: string) => void;
 }
 
-export function ManualExecutionCard({ card, nowMs }: ManualExecutionCardProps) {
+export function ManualExecutionCard({
+  card,
+  nowMs,
+  isApproved = false,
+  isApproving = false,
+  onApprove,
+}: ManualExecutionCardProps) {
   const [copied, setCopied] = useState(false);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -67,7 +85,7 @@ export function ManualExecutionCard({ card, nowMs }: ManualExecutionCardProps) {
             <span className="inline-flex items-center gap-1">
               <StatusBadge status={card.direction} />
             </span>
-            <span className="inline-flex items-center gap-1 font-mono-tech text-[10px] tracking-[0.12em] text-emerald-800 uppercase border border-emerald-300 bg-emerald-50 px-2 py-0.5">
+            <span className="font-mono-tech inline-flex items-center gap-1 border border-emerald-300 bg-emerald-50 px-2 py-0.5 text-[10px] tracking-[0.12em] text-emerald-800 uppercase">
               <ShieldCheck aria-hidden="true" className="h-3 w-3" />
               PASS
             </span>
@@ -84,10 +102,32 @@ export function ManualExecutionCard({ card, nowMs }: ManualExecutionCardProps) {
           </p>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <span role="status" aria-live="polite" className="sr-only">
             {copied ? `Copied order parameters for ${card.symbol}` : ""}
           </span>
+
+          {isApproved ? (
+            <a
+              href="#active-paper-positions"
+              className="font-mono-tech inline-flex items-center gap-1.5 border border-amber-300 bg-amber-50 px-3 py-1.5 text-[11px] font-medium tracking-[0.12em] text-amber-900 uppercase transition-colors hover:bg-amber-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0b0c0f]"
+            >
+              <CheckCircle2 aria-hidden="true" className="h-3.5 w-3.5 text-amber-700" />
+              IN PAPER BOOK
+              <ArrowUpRight aria-hidden="true" className="h-3.5 w-3.5" />
+            </a>
+          ) : onApprove ? (
+            <button
+              type="button"
+              disabled={isApproving}
+              onClick={() => onApprove(card.card_id)}
+              className="font-mono-tech inline-flex cursor-pointer items-center gap-1.5 border border-emerald-700 bg-emerald-700 px-3 py-1.5 text-[11px] font-medium tracking-[0.12em] text-white uppercase transition-colors hover:bg-emerald-800 disabled:cursor-not-allowed disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0b0c0f]"
+            >
+              <CheckCircle2 aria-hidden="true" className="h-3.5 w-3.5" />
+              {isApproving ? "Approving..." : "Approve → Paper"}
+            </button>
+          ) : null}
+
           <button
             type="button"
             onClick={handleCopy}

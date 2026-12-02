@@ -1,6 +1,6 @@
 # Advisor Sidecar Dashboard Specification (`advisor-dashboard`)
 
-> **Architecture Boundary:** Strictly **read-only** monitoring and execution-card presentation layer inside `web/`. Reads `data/advisor.sqlite` via `node:sqlite` (`{ readOnly: true }`). Never writes to `advisor.sqlite` or `state.sqlite`, never spawns subprocesses, and never modifies `engine/` or `config/default.json`.
+> **Architecture Boundary (Soak Isolation):** The Advisor dashboard is strictly isolated from the frozen `v3.2-cta-core` engine. It reads `data/advisor.sqlite` for telemetry and restricts local paper execution mutations (`POST /api/advisor/positions`, `PATCH /api/advisor/positions/[id]`) **exclusively** to the `advisor_paper_positions` table inside `data/advisor.sqlite`. It **never** writes to `state.sqlite` or `paper_state.json`, never spawns Python execution subprocesses, and never modifies `engine/` or `config/default.json`.
 
 ---
 
@@ -28,8 +28,9 @@ Audited directly from `web/src/app/globals.css`, `web/src/app/layout.tsx`, `web/
 All status badges pair uppercase mono labels with semantic non-color icons (`CheckCircle2`, `XCircle`, `AlertTriangle`, `TrendingUp`, `TrendingDown`) where appropriate:
 - `PASS` / `LONG` / `BULLISH` / `SENT`: `border-emerald-300 bg-emerald-50 text-emerald-800`
 - `REJECT` / `SHORT` / `BEARISH` / `FAILED`: `border-rose-300 bg-rose-50 text-rose-800`
-- `IGNORED` / `NEUTRAL`: `border-[#dde1e7] bg-[#f4f5f7] text-[#5c6370]`
-- `MIXED` / `DRY_RUN` / `HOLD`: `border-amber-300 bg-amber-50 text-amber-800`
+- `IGNORED` / `NEUTRAL` / `CLOSED_MANUAL`: `border-[#dde1e7] bg-[#f4f5f7] text-[#5c6370]`
+- `OPEN`: `border-cyan-300 bg-cyan-50 text-cyan-800`
+- `ADVISOR` / `MIXED` / `DRY_RUN` / `HOLD`: `border-amber-300 bg-amber-50 text-amber-800`
 
 ### Anti-Slop Guardrails
 - No purple/neon gradients, no glassmorphic blur cards, and no `rounded-xl` / `rounded-2xl` card corners.
@@ -38,14 +39,17 @@ All status badges pair uppercase mono labels with semantic non-color icons (`Che
 
 ---
 
-## 2. Read-Only Data Contract (`GET /api/advisor`)
+## 2. Advisor Data & Local Paper Book APIs
+
+### 2.1 `GET /api/advisor` (Read-Only Telemetry + Live Mark Enrichment)
 
 Implemented in `web/src/app/api/advisor/route.ts` with `export const runtime = "nodejs"` and `export const dynamic = "force-dynamic"`.
 
-### Resolution & Safety
+#### Resolution & Safety
 - Resolves `ADVISOR_DB_PATH` (default: `data/advisor.sqlite`) and `ADVISOR_LLM_DAILY_CAP` (default: `60`) from `process.env`, falling back to `../.env` relative to `web/`.
 - Opens SQLite strictly via `node:sqlite` `DatabaseSync(dbPath, { readOnly: true, timeout: 5000 })`.
-- **Zero `POST` routes, zero writes, zero Python subprocess calls.**
+- Checks `sqlite_master` for `advisor_paper_positions` before querying it so older DB files remain backward-compatible.
+- Fetches live Binance Futures mark prices (`https://fapi.binance.com/fapi/v1/ticker/price?symbol=...`, 5s cache, 4s timeout) for open Advisor positions to compute live `mark_price`, `unrealized_pnl_usdt`, and `unrealized_r`.
 - If `advisor.sqlite` does not exist at the resolved path, returns **HTTP `200`** with:
   ```json
   {
@@ -60,14 +64,51 @@ Implemented in `web/src/app/api/advisor/route.ts` with `export const runtime = "
       "llm_daily_cap": 60,
       "active_card_count": 0,
       "active_intel_count": 0,
-      "recent_signal_count": 0
+      "recent_signal_count": 0,
+      "open_paper_count": 0,
+      "closed_paper_count": 0,
+      "advisor_realized_pnl_usdt": 0
     },
     "active_cards": [],
     "recent_signals": [],
     "active_intel": [],
-    "latest_brief": null
+    "latest_brief": null,
+    "open_paper_positions": [],
+    "closed_paper_positions": [],
+    "approved_card_ids": []
   }
   ```
+
+#### Additional Query Fields when `advisor.sqlite` Exists
+6. **`open_paper_positions`**: Rows from `advisor_paper_positions` where `status = 'OPEN'`, ordered by `opened_at_utc DESC`, enriched with `mark_price`, `unrealized_pnl_usdt`, and `unrealized_r`.
+7. **`closed_paper_positions`**: Latest 20 rows from `advisor_paper_positions` where `status != 'OPEN'`, ordered by `closed_at_utc DESC`.
+8. **`approved_card_ids`**: Distinct `card_id` values present in `advisor_paper_positions` so cards already approved render `IN PAPER BOOK` instead of duplicate approve buttons.
+
+---
+
+### 2.2 `POST /api/advisor/positions` (Approve Card → Open Leg 1)
+- Body: `{ card_id: string }`.
+- Opens `advisor.sqlite` RW (`timeout: 15000`, `busy_timeout = 15000`), ensuring `advisor_paper_positions` table exists.
+- Validates `card_id` exists in `advisor_manual_cards` (HTTP `404` if missing), is non-expired (HTTP `400` if expired), and has not already been approved (`UNIQUE(card_id)` → HTTP `409`).
+- Resolves live Binance Futures mark price for `card.symbol` (graceful fallback to `card.entry_ref`).
+- Opens **Leg 1 (50%)** using `leg1_notional_usdt` at `fill_price`:
+  - `qty = leg1_notional_usdt / fill_price`
+  - `margin_allocated_usdt = leg1_notional_usdt / suggested_leverage`
+  - `fees_paid_usdt = leg1_notional_usdt * 0.0006` (`0.04%` taker + `0.02%` slippage matching core)
+- Inserts row into `advisor_paper_positions` with `status = 'OPEN'`, `legs_filled = 1` and returns **HTTP `201`** `{ ok: true, position }`.
+
+---
+
+### 2.3 `PATCH /api/advisor/positions/[id]` (Pyramid Add or Manual Close)
+- Body: `{ action: "ADD_LEG" | "CLOSE", exit_price?: number }`.
+- Verifies `position_id` exists (`404`) and `status === 'OPEN'` (`409`).
+- **`ADD_LEG`**:
+  - Rejects (`400`) if `legs_filled >= 3`.
+  - Reads next planned leg (`legs_filled + 1`) from `pyramid_legs_json` (`30%` for Leg 2, `20%` for Leg 3), fetches live Binance mark price (fallback to leg's planned `price`), calculates incremental `qty`, `notional_usdt`, `margin_allocated_usdt`, and `fees_paid_usdt` (`* 0.0006`), and updates weighted-average `entry_price = (oldEntry * oldQty + fillPrice * addQty) / (oldQty + addQty)`.
+- **`CLOSE`**:
+  - Uses explicit positive finite `exit_price` if provided, otherwise live Binance mark price (fallback `entry_price`).
+  - Computes `exitFees = exitPrice * qty * 0.0006`, `totalFees = fees_paid_usdt + exitFees`, `grossPnl = direction === 'LONG' ? (exitPrice - entry_price) * qty : (entry_price - exitPrice) * qty`, `realized_pnl_usdt = grossPnl - totalFees`, and `realized_r_multiple = risk_usdt > 0 ? realized_pnl_usdt / risk_usdt : 0`.
+  - Marks `status = 'CLOSED_MANUAL'` with `closed_at_utc` and returns **HTTP `200`** `{ ok: true, position }`.
 
 ### Query Scope when `advisor.sqlite` Exists
 1. **`active_cards`**: Rows from `advisor_manual_cards` where `expires_at_utc > datetime('now')` (compared safely in SQLite/JS ISO-8601 UTC), ordered by `created_at_utc DESC`, joined optionally or paired with `warnings_json` and `pyramid_legs_json` parsed cleanly into typed JSON arrays.
@@ -86,17 +127,20 @@ Implemented in `web/src/app/api/advisor/route.ts` with `export const runtime = "
 
 ## 3. Content-First Visual Hierarchy & Modular Architecture
 
-Container / Presenter separation inside `web/src/components/advisor/`:
+Container / Presenter separation inside `web/src/components/advisor/` + unified Open Book sync in `web/src/app/page.tsx`:
 
+- **`useAdvisorData.ts` (Shared Hook / Controller):**
+  - Owns `/api/advisor` fetching, 15-second silent background polling (`setInterval` at `15_000` ms), `approveCard(cardId)`, `addLeg(positionId)`, and `closePosition(positionId)` mutations with per-item busy tracking and inline error state.
+  - Shared by `web/src/app/page.tsx` (`ACTIVE PAPER POSITIONS`) and `AdvisorSectionContainer` so approving, pyramiding, or closing immediately updates both sections.
+- **`AdvisorPaperPositionRow.tsx` (Presenter — Unified Open Book Row):**
+  - Rendered inside `#active-paper-positions` (`ACTIVE PAPER POSITIONS`) below frozen `CTA`/`WICK` core rows with a distinct **`ADVISOR`** amber badge.
+  - Shows live `uPnL`, `MARGIN`, `ENTRY`, `MARK`, `SL`, `LIQ`, `RISK`, plus inline `+ LEG 2` / `+ LEG 3` and `CLOSE` buttons (`ADVISOR` rows only; core rows remain strictly untouched).
 - **`AdvisorSectionContainer.tsx` (Container):**
-  - Owns fetching `/api/advisor`, initial loading state, 15-second silent background polling (`setInterval` at `15_000` ms), manual refresh button, and non-blocking inline error state.
-  - Preserves UI state across 15s background polls (`PreNycBriefDrawer` open/closed state, active `"Copied!"` button confirmation).
-- **`AdvisorStatusBar.tsx` (Presenter — Zone 1: Top Status Strip):**
-  - Displays Advisor online/available status badge, latest `19:15 ICT` brief badge (`date_ict` + `SENT`/`DRY_RUN`/`FAILED` status), active card/intel counters, and daily Gemini quota (`X / 60`).
+  - Renders Advisor status strip, active Manual Execution Cards, secondary split intel/audit panels, Pre-NYC Brief drawer, and closed Advisor paper trades while preserving open drawers and `"Copied!"` feedback across polls.
 - **`ManualExecutionCard.tsx` (Presenter — Zone 2: Primary Focal Zone):**
-  - Renders each non-expired `PASS` card (`expires_at_utc > now_utc`) inside `<TechBracketBox>`.
-  - Displays `Symbol`, `Direction` (`LONG`/`SHORT` with trend icon), `Entry Zone` (`entry_low`–`entry_high`, ref `entry_ref`), `Initial Stop max(1.5%, 3*ATR14)` (`initial_stop`, `sl_distance_pct`, `atr14_pct`), `Isolated Leverage (5x–20x)` (`suggested_leverage` + `est_liq_price`), `50/30/20` pyramid legs table (`Leg`, `Alloc %`, `Price`, `Qty`, `Notional USDT`, `Margin USDT`), applied warnings (e.g., `CROWDED_FUNDING_0.5X`, clamped leverage notice), expiry countdown, and `Leg 1 risk: 0.50R | Max 3-leg initial-stop risk: 1.56R` disclosure footer.
-  - **1-Click Copy Order Params:** Button copies clean structured execution parameters (symbol, direction, entry zone, initial stop, isolated leverage, Leg 1/2/3 quantities & prices) to `navigator.clipboard`, with a `role="status"` / `aria-live="polite"` `"Copied!"` confirmation that persists smoothly even if a 15s poll completes during the confirmation window.
+  - Displays `Symbol`, `Direction`, Entry Zone, Initial Stop, Isolated Leverage, `50/30/20` legs, `1.56R` footer, **Copy Order Params**, and **`Approve → Paper`** button (which switches to **`IN PAPER BOOK`** anchor linking to `#active-paper-positions` once approved).
+- **`ClosedAdvisorTradesPanel.tsx` (Presenter — Collapsible Trade Log):**
+  - Collapsible `<details>` log showing closed Advisor paper trades (`Closed UTC`, `Symbol`, `Direction`, `Legs`, `Entry → Exit`, `Net PnL`, `Net R`, `Status`) and aggregate realized PnL.
 - **`ActiveIntelList.tsx` & `SignalAuditTable.tsx` (Presenters — Zone 3: Secondary Split Zone):**
   - Responsive 2-column grid (`grid-cols-1 lg:grid-cols-2 gap-4`).
   - **Active X & YouTube Intel:** Displays `source_type`, `ticker`, `bias` badge, `timeframe`, `key_levels`, concise `summary`, link to `source_url`, and expiry countdown.

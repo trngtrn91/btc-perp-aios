@@ -10,7 +10,9 @@ import {
   ShieldCheck,
 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
+import { AdvisorPaperPositionRow } from "@/components/advisor/AdvisorPaperPositionRow";
 import { AdvisorSectionContainer } from "@/components/advisor/AdvisorSectionContainer";
+import { useAdvisorData } from "@/components/advisor/useAdvisorData";
 import {
   StatusBadge,
   TechBracketBox,
@@ -146,6 +148,7 @@ export default function LivePaperDashboardPage() {
   const [scanning, setScanning] = useState(false);
   const [refreshingPos, setRefreshingPos] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const advisor = useAdvisorData();
 
   const loadOverview = useCallback(async () => {
     try {
@@ -221,6 +224,8 @@ export default function LivePaperDashboardPage() {
   const allocatedMargin = openList.reduce((acc, p) => acc + (p.margin_allocated_usdt ?? 0), 0);
   const freeMargin = Math.max(0, equity - allocatedMargin);
   const closedTrades = paperState?.closed_trades ?? [];
+  const openAdvisorPositions = advisor.data?.open_paper_positions ?? [];
+  const totalOpenBookCount = openList.length + openAdvisorPositions.length;
   const wins = closedTrades.filter((t) => t.net_pnl > 0).length;
   const winRate = closedTrades.length > 0 ? ((wins / closedTrades.length) * 100).toFixed(1) : "—";
 
@@ -391,7 +396,7 @@ export default function LivePaperDashboardPage() {
         <TechStatCard
           label="OPEN POSITIONS"
           value={`${openList.length} / 6`}
-          hint={`Sleeve A (CTA) ${openCta}/4 · Sleeve B (WICK) ${openWick}/2`}
+          hint={`CTA ${openCta}/4 · WICK ${openWick}/2 · Advisor ${openAdvisorPositions.length}`}
         />
         <TechStatCard
           label="CLOSED TRADES · KILL-SWITCH"
@@ -405,7 +410,7 @@ export default function LivePaperDashboardPage() {
       </div>
 
       {/* Live Open Positions + Upcoming Macro Events */}
-      <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
+      <div id="active-paper-positions" className="grid grid-cols-1 gap-6 lg:grid-cols-3">
         <TechBracketBox className="p-5 lg:col-span-2">
           <div className="mb-3 flex items-center justify-between">
             <div>
@@ -413,13 +418,13 @@ export default function LivePaperDashboardPage() {
                 // ACTIVE PAPER POSITIONS (3-LEG PYRAMID 50/30/20 · 3.0x ATR TRAIL)
               </div>
               <h3 className="text-base font-bold text-[#0b0c0f]">
-                Open Book ({openList.length})
+                Open Book ({totalOpenBookCount})
               </h3>
             </div>
             <Activity className="h-4 w-4 text-cyan-600" />
           </div>
 
-          {openList.length === 0 ? (
+          {totalOpenBookCount === 0 ? (
             <div className="font-mono-tech border border-dashed border-[#dde1e7] bg-white/60 px-4 py-10 text-center text-xs text-[#5c6370]">
               // NO OPEN PAPER POSITIONS — WATCHING SLEEVE A (4H BREAKOUT) &amp; SLEEVE B (4H LIQ WICK + STOCHRSI)
             </div>
@@ -488,6 +493,20 @@ export default function LivePaperDashboardPage() {
                     </span>
                   </div>
                 </div>
+                );
+              })}
+              {openAdvisorPositions.map((advPos) => {
+                const scanDiag = paperScan?.diagnostics?.[advPos.symbol];
+                const scanPrice = scanDiag ? (scanDiag.live_price ?? scanDiag.close) : undefined;
+                return (
+                  <AdvisorPaperPositionRow
+                    key={advPos.position_id}
+                    pos={advPos}
+                    fallbackMarkPrice={scanPrice}
+                    isBusy={advisor.busyPositionId === advPos.position_id}
+                    onAddLeg={(pid) => void advisor.addLeg(pid)}
+                    onClose={(pid) => void advisor.closePosition(pid)}
+                  />
                 );
               })}
             </div>
@@ -825,7 +844,7 @@ export default function LivePaperDashboardPage() {
         </TechBracketBox>
       </section>
 
-      <AdvisorSectionContainer />
+      <AdvisorSectionContainer advisor={advisor} />
 
       <div className="font-mono-tech flex items-center justify-between border-t border-[#dde1e7] pt-4 text-[11px] text-[#5c6370]">
         <span>BTCPERP.OS // LIVE PAPER DESK · DUAL-ENGINE cta-wick-4h-v3.1</span>
