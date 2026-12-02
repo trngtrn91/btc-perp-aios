@@ -19,6 +19,7 @@ from advisor.ingestors.dropbox_parser import (
     validate_allowed_url,
 )
 from advisor.ingestors.telegram_bot import DropBoxBotService, TelegramBotClient
+from advisor.llm_client import LLMQuotaExceededError
 from advisor.models import (
     CoreStateSnapshot,
     SymbolMarketSnapshot,
@@ -316,6 +317,325 @@ class TestAdvisorDropbox(unittest.TestCase):
                 client.send_message("123456", "hello")
             self.assertNotIn(secret_tok, str(ctx.exception))
             self.assertIn("<REDACTED>", str(ctx.exception))
+
+    def _make_cfg(self, root: Path) -> AdvisorConfig:
+        return AdvisorConfig(
+            repo_root=root,
+            advisor_db_path=root / "advisor.sqlite",
+            state_db_path=root / "state.sqlite",
+            core_data_dir=root,
+            calendar_path=root / "macro_calendar.json",
+            bot_token="fake-token",
+            allowed_user_id="123456",
+            gemini_api_key="fake-key",
+            llm_model="gemini-3.5-flash-lite",
+            llm_daily_cap=60,
+            chat_hourly_cap=10,
+            telethon_api_id=None,
+            telethon_api_hash="",
+            telethon_session_path=root / "sess",
+            watch_chat_ids=(),
+            brief_time_ict="19:15",
+        )
+
+    def test_dropbox_x_url_with_valid_setup_saves_intel_and_dispatches_pass_card(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = AdvisorDB(root / "advisor.sqlite")
+            try:
+                bot_client = _FakeBotClient()
+
+                class _SetupLLM:
+                    def extract_json(self, system_prompt: str, user_content: str, *, max_chars: int = 8000) -> dict[str, object]:
+                        if "signal parser" in system_prompt:
+                            return {
+                                "is_trade_signal": True,
+                                "ticker": "BTC",
+                                "direction": "LONG",
+                                "entry_low": 59975.0,
+                                "entry_high": 60200.0,
+                                "stop_loss": 56000.0,
+                                "take_profit": 68000.0,
+                                "leverage": 10.0,
+                                "confidence": 0.93,
+                                "notes": "X setup",
+                            }
+                        return {
+                            "ticker": "BTCUSDT",
+                            "bias": "BULLISH",
+                            "key_levels": ["59975", "56000", "68000"],
+                            "timeframe": "4H",
+                            "summary": "Long BTC setup with entry points at 59,975, sl 56,000, 10x.",
+                            "ttl_hours": 24,
+                        }
+
+                    def extract_json_from_youtube_url(self, youtube_url: str, system_prompt: str) -> dict[str, object]:
+                        raise AssertionError("Not expected")
+
+                svc = DropBoxBotService(
+                    config=self._make_cfg(root),
+                    db=db,
+                    bot_client=bot_client,
+                    core_reader=_FakeCoreReader(),
+                    market_provider=_FakeContextProvider(),
+                    llm_client=_SetupLLM(),
+                    http_get_text=lambda url: '{"html": "<blockquote>Long BTC setup with entry points at 59,975, sl 56,000, tp 68,000, 10x</blockquote>"}',
+                )
+                now = datetime(2026, 12, 2, 12, 0, tzinfo=timezone.utc)
+                svc.handle_update(
+                    {
+                        "update_id": 10,
+                        "message": {
+                            "message_id": 200,
+                            "from": {"id": 123456},
+                            "chat": {"id": 123456},
+                            "text": "https://x.com/trader/status/555",
+                        },
+                    },
+                    now_utc=now,
+                )
+
+                self.assertEqual(len(db.list_active_intel(now)), 1)
+                sigs = db.list_recent_signals(datetime(2026, 12, 2, 0, 0, tzinfo=timezone.utc), now)
+                self.assertEqual(len(sigs), 1)
+                self.assertEqual(sigs[0]["source_type"], "DROPBOX")
+                self.assertEqual(sigs[0]["grade"], "PASS")
+
+                cards = db.list_active_cards(now)
+                self.assertEqual(len(cards), 1)
+                self.assertEqual(cards[0]["delivered_to_telegram"], 1)
+
+                self.assertEqual(len(bot_client.sent), 2)
+                self.assertIn("INTEL SAVED", bot_client.sent[0][1])
+                self.assertIn("PASS | MANUAL EXECUTION CARD", bot_client.sent[1][1])
+            finally:
+                db.close()
+
+    def test_dropbox_x_url_with_rule_violating_setup_saves_intel_and_sends_reject(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = AdvisorDB(root / "advisor.sqlite")
+            try:
+                bot_client = _FakeBotClient()
+
+                class _RejectLLM:
+                    def extract_json(self, system_prompt: str, user_content: str, *, max_chars: int = 8000) -> dict[str, object]:
+                        if "signal parser" in system_prompt:
+                            if "DOGE" in user_content:
+                                return {
+                                    "is_trade_signal": True,
+                                    "ticker": "DOGE",
+                                    "direction": "LONG",
+                                    "entry_low": 0.25,
+                                    "stop_loss": 0.22,
+                                    "confidence": 0.9,
+                                }
+                            return {
+                                "is_trade_signal": True,
+                                "ticker": "BTCUSDT",
+                                "direction": "SHORT",  # counter-trend against BULL 4H EMA
+                                "entry_low": 61000.0,
+                                "stop_loss": 63000.0,
+                                "confidence": 0.9,
+                            }
+                        if "DOGE" in user_content:
+                            return {
+                                "ticker": "DOGEUSDT",
+                                "bias": "BULLISH",
+                                "key_levels": ["0.25"],
+                                "timeframe": "4H",
+                                "summary": "Long DOGE entry 0.25 sl 0.22.",
+                                "ttl_hours": 24,
+                            }
+                        return {
+                            "ticker": "BTCUSDT",
+                            "bias": "BEARISH",
+                            "key_levels": ["61000"],
+                            "timeframe": "4H",
+                            "summary": "Short BTC entry 61000 sl 63000.",
+                            "ttl_hours": 24,
+                        }
+
+                    def extract_json_from_youtube_url(self, youtube_url: str, system_prompt: str) -> dict[str, object]:
+                        raise AssertionError("Not expected")
+
+                def fake_http(url: str) -> str:
+                    if "111" in url:
+                        return '{"html": "<blockquote>Long DOGE entry 0.25 sl 0.22 tp 0.32 10x</blockquote>"}'
+                    return '{"html": "<blockquote>Short BTCUSDT entry 61000 sl 63000 tp 57000 10x</blockquote>"}'
+
+                svc = DropBoxBotService(
+                    config=self._make_cfg(root),
+                    db=db,
+                    bot_client=bot_client,
+                    core_reader=_FakeCoreReader(),
+                    market_provider=_FakeContextProvider(),
+                    llm_client=_RejectLLM(),
+                    http_get_text=fake_http,
+                )
+                now = datetime(2026, 12, 2, 12, 0, tzinfo=timezone.utc)
+
+                # Case A: Non-Core-6 ticker (DOGE)
+                svc.handle_update(
+                    {
+                        "update_id": 11,
+                        "message": {
+                            "message_id": 201,
+                            "from": {"id": 123456},
+                            "chat": {"id": 123456},
+                            "text": "https://x.com/trader/status/111",
+                        },
+                    },
+                    now_utc=now,
+                )
+                # Case B: Counter-trend 4H EMA (SHORT BTC on BULL 4H EMA)
+                svc.handle_update(
+                    {
+                        "update_id": 12,
+                        "message": {
+                            "message_id": 202,
+                            "from": {"id": 123456},
+                            "chat": {"id": 123456},
+                            "text": "https://x.com/trader/status/222",
+                        },
+                    },
+                    now_utc=now,
+                )
+
+                self.assertEqual(len(db.list_active_intel(now)), 2)
+                self.assertEqual(len(db.list_active_cards(now)), 0)
+                sigs = db.list_recent_signals(datetime(2026, 12, 2, 0, 0, tzinfo=timezone.utc), now)
+                self.assertEqual(len(sigs), 2)
+                self.assertTrue(all(s["grade"] == "REJECT" for s in sigs))
+
+                self.assertEqual(len(bot_client.sent), 4)
+                self.assertIn("INTEL SAVED", bot_client.sent[0][1])
+                self.assertIn("UNIVERSE_OUT_OF_SCOPE", bot_client.sent[1][1])
+                self.assertIn("INTEL SAVED", bot_client.sent[2][1])
+                self.assertIn("COUNTER_TREND_4H_EMA", bot_client.sent[3][1])
+            finally:
+                db.close()
+
+    def test_dropbox_macro_x_post_without_setup_saves_intel_only(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = AdvisorDB(root / "advisor.sqlite")
+            try:
+                bot_client = _FakeBotClient()
+
+                class _MacroLLM:
+                    def extract_json(self, system_prompt: str, user_content: str, *, max_chars: int = 8000) -> dict[str, object]:
+                        if "signal parser" in system_prompt:
+                            return {
+                                "is_trade_signal": False,
+                                "ticker": "BTCUSDT",
+                                "direction": None,
+                                "confidence": 0.25,
+                                "notes": "Macro commentary, no setup",
+                            }
+                        return {
+                            "ticker": "BTCUSDT",
+                            "bias": "BULLISH",
+                            "key_levels": ["60000"],
+                            "timeframe": "1W",
+                            "summary": "Long-term institutional ETF buy flows remain steady.",
+                            "ttl_hours": 24,
+                        }
+
+                    def extract_json_from_youtube_url(self, youtube_url: str, system_prompt: str) -> dict[str, object]:
+                        raise AssertionError("Not expected")
+
+                svc = DropBoxBotService(
+                    config=self._make_cfg(root),
+                    db=db,
+                    bot_client=bot_client,
+                    core_reader=_FakeCoreReader(),
+                    market_provider=_FakeContextProvider(),
+                    llm_client=_MacroLLM(),
+                    http_get_text=lambda url: '{"html": "<blockquote>Long-term institutional BTC buy flows steady into year-end.</blockquote>"}',
+                )
+                now = datetime(2026, 12, 2, 12, 0, tzinfo=timezone.utc)
+                svc.handle_update(
+                    {
+                        "update_id": 13,
+                        "message": {
+                            "message_id": 203,
+                            "from": {"id": 123456},
+                            "chat": {"id": 123456},
+                            "text": "https://x.com/macro/status/333",
+                        },
+                    },
+                    now_utc=now,
+                )
+
+                self.assertEqual(len(db.list_active_intel(now)), 1)
+                self.assertEqual(
+                    db.list_recent_signals(datetime(2026, 12, 2, 0, 0, tzinfo=timezone.utc), now),
+                    [],
+                )
+                self.assertEqual(db.list_active_cards(now), [])
+                self.assertEqual(len(bot_client.sent), 1)
+                self.assertIn("INTEL SAVED", bot_client.sent[0][1])
+            finally:
+                db.close()
+
+    def test_dropbox_auto_grade_quota_exceeded_preserves_intel_saved(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = AdvisorDB(root / "advisor.sqlite")
+            try:
+                bot_client = _FakeBotClient()
+
+                class _QuotaLLM:
+                    def extract_json(self, system_prompt: str, user_content: str, *, max_chars: int = 8000) -> dict[str, object]:
+                        if "signal parser" in system_prompt:
+                            raise LLMQuotaExceededError("Daily LLM cap reached (60/60)")
+                        return {
+                            "ticker": "BTCUSDT",
+                            "bias": "BULLISH",
+                            "key_levels": ["59975", "56000"],
+                            "timeframe": "4H",
+                            "summary": "Long BTC setup at 59,975 sl 56,000.",
+                            "ttl_hours": 24,
+                        }
+
+                    def extract_json_from_youtube_url(self, youtube_url: str, system_prompt: str) -> dict[str, object]:
+                        raise AssertionError("Not expected")
+
+                svc = DropBoxBotService(
+                    config=self._make_cfg(root),
+                    db=db,
+                    bot_client=bot_client,
+                    core_reader=_FakeCoreReader(),
+                    market_provider=_FakeContextProvider(),
+                    llm_client=_QuotaLLM(),
+                    http_get_text=lambda url: '{"html": "<blockquote>Long BTC setup entry 59,975 sl 56,000 10x</blockquote>"}',
+                )
+                now = datetime(2026, 12, 2, 12, 0, tzinfo=timezone.utc)
+                svc.handle_update(
+                    {
+                        "update_id": 14,
+                        "message": {
+                            "message_id": 204,
+                            "from": {"id": 123456},
+                            "chat": {"id": 123456},
+                            "text": "https://x.com/trader/status/444",
+                        },
+                    },
+                    now_utc=now,
+                )
+
+                self.assertEqual(len(db.list_active_intel(now)), 1)
+                self.assertEqual(
+                    db.list_recent_signals(datetime(2026, 12, 2, 0, 0, tzinfo=timezone.utc), now),
+                    [],
+                )
+                self.assertEqual(len(bot_client.sent), 1)
+                self.assertIn("INTEL SAVED", bot_client.sent[0][1])
+                self.assertNotIn("DROPBOX_ERROR", bot_client.sent[0][1])
+                self.assertIn("LLM", bot_client.sent[0][1])
+            finally:
+                db.close()
 
 
 if __name__ == "__main__":

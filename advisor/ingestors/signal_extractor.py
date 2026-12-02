@@ -4,7 +4,7 @@ import re
 from typing import Any
 
 from advisor.grader import normalize_symbol
-from advisor.llm_client import LLMClient
+from advisor.llm_client import LLMClient, LLMQuotaExceededError
 from advisor.models import Direction, ParsedSignal
 
 _TICKER_HINT_RE = re.compile(
@@ -27,13 +27,13 @@ _TICKER_TOKEN_RE = re.compile(
     r"(?i)(?:\$([A-Z0-9]{2,12})\b|\b([A-Z0-9]{2,12})(?:/USDT|USDT\.P|USDT|-PERP)\b|\b(BTC|ETH|SOL|BNB|XRP|LINK|DOGE|PEPE|1000PEPE|ZEC|AVAX|ADA|SUI)\b)"
 )
 _ENTRY_RANGE_RE = re.compile(
-    r"(?i)(?:entry|enter|zone|@)\s*[:=]?\s*\$?([0-9]+(?:\.[0-9]+)?)\s*(?:-|to)\s*\$?([0-9]+(?:\.[0-9]+)?)"
+    r"(?i)(?:entry(?:\s+points?)?(?:\s+at)?|enter|zone|@)\s*[:=]?\s*\$?([0-9][0-9,]*(?:\.[0-9]+)?)\s*(?:-|to)\s*\$?([0-9][0-9,]*(?:\.[0-9]+)?)"
 )
 _ENTRY_SINGLE_RE = re.compile(
-    r"(?i)(?:entry|enter|@)\s*[:=]?\s*\$?([0-9]+(?:\.[0-9]+)?)"
+    r"(?i)(?:entry(?:\s+points?)?(?:\s+at)?|enter|@)\s*[:=]?\s*\$?([0-9][0-9,]*(?:\.[0-9]+)?)"
 )
-_SL_RE = re.compile(r"(?i)(?:sl|stop\s*loss|stop)\s*[:=]?\s*\$?([0-9]+(?:\.[0-9]+)?)")
-_TP_RE = re.compile(r"(?i)(?:tp1?|take\s*profit|target)\s*[:=]?\s*\$?([0-9]+(?:\.[0-9]+)?)")
+_SL_RE = re.compile(r"(?i)(?:sl|stop\s*loss|stop)\s*[:=]?\s*\$?([0-9][0-9,]*(?:\.[0-9]+)?)")
+_TP_RE = re.compile(r"(?i)(?:tp1?|take\s*profit|target)\s*[:=]?\s*\$?([0-9][0-9,]*(?:\.[0-9]+)?)")
 _LEV_RE = re.compile(r"(?i)(?:lev(?:erage)?\s*[:=]?\s*)?([0-9]{1,3})\s*x\b")
 
 
@@ -48,7 +48,8 @@ def _to_pos_float(val: Any) -> float | None:
     if val is None or isinstance(val, bool):
         return None
     try:
-        num = float(val)
+        cleaned = str(val).replace(",", "").strip() if isinstance(val, str) else val
+        num = float(cleaned)
         return num if num > 0.0 and num == num else None
     except (TypeError, ValueError):
         return None
@@ -117,12 +118,13 @@ def parse_signal_deterministic_fallback(text: str) -> ParsedSignal:
     entry_high: float | None = None
     er_m = _ENTRY_RANGE_RE.search(text)
     if er_m:
-        a, b = float(er_m.group(1)), float(er_m.group(2))
+        a = float(er_m.group(1).replace(",", ""))
+        b = float(er_m.group(2).replace(",", ""))
         entry_low, entry_high = min(a, b), max(a, b)
     else:
         es_m = _ENTRY_SINGLE_RE.search(text)
         if es_m:
-            v = float(es_m.group(1))
+            v = float(es_m.group(1).replace(",", ""))
             entry_low = entry_high = v
 
     sl_m = _SL_RE.search(text)
@@ -161,6 +163,7 @@ def extract_trade_signal(
     *,
     llm_client: LLMClient | None = None,
     allow_deterministic_fallback: bool = True,
+    reraise_quota_error: bool = False,
 ) -> ParsedSignal:
     """Extract and validate a structured trade signal from raw Telegram/CLI text."""
     if not passes_signal_prefilter(text):
@@ -170,6 +173,11 @@ def extract_trade_signal(
         try:
             raw = llm_client.extract_json(_SIGNAL_SYSTEM_PROMPT, text, max_chars=2000)
             return validate_signal_payload(raw)
+        except LLMQuotaExceededError:
+            if reraise_quota_error:
+                raise
+            if not allow_deterministic_fallback:
+                return ParsedSignal(is_trade_signal=False, confidence=0.0)
         except Exception:
             if not allow_deterministic_fallback:
                 return ParsedSignal(is_trade_signal=False, confidence=0.0)

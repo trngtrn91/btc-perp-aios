@@ -384,6 +384,15 @@ ADVISORY ONLY — No order placed. Verify mark price & isolated margin mode befo
     1. Extract canonical `video_id`; attempt `youtube-transcript-api` transcript fetch (`$0`).
     2. If transcript unavailable or package not installed, fallback to Gemini multimodal URL understanding (`file_data` / `file_uri` on `gemini-3.5-flash-lite`).
     3. Distill into structured `IntelItem`: `{ticker, bias, key_levels, timeframe, summary, expires_at}`.
+  - **Drop-Box URL Auto-Grading Flow (`X` & `YouTube`):**
+    1. Distill and store the `IntelItem` in `advisor_intel_items` and send the `INTEL SAVED #id` receipt.
+    2. Pass the distilled `summary` + `raw_excerpt` (with extracted `ticker`, `bias`, and `key_levels`) into `signal_extractor.py`.
+    3. If `is_trade_signal == True` and `confidence >= 0.65`:
+       - Grade the setup via `grader.py` (`G1`–`G7`) with `source_type="DROPBOX"` and persist to `advisor_signals`.
+       - If **`PASS`**: persist an `advisor_manual_cards` row (`delivered_to_telegram = 1`) and immediately send the rendered **Manual Execution Card** DM right after `INTEL SAVED`.
+       - If **`REJECT`**: immediately send a concise `REJECT` verdict with failing gate codes right after `INTEL SAVED`.
+    4. If `is_trade_signal == False` or `confidence < 0.65`: store as Intel only and create zero `advisor_signals` / `advisor_manual_cards` rows.
+    5. **Fail-safe quota guard:** If `ADVISOR_LLM_DAILY_CAP` is reached during secondary extraction, keep `INTEL SAVED #id` intact and append a brief note rather than failing Drop-Box ingestion.
   - **Plain Text Note (no URL):** If `signal_extractor` classifies as a trade setup (`confidence >= 0.65`), grade it as `DROPBOX` signal; otherwise ignore or store with explicit `/note` tag.
 
 ### 7.2 Pre-NYC Session Brief (`19:15 ICT` / `12:15 UTC`)

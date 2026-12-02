@@ -248,3 +248,16 @@ def ingest_dropbox_url(
         created_at_utc=now,
         expires_at_utc=now + timedelta(hours=ttl_hours),
     )
+
+
+def build_intel_signal_text(item: IntelItem) -> str:
+    """Build candidate text from distilled IntelItem fields + raw excerpt for signal extraction."""
+    parts = [
+        f"Ticker: {item.ticker} | Bias: {item.bias} | Timeframe: {item.timeframe}",
+        f"Key Levels: {', '.join(item.key_levels) if item.key_levels else 'none'}",
+        f"Summary: {item.summary}",
+    ]
+    excerpt = item.raw_excerpt.strip()
+    if excerpt and not excerpt.startswith("YouTube URL:"):
+        parts.append(f"Excerpt: {excerpt[:1500]}")
+    return "\n".join(parts)
