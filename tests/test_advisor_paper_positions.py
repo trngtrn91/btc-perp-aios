@@ -128,6 +128,32 @@ class TestAdvisorPaperPositions(unittest.TestCase):
                 )
                 with self.assertRaises(ValueError):
                     db.approve_card_to_paper("card-expired-1", opened_at_utc=now)
+
+                _seed_card(
+                    db,
+                    card_id="card-breached-long",
+                    direction="LONG",
+                    entry_ref=60000.0,
+                    initial_stop=57600.0,
+                    msg_id="m-breach-long",
+                )
+                with self.assertRaises(ValueError):
+                    db.approve_card_to_paper(
+                        "card-breached-long", fill_price=57500.0, opened_at_utc=now
+                    )
+
+                _seed_card(
+                    db,
+                    card_id="card-breached-short",
+                    direction="SHORT",
+                    entry_ref=60000.0,
+                    initial_stop=62400.0,
+                    msg_id="m-breach-short",
+                )
+                with self.assertRaises(ValueError):
+                    db.approve_card_to_paper(
+                        "card-breached-short", fill_price=62500.0, opened_at_utc=now
+                    )
             finally:
                 db.close()
 
@@ -136,7 +162,12 @@ class TestAdvisorPaperPositions(unittest.TestCase):
             db = AdvisorDB(Path(tmp) / "advisor.sqlite")
             try:
                 now = _seed_card(
-                    db, card_id="card-long-1", direction="LONG", entry_ref=50000.0, msg_id="m-long"
+                    db,
+                    card_id="card-long-1",
+                    direction="LONG",
+                    entry_ref=50000.0,
+                    initial_stop=48000.0,
+                    msg_id="m-long",
                 )
                 pos = db.approve_card_to_paper(
                     "card-long-1", fill_price=50000.0, opened_at_utc=now

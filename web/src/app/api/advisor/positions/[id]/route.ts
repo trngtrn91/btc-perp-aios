@@ -9,6 +9,7 @@ import {
   openAdvisorDbReadWrite,
   parsePyramidLegs,
   resolveDbPath,
+  validateLocalMutationRequest,
   type NodeSqliteDatabase,
 } from "@/lib/advisorDb";
 
@@ -19,6 +20,11 @@ export async function PATCH(
   request: Request,
   context: { params: Promise<{ id: string }> },
 ) {
+  const guard = validateLocalMutationRequest(request);
+  if (guard) {
+    return NextResponse.json({ error: guard.error }, { status: guard.status });
+  }
+
   const { id } = await context.params;
   const positionId = decodeURIComponent(id || "").trim();
   if (!positionId) {

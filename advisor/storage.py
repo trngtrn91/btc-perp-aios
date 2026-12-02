@@ -599,6 +599,15 @@ class AdvisorDB:
             if resolved_fill <= 0.0:
                 raise ValueError("Resolved entry fill price must be positive")
 
+            direction = str(card["direction"])
+            initial_stop = float(card["initial_stop"])
+            if (direction == "LONG" and resolved_fill <= initial_stop) or (
+                direction == "SHORT" and resolved_fill >= initial_stop
+            ):
+                raise ValueError(
+                    f"Fill price {resolved_fill} already breached initial stop {initial_stop}"
+                )
+
             notional = float(card["leg1_notional_usdt"] or 0.0)
             if notional <= 0.0:
                 notional = float(card["full_notional_usdt"]) * 0.5

@@ -15,7 +15,6 @@ from advisor.models import (
     ManualExecutionCard,
     ParsedSignal,
     PyramidLeg,
-    to_iso_utc,
 )
 from advisor.storage import AdvisorDB, ReadOnlyCoreReader
 

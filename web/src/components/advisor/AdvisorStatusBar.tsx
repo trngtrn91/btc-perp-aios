@@ -89,7 +89,7 @@ export function AdvisorStatusBar({
           className="font-mono-tech hidden text-[10px] tracking-[0.1em] text-[#5c6370] uppercase xl:inline"
           title={dbPath}
         >
-          READ-ONLY · {dbPath}
+          SIDECAR DB · {dbPath}
         </span>
         {generatedAtUtc ? (
           <span className="font-mono-tech tabular-nums text-[10px] tracking-[0.1em] text-[#5c6370] uppercase">

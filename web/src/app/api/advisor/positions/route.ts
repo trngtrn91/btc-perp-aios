@@ -8,6 +8,7 @@ import {
   mapPaperPositionRow,
   openAdvisorDbReadWrite,
   resolveDbPath,
+  validateLocalMutationRequest,
   type NodeSqliteDatabase,
 } from "@/lib/advisorDb";
 
@@ -15,6 +16,11 @@ export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 export async function POST(request: Request) {
+  const guard = validateLocalMutationRequest(request);
+  if (guard) {
+    return NextResponse.json({ error: guard.error }, { status: guard.status });
+  }
+
   let body: { card_id?: unknown };
   try {
     body = (await request.json()) as { card_id?: unknown };
@@ -65,6 +71,18 @@ export async function POST(request: Request) {
     const fillPrice = typeof liveMark === "number" && liveMark > 0 ? liveMark : entryRef;
     if (!Number.isFinite(fillPrice) || fillPrice <= 0) {
       return NextResponse.json({ error: "Unable to resolve valid entry fill price" }, { status: 400 });
+    }
+
+    const direction = String(card.direction ?? "LONG").toUpperCase() === "SHORT" ? "SHORT" : "LONG";
+    const initialStop = Number(card.initial_stop ?? 0);
+    if (
+      (direction === "LONG" && fillPrice <= initialStop) ||
+      (direction === "SHORT" && fillPrice >= initialStop)
+    ) {
+      return NextResponse.json(
+        { error: "Live mark price has already breached the card initial stop" },
+        { status: 400 },
+      );
     }
 
     let notional = Number(card.leg1_notional_usdt ?? 0);

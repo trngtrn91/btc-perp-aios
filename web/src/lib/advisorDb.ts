@@ -330,3 +330,36 @@ export function mapPaperPositionRow(
     unrealized_r: unrealizedR,
   };
 }
+
+export function validateLocalMutationRequest(
+  request: Request,
+): { status: number; error: string } | null {
+  const contentType = (request.headers.get("content-type") ?? "").toLowerCase();
+  if (!contentType.startsWith("application/json")) {
+    return { status: 415, error: "Content-Type must be application/json" };
+  }
+
+  const secFetchSite = request.headers.get("sec-fetch-site")?.toLowerCase();
+  if (secFetchSite && secFetchSite !== "same-origin" && secFetchSite !== "none") {
+    return { status: 403, error: "Cross-site mutation rejected" };
+  }
+
+  const origin = request.headers.get("origin");
+  if (origin) {
+    try {
+      const originHost = new URL(origin).hostname.toLowerCase();
+      const reqHost = request.headers.get("host")?.split(":")[0]?.toLowerCase();
+      const isAllowed =
+        originHost === "localhost" ||
+        originHost === "127.0.0.1" ||
+        (Boolean(reqHost) && originHost === reqHost);
+      if (!isAllowed) {
+        return { status: 403, error: "Cross-origin mutation rejected" };
+      }
+    } catch {
+      return { status: 403, error: "Invalid Origin header" };
+    }
+  }
+
+  return null;
+}
