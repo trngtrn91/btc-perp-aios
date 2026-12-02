@@ -1,0 +1,351 @@
+from __future__ import annotations
+
+import json
+import sqlite3
+import tempfile
+import threading
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from engine.storage.db import StateDB
+
+from advisor.config import ict_tz, load_config, load_dotenv
+from advisor.models import (
+    ManualExecutionCard,
+    ParsedSignal,
+    PyramidLeg,
+)
+from advisor.storage import AdvisorDB, ReadOnlyCoreReader
+
+
+class TestAdvisorStorage(unittest.TestCase):
+    def test_load_dotenv_and_config_defaults(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env_file = root / ".env"
+            env_file.write_text(
+                'ADVISOR_STATE_DB_PATH="../btc-perp-aios/data/state.sqlite"\n'
+                "ADVISOR_LLM_MODEL=gemini-3.5-flash-lite\n"
+                "ADVISOR_WATCH_CHAT_IDS=-1001, @alpha_desk \n"
+                "ADVISOR_LLM_DAILY_CAP=45\n",
+                encoding="utf-8",
+            )
+            parsed = load_dotenv(env_file)
+            self.assertEqual(parsed["ADVISOR_STATE_DB_PATH"], "../btc-perp-aios/data/state.sqlite")
+            cfg = load_config(env=parsed, repo_root=root)
+            self.assertEqual(cfg.llm_model, "gemini-3.5-flash-lite")
+            self.assertEqual(cfg.llm_daily_cap, 45)
+            self.assertEqual(cfg.watch_chat_ids, ("-1001", "@alpha_desk"))
+            self.assertEqual(
+                cfg.state_db_path,
+                (root / "../btc-perp-aios/data/state.sqlite").resolve(),
+            )
+            self.assertIsNotNone(ict_tz().utcoffset(datetime.now(timezone.utc)))
+
+    def test_advisor_db_schema_idempotency_ttl_and_brief_dry_run_upsert(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "data" / "advisor.sqlite"
+            db = AdvisorDB(db_path)
+            try:
+                now = datetime(2026, 12, 2, 12, 0, tzinfo=timezone.utc)
+                sig = ParsedSignal(
+                    is_trade_signal=True,
+                    raw_ticker="BTC",
+                    symbol="BTCUSDT",
+                    direction="LONG",
+                    entry_low=60500.0,
+                    entry_high=61000.0,
+                    stop_loss=59000.0,
+                    take_profit=64000.0,
+                    leverage=10.0,
+                    confidence=0.92,
+                )
+                sid1, inserted1 = db.record_signal(
+                    source_type="TELETHON",
+                    source_chat_id="-100999",
+                    source_chat_name="Alpha Desk",
+                    source_message_id="42",
+                    raw_text="BTCUSDT LONG 60500-61000 sl 59000 tp 64000 10x",
+                    parsed_signal=sig,
+                    grade="PASS",
+                    reject_reasons=[],
+                    market_snapshot={"mark_price": 60800.0},
+                    created_at_utc=now,
+                    expires_at_utc=now + timedelta(hours=24),
+                )
+                self.assertTrue(inserted1)
+                self.assertTrue(db.has_signal("-100999", "42"))
+
+                sid2, inserted2 = db.record_signal(
+                    source_type="TELETHON",
+                    source_chat_id="-100999",
+                    source_message_id="42",
+                    raw_text="duplicate",
+                    parsed_signal=sig,
+                    grade="PASS",
+                    reject_reasons=[],
+                    market_snapshot={},
+                    created_at_utc=now,
+                    expires_at_utc=now + timedelta(hours=24),
+                )
+                self.assertFalse(inserted2)
+                self.assertEqual(sid1, sid2)
+
+                card = ManualExecutionCard(
+                    card_id="card-btc-42",
+                    symbol="BTCUSDT",
+                    tier="CORE",
+                    direction="LONG",
+                    entry_low=60500.0,
+                    entry_high=61000.0,
+                    entry_ref=60750.0,
+                    initial_stop=58000.0,
+                    sl_distance_pct=4.53,
+                    atr14_pct=1.51,
+                    suggested_leverage=14.0,
+                    est_liq_price=56649.38,
+                    equity_snapshot_usdt=10000.0,
+                    risk_pct_applied=1.0,
+                    macro_size_mult=1.0,
+                    funding_size_mult=1.0,
+                    risk_usdt=100.0,
+                    full_notional_usdt=2130.0,
+                    full_qty=0.035,
+                    leg1_notional_usdt=1065.0,
+                    leg1_qty=0.0175,
+                    leg1_margin_usdt=76.07,
+                    pyramid_legs=(
+                        PyramidLeg(leg_num=1, allocation_pct=50, price=60750.0, qty=0.0175, notional_usdt=1065.0, margin_usdt=76.07),
+                        PyramidLeg(leg_num=2, allocation_pct=30, price=62950.0, qty=0.0105, notional_usdt=639.0, margin_usdt=45.64),
+                        PyramidLeg(leg_num=3, allocation_pct=20, price=65150.0, qty=0.0070, notional_usdt=426.0, margin_usdt=30.43),
+                    ),
+                    warnings=(),
+                    gate_summary="Core-6 OK",
+                    source_label="Alpha Desk",
+                    signal_tp_ref=64000.0,
+                    created_at_utc=now,
+                    expires_at_utc=now + timedelta(hours=24),
+                )
+                cid = db.record_manual_card(card, sid1, "CARD TEXT")
+                self.assertEqual(cid, "card-btc-42")
+                db.mark_card_delivered(cid, "9001", now)
+
+                active_cards = db.list_active_cards(now + timedelta(hours=1))
+                self.assertEqual(len(active_cards), 1)
+                self.assertEqual(active_cards[0]["delivered_to_telegram"], 1)
+                self.assertEqual(db.list_active_cards(now + timedelta(hours=25)), [])
+
+                # Intel items + TTL + raw_excerpt purge
+                iid_active, ok_active = db.record_intel_item(
+                    source_type="X",
+                    source_chat_id="12345",
+                    source_message_id="100",
+                    source_url="https://x.com/user/status/1",
+                    ticker="BTCUSDT",
+                    bias="BULLISH",
+                    key_levels=["60000", "64000"],
+                    timeframe="4H",
+                    summary="Spot bids absorbing perp sells.",
+                    parser_backend="x_oembed",
+                    raw_excerpt="raw tweet content",
+                    created_at_utc=now - timedelta(days=31),
+                    expires_at_utc=now + timedelta(hours=12),
+                )
+                self.assertTrue(ok_active)
+                self.assertGreater(iid_active, 0)
+
+                _, ok_expired = db.record_intel_item(
+                    source_type="YOUTUBE",
+                    source_chat_id="12345",
+                    source_message_id="101",
+                    source_url="https://youtu.be/abc12345678",
+                    ticker="ETHUSDT",
+                    bias="BEARISH",
+                    key_levels=["1800"],
+                    timeframe="1D",
+                    summary="Expired call.",
+                    parser_backend="youtube_transcript",
+                    raw_excerpt="old yt transcript",
+                    created_at_utc=now - timedelta(days=4),
+                    expires_at_utc=now - timedelta(hours=1),
+                )
+                self.assertTrue(ok_expired)
+
+                active_intel = db.list_active_intel(now)
+                self.assertEqual(len(active_intel), 1)
+                self.assertEqual(active_intel[0]["ticker"], "BTCUSDT")
+
+                purged = db.purge_expired_raw_excerpts(now - timedelta(days=30))
+                self.assertEqual(purged, 1)
+
+                # Brief: repeated DRY_RUN allowed, SENT is idempotent and not overwritten
+                self.assertFalse(db.has_sent_brief("2026-12-02"))
+                db.record_brief(
+                    brief_date_ict="2026-12-02",
+                    scheduled_for_utc=now,
+                    sent_at_utc=None,
+                    status="DRY_RUN",
+                    market_snapshot={},
+                    engine_snapshot={},
+                    included_signal_ids=[sid1],
+                    included_intel_ids=[iid_active],
+                    rendered_text="dry run 1",
+                )
+                db.record_brief(
+                    brief_date_ict="2026-12-02",
+                    scheduled_for_utc=now,
+                    sent_at_utc=None,
+                    status="DRY_RUN",
+                    market_snapshot={},
+                    engine_snapshot={},
+                    included_signal_ids=[sid1],
+                    included_intel_ids=[iid_active],
+                    rendered_text="dry run 2",
+                )
+                self.assertFalse(db.has_sent_brief("2026-12-02"))
+                db.record_brief(
+                    brief_date_ict="2026-12-02",
+                    scheduled_for_utc=now,
+                    sent_at_utc=now,
+                    status="SENT",
+                    market_snapshot={},
+                    engine_snapshot={},
+                    included_signal_ids=[sid1],
+                    included_intel_ids=[iid_active],
+                    rendered_text="final sent brief",
+                    telegram_message_id="777",
+                )
+                self.assertTrue(db.has_sent_brief("2026-12-02"))
+
+                # Subsequent dry run must not overwrite SENT status
+                db.record_brief(
+                    brief_date_ict="2026-12-02",
+                    scheduled_for_utc=now,
+                    sent_at_utc=None,
+                    status="DRY_RUN",
+                    market_snapshot={},
+                    engine_snapshot={},
+                    included_signal_ids=[],
+                    included_intel_ids=[],
+                    rendered_text="should not overwrite sent",
+                )
+                self.assertTrue(db.has_sent_brief("2026-12-02"))
+
+                # KV + daily LLM count + sliding chat rate limit
+                self.assertEqual(db.get_daily_llm_count("2026-12-02"), 0)
+                self.assertEqual(db.increment_daily_llm_count("2026-12-02"), 1)
+                self.assertEqual(db.increment_daily_llm_count("2026-12-02"), 2)
+                self.assertTrue(db.check_and_record_chat_rate("-100999", now_ts=1000.0, max_per_hour=2))
+                self.assertTrue(db.check_and_record_chat_rate("-100999", now_ts=1100.0, max_per_hour=2))
+                self.assertFalse(db.check_and_record_chat_rate("-100999", now_ts=1200.0, max_per_hour=2))
+                self.assertTrue(db.check_and_record_chat_rate("-100999", now_ts=4700.0, max_per_hour=2))
+            finally:
+                db.close()
+
+    def test_read_only_core_reader_reads_state_sqlite_ro_and_rejects_writes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / "data"
+            cache_dir = data_dir / "cache"
+            cache_dir.mkdir(parents=True, exist_ok=True)
+
+            state_db_path = data_dir / "state.sqlite"
+            sdb = StateDB(state_db_path)
+            sdb.save_paper_state(
+                {
+                    "strategy_version": "v3.2-cta-core",
+                    "mode": "PAPER",
+                    "initial_equity_usdt": 10000.0,
+                    "equity_usdt": 10450.25,
+                    "week_counts": {"2026-W49": 2},
+                    "open_positions": {
+                        "BTCUSDT": {
+                            "symbol": "BTCUSDT",
+                            "sleeve": "CTA",
+                            "tier": "CORE",
+                            "direction": "LONG",
+                            "leverage": 15.0,
+                            "margin_allocated_usdt": 120.0,
+                            "est_liq_price": 56000.0,
+                            "opened_at_ms": 1796000000000,
+                            "entry": 60000.0,
+                            "qty": 0.03,
+                            "notional": 1800.0,
+                            "risk_usdt": 104.5,
+                            "trail_stop": 58500.0,
+                            "extreme": 61200.0,
+                        }
+                    },
+                    "closed_count": 0,
+                    "closed_trades": [],
+                    "last_bar_ms_by_symbol": {},
+                    "version_identity": {},
+                }
+            )
+            sdb.get_or_init_daily_state("2026-12-02", 10450.25)
+            sdb.update_daily_state("2026-12-02", -50.0, 1, False, None)
+            sdb.close()
+
+            (cache_dir / "positioning_state.json").write_text(
+                json.dumps({"oi_weighted_funding_8h": 0.0001, "perp_spot_basis_bps": -4.2}),
+                encoding="utf-8",
+            )
+
+            reader = ReadOnlyCoreReader(state_db_path)
+            snap = reader.load_snapshot()
+            self.assertEqual(snap.source, "sqlite_ro")
+            self.assertAlmostEqual(snap.equity_usdt, 10450.25)
+            self.assertEqual(snap.strategy_version, "v3.2-cta-core")
+            self.assertEqual(len(snap.open_positions), 1)
+            self.assertEqual(snap.open_positions[0].symbol, "BTCUSDT")
+            self.assertFalse(snap.cb_locked)
+            self.assertEqual(snap.week_counts.get("2026-W49"), 2)
+            self.assertEqual(snap.positioning.get("perp_spot_basis_bps"), -4.2)
+
+            # Verify URI ?mode=ro rejects writes
+            conn = reader._connect_ro()
+            try:
+                with self.assertRaises(sqlite3.OperationalError):
+                    conn.execute("DELETE FROM paper_account_state")
+            finally:
+                conn.close()
+
+    def test_advisor_db_is_thread_safe_and_cb_lock_resets_next_utc_day(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = AdvisorDB(root / "advisor.sqlite")
+            errors: list[Exception] = []
+            try:
+                def worker(i: int) -> None:
+                    try:
+                        now = datetime(2026, 12, 2, 12, 0, tzinfo=timezone.utc)
+                        db.set_kv(f"thread_key_{i}", i, now)
+                        _ = db.get_kv(f"thread_key_{i}")
+                    except Exception as exc:
+                        errors.append(exc)
+
+                threads = [threading.Thread(target=worker, args=(i,)) for i in range(8)]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join()
+                self.assertEqual(errors, [])
+            finally:
+                db.close()
+
+            state_db_path = root / "state.sqlite"
+            sdb = StateDB(state_db_path)
+            sdb.save_paper_state({"strategy_version": "v3.2-cta-core", "mode": "PAPER", "equity_usdt": 10000.0})
+            sdb.get_or_init_daily_state("2026-12-01", 10000.0)
+            sdb.update_daily_state("2026-12-01", -350.0, 3, True, "DAILY_DD")
+            sdb.close()
+
+            reader = ReadOnlyCoreReader(state_db_path)
+            same_day = reader.load_snapshot(now_utc=datetime(2026, 12, 1, 23, 0, tzinfo=timezone.utc))
+            next_day = reader.load_snapshot(now_utc=datetime(2026, 12, 2, 0, 5, tzinfo=timezone.utc))
+            self.assertTrue(same_day.cb_locked)
+            self.assertFalse(next_day.cb_locked)
+
+
+if __name__ == "__main__":
+    unittest.main()

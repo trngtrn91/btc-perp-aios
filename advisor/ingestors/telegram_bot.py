@@ -1,0 +1,398 @@
+from __future__ import annotations
+
+import json
+import threading
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timedelta, timezone
+from typing import Any, Callable, Protocol
+
+from advisor.card_formatter import format_manual_card, format_reject_summary
+from advisor.config import AdvisorConfig, SIGNAL_TTL_HOURS
+from advisor.grader import grade_signal, normalize_symbol
+from advisor.ingestors.dropbox_parser import (
+    build_intel_signal_text,
+    default_http_get_text,
+    default_youtube_transcript_fetcher,
+    extract_urls,
+    ingest_dropbox_url,
+)
+from advisor.ingestors.signal_extractor import extract_trade_signal, passes_signal_prefilter
+from advisor.llm_client import LLMClient, LLMQuotaExceededError
+from advisor.market_context import MarketContextProvider
+from advisor.models import IntelItem
+from advisor.storage import AdvisorDB, ReadOnlyCoreReader
+
+
+class BotNotifier(Protocol):
+    def send_message(self, chat_id: str, text: str) -> str | None: ...
+
+
+def split_telegram_text(text: str, max_len: int = 3900) -> list[str]:
+    if len(text) <= max_len:
+        return [text]
+    chunks: list[str] = []
+    remaining = text
+    while len(remaining) > max_len:
+        split_idx = remaining.rfind("\n", 0, max_len)
+        if split_idx <= 0:
+            split_idx = max_len
+        chunks.append(remaining[:split_idx].rstrip())
+        remaining = remaining[split_idx:].lstrip("\n")
+    if remaining:
+        chunks.append(remaining)
+    return chunks
+
+
+class TelegramBotClient:
+    """Stdlib Telegram Bot API client (long-polling + rate-spaced sendMessage)."""
+
+    def __init__(self, bot_token: str, *, min_send_interval_sec: float = 1.0) -> None:
+        self.bot_token = bot_token.strip()
+        self.min_send_interval_sec = min_send_interval_sec
+        self._last_send_ts = 0.0
+        self._send_lock = threading.Lock()
+
+    def _redact(self, text: str) -> str:
+        if self.bot_token and self.bot_token in text:
+            return text.replace(self.bot_token, "<REDACTED>")
+        return text
+
+    def _api_call(self, method: str, payload: dict[str, Any], *, timeout: int = 35) -> Any:
+        if not self.bot_token:
+            raise RuntimeError("ADVISOR_BOT_TOKEN is not configured")
+        url = f"https://api.telegram.org/bot{self.bot_token}/{method}"
+        body = json.dumps(payload).encode("utf-8")
+        for attempt in range(3):
+            req = urllib.request.Request(
+                url,
+                data=body,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    parsed = json.loads(resp.read().decode("utf-8"))
+                if not parsed.get("ok"):
+                    raise RuntimeError(self._redact(f"Telegram Bot API error: {parsed}"))
+                return parsed.get("result")
+            except urllib.error.HTTPError as exc:
+                if exc.code == 429 and attempt < 2:
+                    retry_after = 2.0
+                    try:
+                        err_body = json.loads(exc.read().decode("utf-8"))
+                        retry_after = float(((err_body.get("parameters") or {}).get("retry_after")) or 2.0)
+                    except Exception:
+                        pass
+                    time.sleep(min(retry_after, 15.0))
+                    continue
+                raise RuntimeError(
+                    self._redact(f"Telegram Bot API {method} HTTP {exc.code}: {exc.reason}")
+                ) from None
+            except urllib.error.URLError as exc:
+                raise RuntimeError(
+                    self._redact(f"Telegram Bot API {method} network error: {exc.reason}")
+                ) from None
+        raise RuntimeError(f"Telegram Bot API {method} failed")
+
+    def get_updates(self, *, offset: int | None = None, timeout_sec: int = 30) -> list[dict[str, Any]]:
+        payload: dict[str, Any] = {"timeout": timeout_sec, "allowed_updates": ["message"]}
+        if offset is not None:
+            payload["offset"] = offset
+        res = self._api_call("getUpdates", payload, timeout=timeout_sec + 10)
+        return list(res or [])
+
+    def send_message(self, chat_id: str, text: str) -> str | None:
+        last_msg_id: str | None = None
+        with self._send_lock:
+            for chunk in split_telegram_text(text):
+                elapsed = time.monotonic() - self._last_send_ts
+                if elapsed < self.min_send_interval_sec:
+                    time.sleep(self.min_send_interval_sec - elapsed)
+                res = self._api_call(
+                    "sendMessage",
+                    {"chat_id": str(chat_id), "text": chunk, "disable_web_page_preview": True},
+                    timeout=15,
+                )
+                self._last_send_ts = time.monotonic()
+                if isinstance(res, dict) and res.get("message_id") is not None:
+                    last_msg_id = str(res["message_id"])
+        return last_msg_id
+
+    def dispatch_dm(self, chat_id: str, text: str) -> str | None:
+        return self.send_message(chat_id, text)
+
+
+class DropBoxBotService:
+    """Single-owner private @BotFather Drop-Box & /grade handler."""
+
+    def __init__(
+        self,
+        *,
+        config: AdvisorConfig,
+        db: AdvisorDB,
+        bot_client: BotNotifier,
+        core_reader: ReadOnlyCoreReader,
+        market_provider: MarketContextProvider,
+        llm_client: LLMClient | None = None,
+        http_get_text: Callable[[str], str] = default_http_get_text,
+        transcript_fetcher: Callable[[str], str] = default_youtube_transcript_fetcher,
+        brief_runner: Callable[[], str] | None = None,
+    ) -> None:
+        self.config = config
+        self.db = db
+        self.bot_client = bot_client
+        self.core_reader = core_reader
+        self.market_provider = market_provider
+        self.llm_client = llm_client
+        self.http_get_text = http_get_text
+        self.transcript_fetcher = transcript_fetcher
+        self.brief_runner = brief_runner
+
+    def _is_authorized(self, msg: dict[str, Any]) -> bool:
+        allowed = self.config.allowed_user_id.strip()
+        if not allowed:
+            return False
+        from_id = str((msg.get("from") or {}).get("id", "")).strip()
+        chat_id = str((msg.get("chat") or {}).get("id", "")).strip()
+        return from_id == allowed and chat_id == allowed
+
+    def _grade_and_format(self, raw_text: str, msg_id: str, chat_id: str, now: datetime) -> str:
+        parsed = extract_trade_signal(raw_text, llm_client=self.llm_client)
+        norm_sym = normalize_symbol(parsed.symbol or parsed.raw_ticker)
+        market = None
+        if norm_sym and parsed.is_trade_signal:
+            try:
+                market = self.market_provider.get_symbol_context(norm_sym, now_utc=now)
+            except Exception:
+                market = None
+
+        core_state = self.core_reader.load_snapshot()
+        macro_eval = self.market_provider.get_macro_evaluation(
+            now_utc=now, sentinel_override=core_state.macro_sentinel_override
+        )
+        evaluation = grade_signal(
+            parsed,
+            market=market,
+            core_state=core_state,
+            macro_eval=macro_eval,
+            source_label=f"Drop-Box ({msg_id})",
+            now_utc=now,
+        )
+        sig_id, _ = self.db.record_signal(
+            source_type="DROPBOX",
+            source_chat_id=chat_id,
+            source_chat_name="Drop-Box",
+            source_message_id=msg_id,
+            raw_text=raw_text,
+            parsed_signal=parsed,
+            grade=evaluation.grade,
+            reject_reasons=evaluation.reject_reasons,
+            market_snapshot=evaluation.market_snapshot,
+            created_at_utc=now,
+            expires_at_utc=now + timedelta(hours=SIGNAL_TTL_HOURS),
+        )
+        if evaluation.grade == "PASS" and evaluation.card is not None:
+            rendered = format_manual_card(evaluation.card)
+            self.db.record_manual_card(evaluation.card, sig_id, rendered)
+            return rendered
+        return format_reject_summary(evaluation)
+
+    def _auto_grade_intel_item(
+        self,
+        item: IntelItem,
+        *,
+        sig_msg_id: str,
+        chat_id: str,
+        now: datetime,
+    ) -> tuple[str | None, str | None, str | None]:
+        """Extract and grade an actionable trade setup from a distilled Drop-Box IntelItem."""
+        candidate_text = build_intel_signal_text(item)
+        try:
+            parsed = extract_trade_signal(
+                candidate_text,
+                llm_client=self.llm_client,
+                allow_deterministic_fallback=(self.llm_client is None),
+                reraise_quota_error=True,
+            )
+        except LLMQuotaExceededError:
+            return None, None, "Note: Auto-grade skipped (daily LLM cap reached)."
+
+        if not parsed.is_trade_signal or parsed.confidence < 0.65:
+            return None, None, None
+
+        norm_sym = normalize_symbol(parsed.symbol or parsed.raw_ticker)
+        market = None
+        if norm_sym:
+            try:
+                market = self.market_provider.get_symbol_context(norm_sym, now_utc=now)
+            except Exception:
+                market = None
+
+        core_state = self.core_reader.load_snapshot()
+        macro_eval = self.market_provider.get_macro_evaluation(
+            now_utc=now, sentinel_override=core_state.macro_sentinel_override
+        )
+        evaluation = grade_signal(
+            parsed,
+            market=market,
+            core_state=core_state,
+            macro_eval=macro_eval,
+            source_label=f"Drop-Box {item.source_type} ({item.source_url})",
+            now_utc=now,
+        )
+        if evaluation.grade == "IGNORED":
+            return None, None, None
+
+        sig_id, _ = self.db.record_signal(
+            source_type="DROPBOX",
+            source_chat_id=chat_id,
+            source_chat_name=f"Drop-Box {item.source_type}",
+            source_message_id=sig_msg_id,
+            raw_text=candidate_text[:2000],
+            parsed_signal=parsed,
+            grade=evaluation.grade,
+            reject_reasons=evaluation.reject_reasons,
+            market_snapshot=evaluation.market_snapshot,
+            created_at_utc=now,
+            expires_at_utc=now + timedelta(hours=SIGNAL_TTL_HOURS),
+        )
+        if evaluation.grade == "PASS" and evaluation.card is not None:
+            rendered = format_manual_card(evaluation.card)
+            card_id = self.db.record_manual_card(evaluation.card, sig_id, rendered)
+            return rendered, card_id, None
+        return format_reject_summary(evaluation), None, None
+
+    def handle_update(self, update: dict[str, Any], *, now_utc: datetime | None = None) -> None:
+        now = (now_utc or datetime.now(tz=timezone.utc)).astimezone(timezone.utc)
+        update_id = update.get("update_id")
+        if update_id is not None:
+            self.db.set_kv("bot_last_update_id", int(update_id), now)
+
+        msg = update.get("message") or {}
+        if not msg or not self._is_authorized(msg):
+            return
+
+        chat_id = str((msg.get("chat") or {}).get("id", ""))
+        msg_id = str(msg.get("message_id", f"upd-{update_id}"))
+        text = str(msg.get("text") or msg.get("caption") or "").strip()
+        if not text:
+            return
+
+        if text.startswith("/start") or text.startswith("/help"):
+            self.bot_client.send_message(
+                chat_id,
+                "Advisor Drop-Box (Read-Only v3.2-cta-core)\n"
+                "- Send any X/Twitter or YouTube URL to distill into active intel\n"
+                "- /grade <signal text> -> grade setup & build Manual Execution Card\n"
+                "- /status -> RO core paper desk & advisor stats\n"
+                "- /brief -> render Pre-NYC Session Brief preview",
+            )
+            return
+
+        if text.startswith("/status"):
+            snap = self.core_reader.load_snapshot()
+            active_intel = self.db.list_active_intel(now)
+            latest_brief = self.db.get_latest_brief()
+            brief_status = (
+                f"{latest_brief['brief_date_ict']} ({latest_brief['status']})"
+                if latest_brief
+                else "none"
+            )
+            self.bot_client.send_message(
+                chat_id,
+                f"STATUS | v3.2-cta-core ({snap.source})\n"
+                f"Equity: ${snap.equity_usdt:,.2f} | Open: {len(snap.open_positions)} | CB Locked: {snap.cb_locked}\n"
+                f"Active Intel: {len(active_intel)} | Latest Brief: {brief_status}",
+            )
+            return
+
+        if text.startswith("/brief") and self.brief_runner is not None:
+            self.bot_client.send_message(chat_id, self.brief_runner())
+            return
+
+        if text.startswith("/grade"):
+            body = text[len("/grade") :].strip()
+            if not body:
+                self.bot_client.send_message(chat_id, "Usage: /grade <signal text>")
+                return
+            reply = self._grade_and_format(body, msg_id, chat_id, now)
+            self.bot_client.send_message(chat_id, reply)
+            return
+
+        urls = extract_urls(text)
+        if urls:
+            for idx, url in enumerate(urls):
+                try:
+                    item = ingest_dropbox_url(
+                        url,
+                        llm_client=self.llm_client,
+                        http_get_text=self.http_get_text,
+                        transcript_fetcher=self.transcript_fetcher,
+                        now_utc=now,
+                    )
+                    iid, _ = self.db.record_intel_item(
+                        source_type=item.source_type,
+                        source_chat_id=chat_id,
+                        source_message_id=f"{msg_id}:{idx}",
+                        source_url=item.source_url,
+                        ticker=item.ticker,
+                        bias=item.bias,
+                        key_levels=item.key_levels,
+                        timeframe=item.timeframe,
+                        summary=item.summary,
+                        parser_backend=item.parser_backend,
+                        raw_excerpt=item.raw_excerpt,
+                        created_at_utc=item.created_at_utc,
+                        expires_at_utc=item.expires_at_utc,
+                    )
+                    followup_text, card_id, quota_note = self._auto_grade_intel_item(
+                        item,
+                        sig_msg_id=f"{msg_id}:url:{idx}",
+                        chat_id=chat_id,
+                        now=now,
+                    )
+                    levels = ", ".join(item.key_levels) if item.key_levels else "none"
+                    receipt_lines = [
+                        f"INTEL SAVED #{iid} [{item.source_type}/{item.parser_backend}]",
+                        f"{item.ticker} | {item.bias} | {item.timeframe} | Levels: {levels}",
+                        item.summary,
+                        f"Expires: {item.expires_at_utc.strftime('%Y-%m-%d %H:%M UTC')}",
+                    ]
+                    if quota_note:
+                        receipt_lines.append(quota_note)
+                    self.bot_client.send_message(chat_id, "\n".join(receipt_lines))
+                    if followup_text:
+                        dm_msg_id = self.bot_client.send_message(chat_id, followup_text)
+                        if card_id is not None:
+                            self.db.mark_card_delivered(card_id, dm_msg_id, now)
+                except Exception as exc:
+                    self.bot_client.send_message(chat_id, f"DROPBOX_ERROR ({url}): {exc}")
+            return
+
+        if passes_signal_prefilter(text):
+            reply = self._grade_and_format(text, msg_id, chat_id, now)
+            self.bot_client.send_message(chat_id, reply)
+            return
+
+        self.bot_client.send_message(
+            chat_id,
+            "No X/YouTube URL or trade setup detected. Send a link or `/grade <signal>`.",
+        )
+
+    def poll_once(self) -> int:
+        last_id = self.db.get_kv("bot_last_update_id")
+        offset = (int(last_id) + 1) if last_id is not None else None
+        updates = self.bot_client.get_updates(offset=offset)  # type: ignore[attr-defined]
+        for upd in updates:
+            self.handle_update(upd)
+        return len(updates)
+
+    def run_forever(self) -> None:
+        while True:
+            try:
+                self.poll_once()
+            except Exception as exc:
+                print(f"[advisor.bot] poll error: {exc}", flush=True)
+                time.sleep(3.0)
