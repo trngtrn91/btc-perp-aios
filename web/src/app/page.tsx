@@ -10,6 +10,7 @@ import {
   ShieldCheck,
 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
+import { AdvisorSectionContainer } from "@/components/advisor/AdvisorSectionContainer";
 import {
   StatusBadge,
   TechBracketBox,
@@ -823,6 +824,8 @@ export default function LivePaperDashboardPage() {
           </table>
         </TechBracketBox>
       </section>
+
+      <AdvisorSectionContainer />
 
       <div className="font-mono-tech flex items-center justify-between border-t border-[#dde1e7] pt-4 text-[11px] text-[#5c6370]">
         <span>BTCPERP.OS // LIVE PAPER DESK · DUAL-ENGINE cta-wick-4h-v3.1</span>
