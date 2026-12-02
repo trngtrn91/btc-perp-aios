@@ -1,0 +1,651 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import sqlite3
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from advisor.models import (
+    CorePositionSnapshot,
+    CoreStateSnapshot,
+    ManualExecutionCard,
+    ParsedSignal,
+    to_iso_utc,
+)
+
+ADVISOR_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS advisor_signals (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    source_type TEXT NOT NULL CHECK (source_type IN ('TELETHON', 'DROPBOX', 'CLI')),
+    source_chat_id TEXT NOT NULL,
+    source_chat_name TEXT NOT NULL DEFAULT '',
+    source_message_id TEXT NOT NULL,
+    raw_text TEXT NOT NULL,
+    parsed_json TEXT NOT NULL,
+    symbol TEXT,
+    direction TEXT CHECK (direction IN ('LONG', 'SHORT') OR direction IS NULL),
+    grade TEXT NOT NULL CHECK (grade IN ('PASS', 'REJECT', 'IGNORED')),
+    reject_reasons_json TEXT NOT NULL DEFAULT '[]',
+    market_snapshot_json TEXT NOT NULL DEFAULT '{}',
+    confidence REAL NOT NULL DEFAULT 0.0,
+    created_at_utc TEXT NOT NULL,
+    expires_at_utc TEXT NOT NULL,
+    UNIQUE (source_chat_id, source_message_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_advisor_signals_created
+    ON advisor_signals (created_at_utc DESC);
+CREATE INDEX IF NOT EXISTS idx_advisor_signals_grade_exp
+    ON advisor_signals (grade, expires_at_utc);
+
+CREATE TABLE IF NOT EXISTS advisor_manual_cards (
+    card_id TEXT PRIMARY KEY,
+    signal_id INTEGER NOT NULL REFERENCES advisor_signals(id) ON DELETE CASCADE,
+    symbol TEXT NOT NULL,
+    direction TEXT NOT NULL CHECK (direction IN ('LONG', 'SHORT')),
+    entry_low REAL NOT NULL,
+    entry_high REAL NOT NULL,
+    entry_ref REAL NOT NULL,
+    initial_stop REAL NOT NULL,
+    sl_distance_pct REAL NOT NULL,
+    atr14_pct REAL NOT NULL,
+    suggested_leverage REAL NOT NULL,
+    est_liq_price REAL NOT NULL,
+    equity_snapshot_usdt REAL NOT NULL,
+    risk_pct_applied REAL NOT NULL,
+    macro_size_mult REAL NOT NULL,
+    funding_size_mult REAL NOT NULL DEFAULT 1.0,
+    warnings_json TEXT NOT NULL DEFAULT '[]',
+    risk_usdt REAL NOT NULL,
+    full_notional_usdt REAL NOT NULL,
+    full_qty REAL NOT NULL,
+    leg1_notional_usdt REAL NOT NULL,
+    leg1_qty REAL NOT NULL,
+    leg1_margin_usdt REAL NOT NULL,
+    pyramid_legs_json TEXT NOT NULL,
+    rendered_text TEXT NOT NULL,
+    delivered_to_telegram INTEGER NOT NULL DEFAULT 0,
+    telegram_message_id TEXT,
+    delivered_at_utc TEXT,
+    created_at_utc TEXT NOT NULL,
+    expires_at_utc TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_advisor_cards_created
+    ON advisor_manual_cards (created_at_utc DESC);
+
+CREATE TABLE IF NOT EXISTS advisor_intel_items (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    source_type TEXT NOT NULL CHECK (source_type IN ('X', 'YOUTUBE', 'NOTE')),
+    source_chat_id TEXT NOT NULL,
+    source_message_id TEXT NOT NULL,
+    source_url TEXT NOT NULL,
+    canonical_url_hash TEXT NOT NULL,
+    ticker TEXT NOT NULL,
+    bias TEXT NOT NULL CHECK (bias IN ('BULLISH', 'BEARISH', 'NEUTRAL', 'MIXED')),
+    key_levels_json TEXT NOT NULL DEFAULT '[]',
+    timeframe TEXT NOT NULL DEFAULT '4H',
+    summary TEXT NOT NULL,
+    parser_backend TEXT NOT NULL,
+    raw_excerpt TEXT NOT NULL DEFAULT '',
+    created_at_utc TEXT NOT NULL,
+    expires_at_utc TEXT NOT NULL,
+    UNIQUE (source_chat_id, source_message_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_advisor_intel_active
+    ON advisor_intel_items (expires_at_utc DESC, ticker);
+CREATE INDEX IF NOT EXISTS idx_advisor_intel_url_hash
+    ON advisor_intel_items (canonical_url_hash);
+
+CREATE TABLE IF NOT EXISTS advisor_briefs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    brief_date_ict TEXT NOT NULL UNIQUE,
+    scheduled_for_utc TEXT NOT NULL,
+    sent_at_utc TEXT,
+    status TEXT NOT NULL CHECK (status IN ('DRY_RUN', 'SENT', 'FAILED')),
+    market_snapshot_json TEXT NOT NULL,
+    engine_snapshot_json TEXT NOT NULL,
+    included_signal_ids_json TEXT NOT NULL,
+    included_intel_ids_json TEXT NOT NULL,
+    rendered_text TEXT NOT NULL,
+    telegram_message_id TEXT,
+    error_text TEXT
+);
+
+CREATE TABLE IF NOT EXISTS advisor_kv_state (
+    key TEXT PRIMARY KEY,
+    value_json TEXT NOT NULL,
+    updated_at_utc TEXT NOT NULL
+);
+"""
+
+
+class AdvisorDB:
+    """Isolated SQLite store (`data/advisor.sqlite`) owned exclusively by the Advisor sidecar."""
+
+    def __init__(self, db_path: str | Path) -> None:
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.conn = sqlite3.connect(str(self.db_path), timeout=15.0)
+        self.conn.row_factory = sqlite3.Row
+        self.conn.execute("PRAGMA journal_mode=WAL;")
+        self.conn.execute("PRAGMA busy_timeout=15000;")
+        self.conn.execute("PRAGMA foreign_keys=ON;")
+        self.conn.execute("PRAGMA synchronous=NORMAL;")
+        self.conn.executescript(ADVISOR_SCHEMA_SQL)
+        self.conn.commit()
+
+    def close(self) -> None:
+        self.conn.close()
+
+    def has_signal(self, source_chat_id: str, source_message_id: str) -> bool:
+        row = self.conn.execute(
+            "SELECT 1 FROM advisor_signals WHERE source_chat_id = ? AND source_message_id = ?",
+            (str(source_chat_id), str(source_message_id)),
+        ).fetchone()
+        return row is not None
+
+    def record_signal(
+        self,
+        *,
+        source_type: str,
+        source_chat_id: str,
+        source_message_id: str,
+        raw_text: str,
+        parsed_signal: ParsedSignal,
+        grade: str,
+        reject_reasons: list[str] | tuple[str, ...],
+        market_snapshot: dict[str, Any],
+        created_at_utc: datetime,
+        expires_at_utc: datetime,
+        source_chat_name: str = "",
+    ) -> tuple[int, bool]:
+        with self.conn:
+            cur = self.conn.execute(
+                """
+                INSERT OR IGNORE INTO advisor_signals (
+                    source_type, source_chat_id, source_chat_name, source_message_id,
+                    raw_text, parsed_json, symbol, direction, grade,
+                    reject_reasons_json, market_snapshot_json, confidence,
+                    created_at_utc, expires_at_utc
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    source_type,
+                    str(source_chat_id),
+                    source_chat_name,
+                    str(source_message_id),
+                    raw_text,
+                    json.dumps(parsed_signal.to_dict()),
+                    parsed_signal.symbol,
+                    parsed_signal.direction,
+                    grade,
+                    json.dumps(list(reject_reasons)),
+                    json.dumps(market_snapshot),
+                    float(parsed_signal.confidence),
+                    to_iso_utc(created_at_utc),
+                    to_iso_utc(expires_at_utc),
+                ),
+            )
+            inserted = cur.rowcount > 0
+            row = self.conn.execute(
+                "SELECT id FROM advisor_signals WHERE source_chat_id = ? AND source_message_id = ?",
+                (str(source_chat_id), str(source_message_id)),
+            ).fetchone()
+            return int(row["id"]), inserted
+
+    def record_manual_card(
+        self, card: ManualExecutionCard, signal_id: int, rendered_text: str
+    ) -> str:
+        with self.conn:
+            self.conn.execute(
+                """
+                INSERT OR IGNORE INTO advisor_manual_cards (
+                    card_id, signal_id, symbol, direction,
+                    entry_low, entry_high, entry_ref, initial_stop,
+                    sl_distance_pct, atr14_pct, suggested_leverage, est_liq_price,
+                    equity_snapshot_usdt, risk_pct_applied, macro_size_mult,
+                    funding_size_mult, warnings_json, risk_usdt,
+                    full_notional_usdt, full_qty,
+                    leg1_notional_usdt, leg1_qty, leg1_margin_usdt,
+                    pyramid_legs_json, rendered_text,
+                    created_at_utc, expires_at_utc
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    card.card_id,
+                    int(signal_id),
+                    card.symbol,
+                    card.direction,
+                    float(card.entry_low),
+                    float(card.entry_high),
+                    float(card.entry_ref),
+                    float(card.initial_stop),
+                    float(card.sl_distance_pct),
+                    float(card.atr14_pct),
+                    float(card.suggested_leverage),
+                    float(card.est_liq_price),
+                    float(card.equity_snapshot_usdt),
+                    float(card.risk_pct_applied),
+                    float(card.macro_size_mult),
+                    float(card.funding_size_mult),
+                    json.dumps(list(card.warnings)),
+                    float(card.risk_usdt),
+                    float(card.full_notional_usdt),
+                    float(card.full_qty),
+                    float(card.leg1_notional_usdt),
+                    float(card.leg1_qty),
+                    float(card.leg1_margin_usdt),
+                    json.dumps([leg.to_dict() for leg in card.pyramid_legs]),
+                    rendered_text,
+                    to_iso_utc(card.created_at_utc),
+                    to_iso_utc(card.expires_at_utc),
+                ),
+            )
+        return card.card_id
+
+    def mark_card_delivered(
+        self, card_id: str, telegram_message_id: str | None, delivered_at_utc: datetime
+    ) -> None:
+        with self.conn:
+            self.conn.execute(
+                """
+                UPDATE advisor_manual_cards
+                SET delivered_to_telegram = 1, telegram_message_id = ?, delivered_at_utc = ?
+                WHERE card_id = ?
+                """,
+                (telegram_message_id, to_iso_utc(delivered_at_utc), card_id),
+            )
+
+    def record_intel_item(
+        self,
+        *,
+        source_type: str,
+        source_chat_id: str,
+        source_message_id: str,
+        source_url: str,
+        ticker: str,
+        bias: str,
+        key_levels: list[str] | tuple[str, ...],
+        timeframe: str,
+        summary: str,
+        parser_backend: str,
+        raw_excerpt: str,
+        created_at_utc: datetime,
+        expires_at_utc: datetime,
+    ) -> tuple[int, bool]:
+        url_hash = hashlib.sha256(source_url.strip().encode("utf-8")).hexdigest()
+        with self.conn:
+            cur = self.conn.execute(
+                """
+                INSERT OR IGNORE INTO advisor_intel_items (
+                    source_type, source_chat_id, source_message_id, source_url,
+                    canonical_url_hash, ticker, bias, key_levels_json,
+                    timeframe, summary, parser_backend, raw_excerpt,
+                    created_at_utc, expires_at_utc
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    source_type,
+                    str(source_chat_id),
+                    str(source_message_id),
+                    source_url,
+                    url_hash,
+                    ticker,
+                    bias,
+                    json.dumps(list(key_levels)),
+                    timeframe,
+                    summary,
+                    parser_backend,
+                    raw_excerpt,
+                    to_iso_utc(created_at_utc),
+                    to_iso_utc(expires_at_utc),
+                ),
+            )
+            inserted = cur.rowcount > 0
+            row = self.conn.execute(
+                "SELECT id FROM advisor_intel_items WHERE source_chat_id = ? AND source_message_id = ?",
+                (str(source_chat_id), str(source_message_id)),
+            ).fetchone()
+            return int(row["id"]), inserted
+
+    def list_recent_signals(self, since_utc: datetime, now_utc: datetime) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            """
+            SELECT * FROM advisor_signals
+            WHERE created_at_utc >= ? AND expires_at_utc > ?
+            ORDER BY created_at_utc DESC, id DESC
+            """,
+            (to_iso_utc(since_utc), to_iso_utc(now_utc)),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def list_active_cards(self, now_utc: datetime) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            """
+            SELECT * FROM advisor_manual_cards
+            WHERE expires_at_utc > ?
+            ORDER BY created_at_utc DESC
+            """,
+            (to_iso_utc(now_utc),),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def list_active_intel(self, now_utc: datetime) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            """
+            SELECT * FROM advisor_intel_items
+            WHERE expires_at_utc > ?
+            ORDER BY ticker ASC, created_at_utc DESC
+            """,
+            (to_iso_utc(now_utc),),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def purge_expired_raw_excerpts(self, cutoff_utc: datetime) -> int:
+        with self.conn:
+            cur = self.conn.execute(
+                """
+                UPDATE advisor_intel_items
+                SET raw_excerpt = ''
+                WHERE created_at_utc < ? AND raw_excerpt != ''
+                """,
+                (to_iso_utc(cutoff_utc),),
+            )
+            return int(cur.rowcount)
+
+    def has_sent_brief(self, brief_date_ict: str) -> bool:
+        row = self.conn.execute(
+            "SELECT 1 FROM advisor_briefs WHERE brief_date_ict = ? AND status = 'SENT'",
+            (brief_date_ict,),
+        ).fetchone()
+        return row is not None
+
+    def get_latest_brief(self) -> dict[str, Any] | None:
+        row = self.conn.execute(
+            "SELECT * FROM advisor_briefs ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        return dict(row) if row is not None else None
+
+    def record_brief(
+        self,
+        *,
+        brief_date_ict: str,
+        scheduled_for_utc: datetime,
+        sent_at_utc: datetime | None,
+        status: str,
+        market_snapshot: dict[str, Any],
+        engine_snapshot: dict[str, Any],
+        included_signal_ids: list[int] | tuple[int, ...],
+        included_intel_ids: list[int] | tuple[int, ...],
+        rendered_text: str,
+        telegram_message_id: str | None = None,
+        error_text: str | None = None,
+    ) -> int:
+        sent_iso = to_iso_utc(sent_at_utc) if sent_at_utc is not None else None
+        sched_iso = to_iso_utc(scheduled_for_utc)
+        with self.conn:
+            existing = self.conn.execute(
+                "SELECT id, status FROM advisor_briefs WHERE brief_date_ict = ?",
+                (brief_date_ict,),
+            ).fetchone()
+            if existing is not None:
+                if existing["status"] == "SENT":
+                    return int(existing["id"])
+                self.conn.execute(
+                    """
+                    UPDATE advisor_briefs
+                    SET scheduled_for_utc = ?, sent_at_utc = ?, status = ?,
+                        market_snapshot_json = ?, engine_snapshot_json = ?,
+                        included_signal_ids_json = ?, included_intel_ids_json = ?,
+                        rendered_text = ?, telegram_message_id = ?, error_text = ?
+                    WHERE brief_date_ict = ? AND status != 'SENT'
+                    """,
+                    (
+                        sched_iso,
+                        sent_iso,
+                        status,
+                        json.dumps(market_snapshot),
+                        json.dumps(engine_snapshot),
+                        json.dumps(list(included_signal_ids)),
+                        json.dumps(list(included_intel_ids)),
+                        rendered_text,
+                        telegram_message_id,
+                        error_text,
+                        brief_date_ict,
+                    ),
+                )
+                return int(existing["id"])
+
+            cur = self.conn.execute(
+                """
+                INSERT INTO advisor_briefs (
+                    brief_date_ict, scheduled_for_utc, sent_at_utc, status,
+                    market_snapshot_json, engine_snapshot_json,
+                    included_signal_ids_json, included_intel_ids_json,
+                    rendered_text, telegram_message_id, error_text
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    brief_date_ict,
+                    sched_iso,
+                    sent_iso,
+                    status,
+                    json.dumps(market_snapshot),
+                    json.dumps(engine_snapshot),
+                    json.dumps(list(included_signal_ids)),
+                    json.dumps(list(included_intel_ids)),
+                    rendered_text,
+                    telegram_message_id,
+                    error_text,
+                ),
+            )
+            return int(cur.lastrowid or 0)
+
+    def get_kv(self, key: str, default: Any = None) -> Any:
+        row = self.conn.execute(
+            "SELECT value_json FROM advisor_kv_state WHERE key = ?",
+            (key,),
+        ).fetchone()
+        return json.loads(row["value_json"]) if row is not None else default
+
+    def set_kv(self, key: str, value: Any, now_utc: datetime) -> None:
+        with self.conn:
+            self.conn.execute(
+                """
+                INSERT INTO advisor_kv_state (key, value_json, updated_at_utc)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value_json = excluded.value_json,
+                    updated_at_utc = excluded.updated_at_utc
+                """,
+                (key, json.dumps(value), to_iso_utc(now_utc)),
+            )
+
+    def get_daily_llm_count(self, date_utc: str) -> int:
+        val = self.get_kv(f"llm_daily:{date_utc}", 0)
+        return int(val or 0)
+
+    def increment_daily_llm_count(self, date_utc: str, now_utc: datetime | None = None) -> int:
+        count = self.get_daily_llm_count(date_utc) + 1
+        self.set_kv(f"llm_daily:{date_utc}", count, now_utc or datetime.now(tz=timezone.utc))
+        return count
+
+    def check_and_record_chat_rate(
+        self, chat_id: str, *, now_ts: float, max_per_hour: int = 10
+    ) -> bool:
+        key = f"chat_rate:{chat_id}"
+        timestamps = [float(t) for t in (self.get_kv(key, []) or []) if (now_ts - float(t)) < 3600.0]
+        if len(timestamps) >= max_per_hour:
+            self.set_kv(key, timestamps, datetime.fromtimestamp(now_ts, tz=timezone.utc))
+            return False
+        timestamps.append(now_ts)
+        self.set_kv(key, timestamps, datetime.fromtimestamp(now_ts, tz=timezone.utc))
+        return True
+
+
+class ReadOnlyCoreReader:
+    """Strictly read-only reader for frozen `v3.2-cta-core` (`state.sqlite?mode=ro` + JSON caches)."""
+
+    def __init__(self, state_db_path: Path, core_data_dir: Path | None = None) -> None:
+        self.state_db_path = Path(state_db_path)
+        self.core_data_dir = Path(core_data_dir) if core_data_dir else self.state_db_path.parent
+
+    def _connect_ro(self) -> sqlite3.Connection:
+        uri = f"file:{self.state_db_path.resolve().as_posix()}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only = ON;")
+        return conn
+
+    @staticmethod
+    def _read_json_optional(path: Path) -> dict[str, Any] | None:
+        if not path.is_file():
+            return None
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else None
+        except Exception:
+            return None
+
+    def load_snapshot(self, account_key: str = "default") -> CoreStateSnapshot:
+        cache_dir = self.core_data_dir / "cache"
+        scan_latest = self._read_json_optional(cache_dir / "paper_scan_latest.json") or {}
+        positioning = self._read_json_optional(cache_dir / "positioning_state.json") or {}
+        macro_override = self._read_json_optional(cache_dir / "macro_regime.json")
+        diag = scan_latest.get("diagnostics") or {}
+
+        if self.state_db_path.is_file():
+            conn = self._connect_ro()
+            try:
+                acc = conn.execute(
+                    "SELECT * FROM paper_account_state WHERE account_key = ?",
+                    (account_key,),
+                ).fetchone()
+                pos_rows = conn.execute(
+                    "SELECT pos_key, payload_json FROM paper_positions WHERE account_key = ? ORDER BY opened_at_ms ASC",
+                    (account_key,),
+                ).fetchall()
+                dr_row = conn.execute(
+                    "SELECT * FROM daily_risk_state ORDER BY date_utc DESC LIMIT 1"
+                ).fetchone()
+                cyc_row = conn.execute(
+                    "SELECT * FROM paper_cycles ORDER BY id DESC LIMIT 1"
+                ).fetchone()
+
+                positions: list[CorePositionSnapshot] = []
+                for row in pos_rows:
+                    p = json.loads(row["payload_json"])
+                    sym = str(p["symbol"])
+                    upnl = (diag.get(sym) or {}).get("unrealized_pnl_usdt")
+                    positions.append(
+                        CorePositionSnapshot(
+                            symbol=sym,
+                            sleeve=str(p.get("sleeve", "CTA")),
+                            tier=str(p.get("tier", "CORE")),
+                            direction=str(p["direction"]),
+                            leverage=float(p.get("leverage", 5.0)),
+                            entry=float(p["entry"]),
+                            trail_stop=float(p["trail_stop"]),
+                            qty=float(p["qty"]),
+                            notional=float(p["notional"]),
+                            risk_usdt=float(p["risk_usdt"]),
+                            margin_allocated_usdt=float(p.get("margin_allocated_usdt", 0.0)),
+                            unrealized_pnl_usdt=float(upnl) if upnl is not None else None,
+                        )
+                    )
+
+                equity = float(acc["equity_usdt"]) if acc is not None else 10000.0
+                strategy_version = (
+                    str(acc["strategy_version"]) if acc is not None else "v3.2-cta-core"
+                )
+                mode = str(acc["mode"]) if acc is not None else "PAPER"
+                week_counts_raw = json.loads(acc["week_counts_json"]) if acc is not None else {}
+                week_counts = {str(k): int(v) for k, v in week_counts_raw.items()}
+
+                cb_locked = bool(dr_row["locked"]) if dr_row is not None else False
+                cb_reason = str(dr_row["lock_reason"]) if (dr_row and dr_row["lock_reason"]) else None
+                if cyc_row is not None and bool(cyc_row["cb_locked"]):
+                    cb_locked = True
+
+                return CoreStateSnapshot(
+                    source="sqlite_ro",
+                    strategy_version=strategy_version,
+                    mode=mode,
+                    equity_usdt=equity,
+                    open_positions=tuple(positions),
+                    week_counts=week_counts,
+                    cb_locked=cb_locked,
+                    cb_reason=cb_reason,
+                    last_scan_utc=(
+                        str(cyc_row["scanned_at_utc"])
+                        if cyc_row is not None
+                        else scan_latest.get("scanned_at_utc")
+                    ),
+                    macro_regime=(
+                        str(cyc_row["macro_regime"])
+                        if cyc_row is not None
+                        else str(scan_latest.get("macro_regime", "ALLOW"))
+                    ),
+                    positioning=positioning,
+                    macro_sentinel_override=macro_override,
+                )
+            finally:
+                conn.close()
+
+        paper_json = self._read_json_optional(self.core_data_dir / "paper_state.json")
+        if paper_json is not None:
+            positions_list: list[CorePositionSnapshot] = []
+            for p in (paper_json.get("open_positions") or {}).values():
+                sym = str(p["symbol"])
+                upnl = (diag.get(sym) or {}).get("unrealized_pnl_usdt")
+                positions_list.append(
+                    CorePositionSnapshot(
+                        symbol=sym,
+                        sleeve=str(p.get("sleeve", "CTA")),
+                        tier=str(p.get("tier", "CORE")),
+                        direction=str(p["direction"]),
+                        leverage=float(p.get("leverage", 5.0)),
+                        entry=float(p["entry"]),
+                        trail_stop=float(p["trail_stop"]),
+                        qty=float(p["qty"]),
+                        notional=float(p["notional"]),
+                        risk_usdt=float(p["risk_usdt"]),
+                        margin_allocated_usdt=float(p.get("margin_allocated_usdt", 0.0)),
+                        unrealized_pnl_usdt=float(upnl) if upnl is not None else None,
+                    )
+                )
+            return CoreStateSnapshot(
+                source="paper_state_json",
+                strategy_version=str(paper_json.get("strategy_version", "v3.2-cta-core")),
+                mode=str(paper_json.get("mode", "PAPER")),
+                equity_usdt=float(paper_json.get("equity_usdt", 10000.0)),
+                open_positions=tuple(positions_list),
+                week_counts={
+                    str(k): int(v) for k, v in (paper_json.get("week_counts") or {}).items()
+                },
+                cb_locked=bool(scan_latest.get("circuit_breaker_locked", False)),
+                cb_reason=scan_latest.get("circuit_breaker_reason"),
+                last_scan_utc=scan_latest.get("scanned_at_utc"),
+                macro_regime=str(scan_latest.get("macro_regime", "ALLOW")),
+                positioning=positioning,
+                macro_sentinel_override=macro_override,
+            )
+
+        return CoreStateSnapshot(
+            source="default_fallback",
+            strategy_version="v3.2-cta-core",
+            mode="PAPER",
+            equity_usdt=10000.0,
+            open_positions=(),
+            week_counts={},
+            cb_locked=False,
+            cb_reason=None,
+            last_scan_utc=None,
+            macro_regime="ALLOW",
+            positioning=positioning,
+            macro_sentinel_override=macro_override,
+        )
