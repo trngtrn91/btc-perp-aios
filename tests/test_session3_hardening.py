@@ -671,7 +671,7 @@ class TestSession3Hardening(unittest.TestCase):
         self.assertGreaterEqual(res["heat_cap_blocked"], 1)
 
     def test_v31_frozen_config_hash_and_365d_baseline_unchanged(self) -> None:
-        self.assertEqual(paper_loop.ACTIVE_PAPER_PROFILE, "v3.2-cta-core")
+        self.assertEqual(paper_loop.ACTIVE_PAPER_PROFILE, "v3.5-cta-core-h1")
         self.assertEqual(compute_config_hash(build_canonical_basket_config()), "4aa2b0cfcc4d")
         self.assertEqual(compute_config_hash(paper_loop.PAPER_CANONICAL_CONFIG), "0ac22e3f1742")
 

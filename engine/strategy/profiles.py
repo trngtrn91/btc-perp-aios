@@ -131,7 +131,7 @@ PROFILES: dict[str, StrategyProfile] = {
     "v3.5-cta-core-h1": V35_CTA_CORE_H1_PROFILE,
 }
 
-ACTIVE_PAPER_PROFILE = "v3.2-cta-core"
+ACTIVE_PAPER_PROFILE = "v3.5-cta-core-h1"
 
 
 def get_strategy_profile(name: str | None = None, *, default_profile: str = "v3.1") -> StrategyProfile:

@@ -39,6 +39,13 @@ from engine.reporting.sheets_reporter import SheetsReporter
 from engine.storage.atomic import atomic_write_json
 from engine.storage.db import StateDB
 from engine.storage.locks import LockAcquisitionError, execution_lock
+from engine.strategy.h1_risk import (
+    DEFAULT_H1_CONFIG,
+    H1RiskState,
+    H1_TIER_NORMAL,
+    compute_h1_derived_limits,
+    evaluate_h1_risk_state,
+)
 from engine.strategy.macro_guard import evaluate_macro_regime
 from engine.strategy.profiles import ACTIVE_PAPER_PROFILE, StrategyProfile, get_strategy_profile
 from engine.strategy.sizing import compute_smart_isolated_leverage
@@ -88,7 +95,7 @@ def build_paper_canonical_config(profile: StrategyProfile | None = None) -> dict
     """Return canonical paper config for the active profile (exact v3.1 hash when v3.1)."""
     if profile is None or profile.name == "v3.1":
         return dict(PAPER_CANONICAL_CONFIG)
-    return {
+    cfg: dict[str, Any] = {
         "strategy_version": profile.strategy_version,
         "profile_name": profile.name,
         "mode": "PAPER",
@@ -112,6 +119,19 @@ def build_paper_canonical_config(profile: StrategyProfile | None = None) -> dict
         "daily_dd_limit_pct": profile.daily_dd_limit_pct,
         "max_consecutive_losses": profile.max_consecutive_losses,
     }
+    if profile.dynamic_risk_mode == "h1" and profile.h1_config is not None:
+        cfg.update(
+            {
+                "dynamic_risk_mode": "h1",
+                "h1_normal_risk_pct": profile.h1_config.normal_risk_pct,
+                "h1_brake_risk_pct": profile.h1_config.brake_risk_pct,
+                "h1_trigger_dd_pct": profile.h1_config.trigger_dd_pct,
+                "h1_reset_dd_pct": profile.h1_config.reset_dd_pct,
+                "h1_same_dir_heat_mult": profile.h1_config.same_dir_heat_mult,
+                "h1_daily_cb_floor_pct": profile.h1_config.daily_cb_floor_pct,
+            }
+        )
+    return cfg
 
 
 def compute_quote_drift_telemetry(
@@ -164,12 +184,19 @@ def compute_quote_drift_telemetry(
     }
 
 
-def _default_paper_state(strategy_version: str = FROZEN_STRATEGY_VERSION) -> dict[str, Any]:
+def _default_paper_state(
+    strategy_version: str = FROZEN_STRATEGY_VERSION,
+    active_risk_pct: float = 1.0,
+) -> dict[str, Any]:
     return {
         "strategy_version": strategy_version,
         "mode": "PAPER",
         "initial_equity_usdt": 10000.0,
         "equity_usdt": 10000.0,
+        "peak_mtm_equity": 10000.0,
+        "mtm_dd_pct": 0.0,
+        "h1_tier": H1_TIER_NORMAL,
+        "active_risk_pct": float(active_risk_pct),
         "open_positions": {},
         "week_counts": {},
         "closed_count": 0,
@@ -183,6 +210,7 @@ def _load_paper_state(
     db: StateDB | None = None,
     strategy_version: str = FROZEN_STRATEGY_VERSION,
     account_key: str = "default",
+    default_risk_pct: float = 1.0,
 ) -> dict[str, Any]:
     """
     Load live paper state with SQLite (`state.sqlite`) as authoritative store.
@@ -193,6 +221,10 @@ def _load_paper_state(
         st = db.load_paper_state(account_key=account_key)
         if st is not None:
             st["strategy_version"] = strategy_version
+            st.setdefault("peak_mtm_equity", float(st.get("equity_usdt", 10000.0)))
+            st.setdefault("mtm_dd_pct", 0.0)
+            st.setdefault("h1_tier", H1_TIER_NORMAL)
+            st.setdefault("active_risk_pct", float(default_risk_pct))
             st["state_authority"] = "sqlite"
             return st
 
@@ -201,6 +233,10 @@ def _load_paper_state(
             st.setdefault("mode", "PAPER")
             st.setdefault("initial_equity_usdt", 10000.0)
             st.setdefault("equity_usdt", 10000.0)
+            st.setdefault("peak_mtm_equity", float(st.get("equity_usdt", 10000.0)))
+            st.setdefault("mtm_dd_pct", 0.0)
+            st.setdefault("h1_tier", H1_TIER_NORMAL)
+            st.setdefault("active_risk_pct", float(default_risk_pct))
             st.setdefault("open_positions", {})
             st.setdefault("week_counts", {})
             st.setdefault("closed_count", len(st.get("closed_trades", [])))
@@ -211,15 +247,25 @@ def _load_paper_state(
             db.save_paper_state(st, account_key=account_key)
             return st
 
-        st = _default_paper_state(strategy_version=strategy_version)
+        st = _default_paper_state(
+            strategy_version=strategy_version,
+            active_risk_pct=default_risk_pct,
+        )
         db.save_paper_state(st, account_key=account_key)
         return st
 
     if PAPER_STATE_PATH.exists():
         st = json.loads(PAPER_STATE_PATH.read_text(encoding="utf-8"))
         st["strategy_version"] = strategy_version
+        st.setdefault("peak_mtm_equity", float(st.get("equity_usdt", 10000.0)))
+        st.setdefault("mtm_dd_pct", 0.0)
+        st.setdefault("h1_tier", H1_TIER_NORMAL)
+        st.setdefault("active_risk_pct", float(default_risk_pct))
         return st
-    return _default_paper_state(strategy_version=strategy_version)
+    return _default_paper_state(
+        strategy_version=strategy_version,
+        active_risk_pct=default_risk_pct,
+    )
 
 
 def _save_paper_state(state: dict[str, Any]) -> None:
@@ -327,6 +373,31 @@ def _manage_position_on_bar(
         del state["open_positions"][pos_key]
 
 
+def _apply_h1_update(
+    state: dict[str, Any],
+    profile: StrategyProfile,
+    frames: dict[str, dict[str, Any]],
+    cb: CircuitBreaker,
+) -> H1RiskState:
+    cfg = profile.h1_config or DEFAULT_H1_CONFIG
+    mark_prices = {sym: float(fr["bar"].close) for sym, fr in frames.items()}
+    h1 = evaluate_h1_risk_state(
+        closed_equity=float(state["equity_usdt"]),
+        open_positions=state.get("open_positions", {}),
+        mark_prices=mark_prices,
+        fee_rt=profile.fee_rt,
+        prev_peak_mtm_equity=state.get("peak_mtm_equity"),
+        prev_tier=str(state.get("h1_tier", H1_TIER_NORMAL)),
+        config=cfg,
+    )
+    state["peak_mtm_equity"] = h1.peak_mtm_equity
+    state["mtm_dd_pct"] = round(h1.mtm_dd_pct, 4)
+    state["h1_tier"] = h1.h1_tier
+    state["active_risk_pct"] = h1.active_risk_pct
+    cb.daily_dd_limit_pct = h1.daily_dd_limit_pct
+    return h1
+
+
 def process_paper_bar_cycle(
     *,
     state: dict[str, Any],
@@ -373,7 +444,7 @@ def process_paper_bar_cycle(
         perp = ds.get("perp", [])
         spot = ds.get("spot", [])
         funding = ds.get("funding", [])
-        if len(perp) < 165:
+        if len(perp) < 161:
             continue
 
         idx = len(perp) - 1
@@ -433,20 +504,30 @@ def process_paper_bar_cycle(
         if frames
         else int(now_utc.timestamp() * 1000)
     )
+    is_h1 = profile.dynamic_risk_mode == "h1"
+    if is_h1:
+        h1_cfg = profile.h1_config or DEFAULT_H1_CONFIG
+        state.setdefault("peak_mtm_equity", float(state["equity_usdt"]))
+        state.setdefault("mtm_dd_pct", 0.0)
+        state.setdefault("h1_tier", H1_TIER_NORMAL)
+        state.setdefault("active_risk_pct", float(profile.risk_pct))
+        _, _, pre_cb_limit = compute_h1_derived_limits(float(state["active_risk_pct"]), h1_cfg)
+        cb.daily_dd_limit_pct = pre_cb_limit
+
     # Anchor daily CB starting equity before any exits settle in Phase 1
     cb_locked, cb_reason = cb.is_locked(cycle_eval_ms, state["equity_usdt"])
 
     # Phase 1: Settle ALL open positions / exits across ALL symbols BEFORE scanning any entries
-    seen_pos_keys: set[str] = set()
-    ordered_pos_keys: list[str] = []
-    for sym in profile.universe:
-        for pkey in (sym, f"{sym}:WICK"):
-            if pkey in state["open_positions"]:
-                ordered_pos_keys.append(pkey)
-                seen_pos_keys.add(pkey)
-    for pkey in list(state["open_positions"].keys()):
-        if pkey not in seen_pos_keys:
-            ordered_pos_keys.append(pkey)
+    universe_rank = {sym: i for i, sym in enumerate(profile.universe)}
+    ordered_pos_keys = sorted(
+        state["open_positions"].keys(),
+        key=lambda pk: (
+            int(state["open_positions"][pk].get("opened_at_ms", 0)),
+            universe_rank.get(str(state["open_positions"][pk].get("symbol", "")), len(universe_rank)),
+            0 if state["open_positions"][pk].get("sleeve", "CTA") == "CTA" else 1,
+            pk,
+        ),
+    )
 
     for pkey in ordered_pos_keys:
         if pkey not in state["open_positions"]:
@@ -474,6 +555,15 @@ def process_paper_bar_cycle(
                 strategy_version=strategy_version,
             )
             cb_locked, cb_reason = cb.is_locked(b.close_time_ms, state["equity_usdt"])
+
+    # Phase 1.5: Evaluate causal H1 MTM state after all exits settle and BEFORE scanning entries
+    if is_h1:
+        h1_pre = _apply_h1_update(state, profile, frames, cb)
+        entry_risk_pct = h1_pre.active_risk_pct
+        entry_max_heat_pct: float | None = h1_pre.max_same_dir_heat_pct
+    else:
+        entry_risk_pct = profile.risk_pct
+        entry_max_heat_pct = profile.max_same_dir_heat_pct
 
     # Phase 2A: Scan Sleeve A (CTA) across universe AFTER all exits are settled
     for sym in profile.universe:
@@ -531,15 +621,15 @@ def process_paper_bar_cycle(
 
         entry = b.close * (1.0 + slip_one_way if is_long else 1.0 - slip_one_way)
         sl_dist = max(b.close * 0.015, fr["atr"] * 3.0)
-        risk_usdt = state["equity_usdt"] * (profile.risk_pct / 100.0) * rmult
+        risk_usdt = state["equity_usdt"] * (entry_risk_pct / 100.0) * rmult
 
-        if profile.max_same_dir_heat_pct is not None and state["equity_usdt"] > 0:
+        if entry_max_heat_pct is not None and state["equity_usdt"] > 0:
             cur_dir_heat = (
                 sum(p["risk_usdt"] for p in state["open_positions"].values() if p["direction"] == d)
                 / state["equity_usdt"]
             ) * 100.0
             cand_heat = (risk_usdt / state["equity_usdt"]) * 100.0
-            if (cur_dir_heat + cand_heat) > profile.max_same_dir_heat_pct + 1e-9:
+            if (cur_dir_heat + cand_heat) > entry_max_heat_pct + 1e-9:
                 continue
 
         sl_pct = (sl_dist / entry) * 100.0
@@ -665,13 +755,13 @@ def process_paper_bar_cycle(
             sl_dist = max(abs(entry - raw_sl), b.close * 0.015, atr * 1.0)
             risk_usdt = state["equity_usdt"] * (profile.wick_risk_pct / 100.0) * rmult
 
-            if profile.max_same_dir_heat_pct is not None and state["equity_usdt"] > 0:
+            if entry_max_heat_pct is not None and state["equity_usdt"] > 0:
                 cur_dir_heat = (
                     sum(p["risk_usdt"] for p in state["open_positions"].values() if p["direction"] == w_dir)
                     / state["equity_usdt"]
                 ) * 100.0
                 cand_heat = (risk_usdt / state["equity_usdt"]) * 100.0
-                if (cur_dir_heat + cand_heat) > profile.max_same_dir_heat_pct + 1e-9:
+                if (cur_dir_heat + cand_heat) > entry_max_heat_pct + 1e-9:
                     continue
 
             sl_pct = (sl_dist / entry) * 100.0
@@ -729,7 +819,23 @@ def process_paper_bar_cycle(
                 }
             )
 
-    # Phase 3: Update bar watermarks, live diagnostics, and quote drift telemetry
+    # Phase 3: Update bar watermarks, post-entry H1 MTM state, live diagnostics, and quote drift telemetry
+    if is_h1:
+        h1_post = _apply_h1_update(state, profile, frames, cb)
+        out_peak_mtm = h1_post.peak_mtm_equity
+        out_mtm_dd = round(h1_post.mtm_dd_pct, 4)
+        out_h1_tier = h1_post.h1_tier
+        out_active_risk = h1_post.active_risk_pct
+        out_max_heat: float | None = h1_post.max_same_dir_heat_pct
+        out_daily_cb = h1_post.daily_dd_limit_pct
+    else:
+        out_peak_mtm = float(state.get("peak_mtm_equity", state["equity_usdt"]))
+        out_mtm_dd = float(state.get("mtm_dd_pct", 0.0))
+        out_h1_tier = str(state.get("h1_tier", H1_TIER_NORMAL))
+        out_active_risk = float(profile.risk_pct)
+        out_max_heat = profile.max_same_dir_heat_pct
+        out_daily_cb = profile.daily_dd_limit_pct
+
     cb_locked, cb_reason = cb.is_locked(cycle_eval_ms, state["equity_usdt"])
     for sym in profile.universe:
         fr = frames.get(sym)
@@ -870,6 +976,12 @@ def process_paper_bar_cycle(
         "telemetry_rows": telemetry_rows,
         "cb_locked": cb_locked,
         "cb_reason": cb_reason,
+        "peak_mtm_equity": out_peak_mtm,
+        "mtm_dd_pct": out_mtm_dd,
+        "h1_tier": out_h1_tier,
+        "active_risk_pct": out_active_risk,
+        "max_same_dir_heat_pct": out_max_heat,
+        "daily_dd_limit_pct": out_daily_cb,
     }
 
 
@@ -920,12 +1032,21 @@ def run_paper_cycle(
                 db=db,
                 strategy_version=profile.strategy_version,
                 account_key=account_key,
+                default_risk_pct=profile.risk_pct,
             )
             state["version_identity"] = version_identity
 
+            init_cb_limit = (
+                compute_h1_derived_limits(
+                    float(state.get("active_risk_pct", profile.risk_pct)),
+                    profile.h1_config or DEFAULT_H1_CONFIG,
+                )[2]
+                if profile.dynamic_risk_mode == "h1"
+                else profile.daily_dd_limit_pct
+            )
             cb = CircuitBreaker(
                 db,
-                daily_dd_limit_pct=profile.daily_dd_limit_pct,
+                daily_dd_limit_pct=init_cb_limit,
                 max_consecutive_losses=profile.max_consecutive_losses,
             )
             reporter = SheetsReporter(db)
@@ -1026,6 +1147,12 @@ def run_paper_cycle(
         "mode": "PAPER",
         "scanned_at_utc": now_utc.isoformat(),
         "equity_usdt": state["equity_usdt"],
+        "peak_mtm_equity": cycle_res["peak_mtm_equity"],
+        "mtm_dd_pct": cycle_res["mtm_dd_pct"],
+        "h1_tier": cycle_res["h1_tier"],
+        "active_risk_pct": cycle_res["active_risk_pct"],
+        "max_same_dir_heat_pct": cycle_res["max_same_dir_heat_pct"],
+        "daily_dd_limit_pct": cycle_res["daily_dd_limit_pct"],
         "macro_regime": macro["regime"],
         "circuit_breaker_locked": cycle_res["cb_locked"],
         "circuit_breaker_reason": cycle_res["cb_reason"],

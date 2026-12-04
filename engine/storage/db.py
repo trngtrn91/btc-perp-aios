@@ -80,6 +80,10 @@ CREATE TABLE IF NOT EXISTS paper_account_state (
     mode TEXT NOT NULL DEFAULT 'PAPER',
     initial_equity_usdt REAL NOT NULL DEFAULT 10000.0,
     equity_usdt REAL NOT NULL DEFAULT 10000.0,
+    peak_mtm_equity REAL NOT NULL DEFAULT 10000.0,
+    mtm_dd_pct REAL NOT NULL DEFAULT 0.0,
+    h1_tier TEXT NOT NULL DEFAULT 'NORMAL_5PCT',
+    active_risk_pct REAL NOT NULL DEFAULT 1.0,
     closed_count INTEGER NOT NULL DEFAULT 0,
     week_counts_json TEXT NOT NULL DEFAULT '{}',
     last_bar_ms_json TEXT NOT NULL DEFAULT '{}',
@@ -172,7 +176,25 @@ class StateDB:
         self.conn.execute("PRAGMA busy_timeout=30000;")
         self.conn.execute("PRAGMA synchronous=NORMAL;")
         self.conn.executescript(SCHEMA_SQL)
+        self._migrate_schema()
         self.conn.commit()
+
+    def _migrate_schema(self) -> None:
+        cols = {
+            row["name"]
+            for row in self.conn.execute("PRAGMA table_info(paper_account_state)").fetchall()
+        }
+        migrations = (
+            ("peak_mtm_equity", "REAL NOT NULL DEFAULT 10000.0"),
+            ("mtm_dd_pct", "REAL NOT NULL DEFAULT 0.0"),
+            ("h1_tier", "TEXT NOT NULL DEFAULT 'NORMAL_5PCT'"),
+            ("active_risk_pct", "REAL NOT NULL DEFAULT 1.0"),
+        )
+        for col_name, col_def in migrations:
+            if col_name not in cols:
+                self.conn.execute(
+                    f"ALTER TABLE paper_account_state ADD COLUMN {col_name} {col_def}"
+                )
 
     def close(self) -> None:
         self.conn.close()
@@ -322,6 +344,14 @@ class StateDB:
             "mode": row["mode"],
             "initial_equity_usdt": float(row["initial_equity_usdt"]),
             "equity_usdt": float(row["equity_usdt"]),
+            "peak_mtm_equity": float(row["peak_mtm_equity"])
+            if row["peak_mtm_equity"] is not None
+            else float(row["equity_usdt"]),
+            "mtm_dd_pct": float(row["mtm_dd_pct"]) if row["mtm_dd_pct"] is not None else 0.0,
+            "h1_tier": str(row["h1_tier"] or "NORMAL_5PCT"),
+            "active_risk_pct": float(row["active_risk_pct"])
+            if row["active_risk_pct"] is not None
+            else 1.0,
             "open_positions": open_positions,
             "week_counts": json.loads(row["week_counts_json"]),
             "closed_count": int(row["closed_count"]),
@@ -335,19 +365,29 @@ class StateDB:
         now_utc = datetime.now(tz=timezone.utc).isoformat()
         open_positions = state.get("open_positions", {})
         closed_trades = state.get("closed_trades", [])
+        equity_val = float(state.get("equity_usdt", 10000.0))
+        peak_mtm = float(state.get("peak_mtm_equity", equity_val))
+        mtm_dd = float(state.get("mtm_dd_pct", 0.0))
+        h1_tier = str(state.get("h1_tier", "NORMAL_5PCT"))
+        active_risk = float(state.get("active_risk_pct", 1.0))
 
         with self.conn:
             self.conn.execute(
                 """
                 INSERT INTO paper_account_state (
                     account_key, strategy_version, mode, initial_equity_usdt, equity_usdt,
+                    peak_mtm_equity, mtm_dd_pct, h1_tier, active_risk_pct,
                     closed_count, week_counts_json, last_bar_ms_json, version_identity_json, updated_at_utc
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(account_key) DO UPDATE SET
                     strategy_version = excluded.strategy_version,
                     mode = excluded.mode,
                     initial_equity_usdt = excluded.initial_equity_usdt,
                     equity_usdt = excluded.equity_usdt,
+                    peak_mtm_equity = excluded.peak_mtm_equity,
+                    mtm_dd_pct = excluded.mtm_dd_pct,
+                    h1_tier = excluded.h1_tier,
+                    active_risk_pct = excluded.active_risk_pct,
                     closed_count = excluded.closed_count,
                     week_counts_json = excluded.week_counts_json,
                     last_bar_ms_json = excluded.last_bar_ms_json,
@@ -359,7 +399,11 @@ class StateDB:
                     str(state.get("strategy_version", "")),
                     str(state.get("mode", "PAPER")),
                     float(state.get("initial_equity_usdt", 10000.0)),
-                    float(state.get("equity_usdt", 10000.0)),
+                    equity_val,
+                    peak_mtm,
+                    mtm_dd,
+                    h1_tier,
+                    active_risk,
                     int(state.get("closed_count", len(closed_trades))),
                     json.dumps(state.get("week_counts", {})),
                     json.dumps(state.get("last_bar_ms_by_symbol", {})),
