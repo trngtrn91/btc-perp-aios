@@ -65,6 +65,18 @@ export async function POST(request: Request) {
     }
 
     const symbol = String(card.symbol ?? "");
+    const existingOpenSym = db
+      .prepare(
+        `SELECT position_id FROM advisor_paper_positions WHERE symbol = ? AND status = 'OPEN' LIMIT 1`,
+      )
+      .get(symbol);
+    if (existingOpenSym) {
+      return NextResponse.json(
+        { error: `An open Advisor paper position already exists for ${symbol}` },
+        { status: 409 },
+      );
+    }
+
     const livePrices = await fetchLiveMarkPrices([symbol]);
     const liveMark = livePrices[symbol];
     const entryRef = Number(card.entry_ref ?? 0);
@@ -105,6 +117,19 @@ export async function POST(request: Request) {
         db.exec("ROLLBACK");
         return NextResponse.json(
           { error: "Signal card has already been approved into the paper book" },
+          { status: 409 },
+        );
+      }
+
+      const dupOpenSym = db
+        .prepare(
+          `SELECT position_id FROM advisor_paper_positions WHERE symbol = ? AND status = 'OPEN' LIMIT 1`,
+        )
+        .get(symbol);
+      if (dupOpenSym) {
+        db.exec("ROLLBACK");
+        return NextResponse.json(
+          { error: `An open Advisor paper position already exists for ${symbol}` },
           { status: 409 },
         );
       }
