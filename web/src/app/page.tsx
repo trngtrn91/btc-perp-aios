@@ -172,6 +172,7 @@ export default function LivePaperDashboardPage() {
         throw new Error(`Overview HTTP ${res.status}`);
       }
       const data = await res.json();
+      setErrorMsg(null);
       setPaperState(data.paperState);
       setPaperScan(data.paperScan);
       setMacro(data.macro);
@@ -252,8 +253,11 @@ export default function LivePaperDashboardPage() {
     );
   }
 
+  const hasTelemetry = Boolean(paperState || paperScan);
   const activeProfile = paperState?.strategy_version ?? paperScan?.strategy_version ?? "v3.5-cta-core-h1";
   const isV35H1 = activeProfile === "v3.5-cta-core-h1";
+  const isCore6Only = isV35H1 || activeProfile === "v3.2-cta-core";
+  const activeWatchlist = isCore6Only ? WATCHLIST.filter((item) => item.tier === "CORE") : WATCHLIST;
   const equity = paperState?.equity_usdt ?? 10000;
   const initEq = paperState?.initial_equity_usdt ?? 10000;
   const netReturnPct = ((equity - initEq) / initEq) * 100;
@@ -263,11 +267,22 @@ export default function LivePaperDashboardPage() {
       : "NORMAL_5PCT";
   const isBrakeTier = h1Tier === "BRAKE_2_5PCT";
   const activeRiskPct =
-    paperState?.active_risk_pct ?? paperScan?.active_risk_pct ?? (isBrakeTier ? 2.5 : 5.0);
+    paperState?.active_risk_pct ??
+    paperScan?.active_risk_pct ??
+    (isV35H1 ? (isBrakeTier ? 2.5 : 5.0) : 1.0);
   const mtmDdPct = Math.max(0, paperState?.mtm_dd_pct ?? paperScan?.mtm_dd_pct ?? 0);
   const peakMtmEquity = paperState?.peak_mtm_equity ?? paperScan?.peak_mtm_equity ?? equity;
-  const maxSameDirHeatPct = paperScan?.max_same_dir_heat_pct ?? activeRiskPct * 2;
-  const dailyDdLimitPct = paperScan?.daily_dd_limit_pct ?? Math.min(7.5, activeRiskPct * 3);
+  const rawMaxHeatPct =
+    paperScan?.max_same_dir_heat_pct !== undefined
+      ? paperScan.max_same_dir_heat_pct
+      : isV35H1
+        ? activeRiskPct * 2
+        : activeProfile === "v3.2-cta-core"
+          ? 3.5
+          : null;
+  const maxSameDirHeatPct = rawMaxHeatPct ?? activeRiskPct * 2;
+  const dailyDdLimitPct =
+    paperScan?.daily_dd_limit_pct ?? (isV35H1 ? Math.min(7.5, activeRiskPct * 3) : 3.0);
   const mtmDdToneClass =
     mtmDdPct >= 15
       ? "text-rose-700"
@@ -342,35 +357,58 @@ export default function LivePaperDashboardPage() {
               PROFILE {activeProfile}
             </span>
 
-            <StatusBadge
-              status={h1Tier}
-              label={
-                isBrakeTier
-                  ? `BRAKE · ${activeRiskPct.toFixed(1)}% RISK`
-                  : `NORMAL · ${activeRiskPct.toFixed(1)}% RISK`
-              }
-            />
+            {!hasTelemetry ? (
+              <StatusBadge status="IGNORED" label="AWAITING SCAN" />
+            ) : isV35H1 ? (
+              <StatusBadge
+                status={h1Tier}
+                label={
+                  isBrakeTier
+                    ? `BRAKE · ${activeRiskPct.toFixed(1)}% RISK`
+                    : `NORMAL · ${activeRiskPct.toFixed(1)}% RISK`
+                }
+              />
+            ) : (
+              <StatusBadge status="BASELINE" label={`FIXED · ${activeRiskPct.toFixed(1)}% RISK`} />
+            )}
 
             <div className="flex flex-wrap items-center gap-1.5 text-[#5c6370]">
               <span className="tracking-[0.12em] uppercase">MTM DD</span>
-              <strong className={`tabular-nums font-bold ${mtmDdToneClass}`}>
-                {mtmDdPct.toFixed(2)}%
+              <strong
+                className={`tabular-nums font-bold ${hasTelemetry ? mtmDdToneClass : "text-[#5c6370]"}`}
+              >
+                {hasTelemetry ? `${mtmDdPct.toFixed(2)}%` : "—"}
               </strong>
-              <span className="text-[10px] text-[#5c6370]">
-                (&gt;=15% BRAKE · &lt;10% RESET)
-              </span>
+              {isV35H1 ? (
+                <span className="text-[10px] text-[#5c6370]">
+                  (&gt;=15% BRAKE · &lt;10% RESET)
+                </span>
+              ) : null}
             </div>
           </div>
 
           <div className="tabular-nums flex flex-wrap items-center gap-4 text-[10px] tracking-[0.12em] text-[#5c6370] uppercase">
             <span>
-              PEAK MTM <strong className="text-[#0b0c0f]">{formatUsd(peakMtmEquity)}</strong>
+              PEAK MTM{" "}
+              <strong className="text-[#0b0c0f]">
+                {hasTelemetry ? formatUsd(peakMtmEquity) : "—"}
+              </strong>
             </span>
             <span>
-              HEAT CAP <strong className="text-[#0b0c0f]">{maxSameDirHeatPct.toFixed(1)}%</strong>
+              HEAT CAP{" "}
+              <strong className="text-[#0b0c0f]">
+                {!hasTelemetry
+                  ? "—"
+                  : rawMaxHeatPct === null
+                    ? "UNLIMITED"
+                    : `${rawMaxHeatPct.toFixed(1)}%`}
+              </strong>
             </span>
             <span>
-              DAILY CB <strong className="text-rose-700">-{dailyDdLimitPct.toFixed(1)}%</strong>
+              DAILY CB{" "}
+              <strong className={hasTelemetry ? "text-rose-700" : "text-[#0b0c0f]"}>
+                {hasTelemetry ? `-${dailyDdLimitPct.toFixed(1)}%` : "—"}
+              </strong>
             </span>
           </div>
         </div>
@@ -521,8 +559,12 @@ export default function LivePaperDashboardPage() {
         />
         <TechStatCard
           label="OPEN POSITIONS"
-          value={`${openList.length} / 6`}
-          hint={`CTA ${openCta}/4 · WICK ${openWick}/2 · Advisor ${openAdvisorPositions.length}`}
+          value={`${openList.length} / ${isCore6Only ? 4 : 6}`}
+          hint={
+            isCore6Only
+              ? `CTA ${openCta}/4 · Advisor ${openAdvisorPositions.length}`
+              : `CTA ${openCta}/4 · WICK ${openWick}/2 · Advisor ${openAdvisorPositions.length}`
+          }
         />
         <TechStatCard
           label="CLOSED TRADES · KILL-SWITCH"
@@ -552,7 +594,9 @@ export default function LivePaperDashboardPage() {
 
           {totalOpenBookCount === 0 ? (
             <div className="font-mono-tech border border-dashed border-[#dde1e7] bg-white/60 px-4 py-10 text-center text-xs text-[#5c6370]">
-              // NO OPEN PAPER POSITIONS — WATCHING SLEEVE A (4H BREAKOUT) &amp; SLEEVE B (4H LIQ WICK + STOCHRSI)
+              {isCore6Only
+                ? "// NO OPEN PAPER POSITIONS — WATCHING CORE-6 4H BREAKOUT CTA"
+                : "// NO OPEN PAPER POSITIONS — WATCHING SLEEVE A (4H BREAKOUT) & SLEEVE B (4H LIQ WICK + STOCHRSI)"}
             </div>
           ) : (
             <div className="space-y-3">
@@ -670,15 +714,17 @@ export default function LivePaperDashboardPage() {
         </TechBracketBox>
       </div>
 
-      {/* 8-Coin Live Watchlist */}
+      {/* Priority Live Watchlist */}
       <section className="space-y-3">
         <div className="flex flex-wrap items-end justify-between gap-2 border-b border-[#dde1e7] pb-2">
           <div>
             <div className="font-mono-tech text-[10px] tracking-[0.18em] text-[#5c6370] uppercase">
-              // PRIORITY WATCHLIST (BTC → ETH TOP PRIORITY · CORE 1x / SATELLITE 0.5x)
+              {isCore6Only
+                ? "// PRIORITY WATCHLIST (BTC → ETH TOP PRIORITY · CORE-6 1x)"
+                : "// PRIORITY WATCHLIST (BTC → ETH TOP PRIORITY · CORE 1x / SATELLITE 0.5x)"}
             </div>
             <h2 className="text-lg font-bold tracking-tight text-[#0b0c0f]">
-              Live 8-Coin Scanner Status
+              {isCore6Only ? "Live Core-6 Scanner Status" : "Live 8-Coin Scanner Status"}
             </h2>
           </div>
           <span className="font-mono-tech text-[11px] text-[#5c6370]">
@@ -689,7 +735,7 @@ export default function LivePaperDashboardPage() {
         </div>
 
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
-          {WATCHLIST.map((item) => {
+          {activeWatchlist.map((item) => {
             const openPos =
               paperState?.open_positions?.[item.symbol] ??
               paperState?.open_positions?.[`${item.symbol}:WICK`];

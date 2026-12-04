@@ -775,6 +775,11 @@ def build_canonical_basket_config(
                     "h1_reset_dd_pct": profile.h1_config.reset_dd_pct,
                     "h1_same_dir_heat_mult": profile.h1_config.same_dir_heat_mult,
                     "h1_daily_cb_floor_pct": profile.h1_config.daily_cb_floor_pct,
+                    "entry_rule": (
+                        "Sleeve A (CTA Core-6): 4H Donchian24 + EMA50/150 + Vol>=1.05x + Spot CVD + "
+                        "Outside VAH/VAL + StochRSI Guard; causal H1 dynamic sizing "
+                        "(5.0%/2.5% at >=15%/<10% MTM DD, 2x same-dir heat, -7.5% daily CB)"
+                    ),
                 }
             )
         return cfg
@@ -1055,6 +1060,8 @@ def run_profile_trial(
             "daily_dd_limit_pct": profile.daily_dd_limit_pct,
             "max_consecutive_losses": profile.max_consecutive_losses,
             "use_smart_leverage": profile.use_smart_leverage,
+            "dynamic_risk_mode": profile.dynamic_risk_mode,
+            "h1_config": profile.h1_config,
         }
 
         if dataset == "365d":

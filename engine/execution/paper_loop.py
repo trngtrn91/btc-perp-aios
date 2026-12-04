@@ -378,12 +378,56 @@ def _apply_h1_update(
     profile: StrategyProfile,
     frames: dict[str, dict[str, Any]],
     cb: CircuitBreaker,
+    live_tickers: dict[str, dict[str, float]] | None = None,
 ) -> H1RiskState:
     cfg = profile.h1_config or DEFAULT_H1_CONFIG
+    open_positions = state.get("open_positions", {})
     mark_prices = {sym: float(fr["bar"].close) for sym, fr in frames.items()}
+    tickers = live_tickers or {}
+    missing_open_mark = False
+    for pos in open_positions.values():
+        sym = str(pos["symbol"])
+        if sym in mark_prices:
+            continue
+        fallback_px = float((tickers.get(sym) or {}).get("last_price") or 0.0)
+        if fallback_px > 0.0:
+            mark_prices[sym] = fallback_px
+        else:
+            missing_open_mark = True
+            break
+
+    if missing_open_mark:
+        closed_eq = float(state["equity_usdt"])
+        prev_peak = float(state.get("peak_mtm_equity", closed_eq))
+        prev_dd = float(state.get("mtm_dd_pct", 0.0))
+        prev_tier_raw = str(state.get("h1_tier", H1_TIER_NORMAL))
+        prev_tier = "BRAKE_2_5PCT" if prev_tier_raw == "BRAKE_2_5PCT" else H1_TIER_NORMAL
+        prev_risk = float(
+            state.get(
+                "active_risk_pct",
+                cfg.brake_risk_pct if prev_tier == "BRAKE_2_5PCT" else cfg.normal_risk_pct,
+            )
+        )
+        max_heat, cb_signed, cb_abs = compute_h1_derived_limits(prev_risk, cfg)
+        state["peak_mtm_equity"] = prev_peak
+        state["mtm_dd_pct"] = prev_dd
+        state["h1_tier"] = prev_tier
+        state["active_risk_pct"] = prev_risk
+        cb.daily_dd_limit_pct = cb_abs
+        return H1RiskState(
+            peak_mtm_equity=prev_peak,
+            mtm_equity=closed_eq,
+            mtm_dd_pct=prev_dd,
+            h1_tier=prev_tier,
+            active_risk_pct=prev_risk,
+            max_same_dir_heat_pct=max_heat,
+            daily_dd_limit_signed_pct=cb_signed,
+            daily_dd_limit_pct=cb_abs,
+        )
+
     h1 = evaluate_h1_risk_state(
         closed_equity=float(state["equity_usdt"]),
-        open_positions=state.get("open_positions", {}),
+        open_positions=open_positions,
         mark_prices=mark_prices,
         fee_rt=profile.fee_rt,
         prev_peak_mtm_equity=state.get("peak_mtm_equity"),
@@ -558,7 +602,7 @@ def process_paper_bar_cycle(
 
     # Phase 1.5: Evaluate causal H1 MTM state after all exits settle and BEFORE scanning entries
     if is_h1:
-        h1_pre = _apply_h1_update(state, profile, frames, cb)
+        h1_pre = _apply_h1_update(state, profile, frames, cb, live_tickers=live_tickers)
         entry_risk_pct = h1_pre.active_risk_pct
         entry_max_heat_pct: float | None = h1_pre.max_same_dir_heat_pct
     else:
@@ -821,7 +865,7 @@ def process_paper_bar_cycle(
 
     # Phase 3: Update bar watermarks, post-entry H1 MTM state, live diagnostics, and quote drift telemetry
     if is_h1:
-        h1_post = _apply_h1_update(state, profile, frames, cb)
+        h1_post = _apply_h1_update(state, profile, frames, cb, live_tickers=live_tickers)
         out_peak_mtm = h1_post.peak_mtm_equity
         out_mtm_dd = round(h1_post.mtm_dd_pct, 4)
         out_h1_tier = h1_post.h1_tier
@@ -1048,6 +1092,7 @@ def run_paper_cycle(
                 db,
                 daily_dd_limit_pct=init_cb_limit,
                 max_consecutive_losses=profile.max_consecutive_losses,
+                account_key=account_key,
             )
             reporter = SheetsReporter(db)
             errors: list[str] = []
@@ -1121,52 +1166,60 @@ def run_paper_cycle(
                 }
             )
             db.record_quote_telemetry(cycle_res["telemetry_rows"], cycle_id=cycle_id)
+
+            shortfalls = [
+                r["implementation_shortfall_bps"]
+                for r in cycle_res["telemetry_rows"]
+                if r.get("implementation_shortfall_bps") is not None
+            ]
+            quote_drift_summary = {
+                "samples": len(shortfalls),
+                "mean_shortfall_bps": round(sum(shortfalls) / len(shortfalls), 3) if shortfalls else None,
+                "records": cycle_res["telemetry_rows"],
+            }
+
+            summary = {
+                "strategy_version": profile.strategy_version,
+                "profile": profile.name,
+                "state_authority": "sqlite",
+                "git_sha": git_sha,
+                "code_hash": code_hash,
+                "config_hash": config_hash,
+                "working_tree_status": str(tree_info["status"]),
+                "allow_dirty": allow_dirty,
+                "mode": "PAPER",
+                "scanned_at_utc": now_utc.isoformat(),
+                "equity_usdt": state["equity_usdt"],
+                "peak_mtm_equity": cycle_res["peak_mtm_equity"],
+                "mtm_dd_pct": cycle_res["mtm_dd_pct"],
+                "h1_tier": cycle_res["h1_tier"],
+                "active_risk_pct": cycle_res["active_risk_pct"],
+                "max_same_dir_heat_pct": cycle_res["max_same_dir_heat_pct"],
+                "daily_dd_limit_pct": cycle_res["daily_dd_limit_pct"],
+                "macro_regime": macro["regime"],
+                "circuit_breaker_locked": cycle_res["cb_locked"],
+                "circuit_breaker_reason": cycle_res["cb_reason"],
+                "open_positions_count": len(state["open_positions"]),
+                "open_positions": list(state["open_positions"].keys()),
+                "new_entries": cycle_res["new_entries"],
+                "closed_now": cycle_res["closed_now"],
+                "diagnostics": cycle_res["diagnostics"],
+                "quote_drift_telemetry": quote_drift_summary,
+                "sheets_outbox": outbox,
+                "sheets_flush": flush,
+                "errors": errors,
+            }
+            scan_latest_path = CACHE_DIR / "paper_scan_latest.json"
+            if (
+                profile.name == ACTIVE_PAPER_PROFILE
+                or account_key == "default"
+                or not scan_latest_path.exists()
+            ):
+                atomic_write_json(scan_latest_path, summary)
+            atomic_write_json(CACHE_DIR / f"paper_scan_{profile.name}.json", summary)
         finally:
             db.close()
 
-    shortfalls = [
-        r["implementation_shortfall_bps"]
-        for r in cycle_res["telemetry_rows"]
-        if r.get("implementation_shortfall_bps") is not None
-    ]
-    quote_drift_summary = {
-        "samples": len(shortfalls),
-        "mean_shortfall_bps": round(sum(shortfalls) / len(shortfalls), 3) if shortfalls else None,
-        "records": cycle_res["telemetry_rows"],
-    }
-
-    summary = {
-        "strategy_version": profile.strategy_version,
-        "profile": profile.name,
-        "state_authority": "sqlite",
-        "git_sha": git_sha,
-        "code_hash": code_hash,
-        "config_hash": config_hash,
-        "working_tree_status": str(tree_info["status"]),
-        "allow_dirty": allow_dirty,
-        "mode": "PAPER",
-        "scanned_at_utc": now_utc.isoformat(),
-        "equity_usdt": state["equity_usdt"],
-        "peak_mtm_equity": cycle_res["peak_mtm_equity"],
-        "mtm_dd_pct": cycle_res["mtm_dd_pct"],
-        "h1_tier": cycle_res["h1_tier"],
-        "active_risk_pct": cycle_res["active_risk_pct"],
-        "max_same_dir_heat_pct": cycle_res["max_same_dir_heat_pct"],
-        "daily_dd_limit_pct": cycle_res["daily_dd_limit_pct"],
-        "macro_regime": macro["regime"],
-        "circuit_breaker_locked": cycle_res["cb_locked"],
-        "circuit_breaker_reason": cycle_res["cb_reason"],
-        "open_positions_count": len(state["open_positions"]),
-        "open_positions": list(state["open_positions"].keys()),
-        "new_entries": cycle_res["new_entries"],
-        "closed_now": cycle_res["closed_now"],
-        "diagnostics": cycle_res["diagnostics"],
-        "quote_drift_telemetry": quote_drift_summary,
-        "sheets_outbox": outbox,
-        "sheets_flush": flush,
-        "errors": errors,
-    }
-    atomic_write_json(CACHE_DIR / "paper_scan_latest.json", summary)
     return summary
 
 

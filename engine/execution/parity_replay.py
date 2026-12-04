@@ -392,8 +392,8 @@ def verify_recorded_paper_db(
     start_ms: int,
     end_ms: int,
     *,
-    profile_name: str = "v3.1",
-    account_key: str = "default",
+    profile_name: str = ACTIVE_PAPER_PROFILE,
+    account_key: str | None = None,
     entry_rel_tol: float = 1e-6,
     stop_rel_tol: float = 1e-6,
     qty_rel_tol: float = 1e-4,
@@ -401,14 +401,15 @@ def verify_recorded_paper_db(
 ) -> dict[str, Any]:
     """Verify live SQLite `paper_trades` & `paper_positions` against engine reference."""
     profile = get_strategy_profile(profile_name)
+    resolved_account = account_key or profile.name
     db = StateDB(db_path)
     try:
-        recorded = db.load_paper_state(account_key=account_key)
+        recorded = db.load_paper_state(account_key=resolved_account)
     finally:
         db.close()
 
     if recorded is None:
-        raise ValueError(f"No recorded paper state found in {db_path} for account '{account_key}'")
+        raise ValueError(f"No recorded paper state found in {db_path} for account '{resolved_account}'")
 
     engine_res = simulate_portfolio(
         datasets,
@@ -462,7 +463,7 @@ def verify_recorded_paper_db(
     return {
         "parity_passed": len(mismatches) == 0,
         "profile": profile.name,
-        "account_key": account_key,
+        "account_key": resolved_account,
         "paper_closed_count": len(recorded["closed_trades"]),
         "engine_closed_count": len(engine_res["trades"]),
         "paper_open_count": len(recorded["open_positions"]),

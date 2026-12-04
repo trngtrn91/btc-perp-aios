@@ -9,12 +9,14 @@ from typing import Any
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS daily_risk_state (
-    date_utc TEXT PRIMARY KEY,
+    account_key TEXT NOT NULL DEFAULT 'default',
+    date_utc TEXT NOT NULL,
     starting_equity REAL NOT NULL,
     realized_pnl REAL NOT NULL DEFAULT 0.0,
     consecutive_losses INTEGER NOT NULL DEFAULT 0,
     locked INTEGER NOT NULL DEFAULT 0,
-    lock_reason TEXT
+    lock_reason TEXT,
+    PRIMARY KEY (account_key, date_utc)
 );
 
 CREATE TABLE IF NOT EXISTS trades (
@@ -92,7 +94,7 @@ CREATE TABLE IF NOT EXISTS paper_account_state (
 );
 
 CREATE TABLE IF NOT EXISTS paper_positions (
-    pos_key TEXT PRIMARY KEY,
+    pos_key TEXT NOT NULL,
     account_key TEXT NOT NULL DEFAULT 'default',
     symbol TEXT NOT NULL,
     sleeve TEXT NOT NULL,
@@ -116,11 +118,12 @@ CREATE TABLE IF NOT EXISTS paper_positions (
     legs_filled INTEGER NOT NULL DEFAULT 1,
     pending_legs_json TEXT NOT NULL DEFAULT '[]',
     payload_json TEXT NOT NULL,
-    updated_at_utc TEXT NOT NULL
+    updated_at_utc TEXT NOT NULL,
+    PRIMARY KEY (account_key, pos_key)
 );
 
 CREATE TABLE IF NOT EXISTS paper_trades (
-    trade_id TEXT PRIMARY KEY,
+    trade_id TEXT NOT NULL,
     account_key TEXT NOT NULL DEFAULT 'default',
     mode TEXT NOT NULL DEFAULT 'PAPER',
     strategy_version TEXT NOT NULL,
@@ -142,7 +145,8 @@ CREATE TABLE IF NOT EXISTS paper_trades (
     funding REAL NOT NULL,
     equity_after REAL NOT NULL,
     exit_reason TEXT NOT NULL,
-    payload_json TEXT NOT NULL
+    payload_json TEXT NOT NULL,
+    PRIMARY KEY (account_key, trade_id)
 );
 
 CREATE TABLE IF NOT EXISTS paper_quote_telemetry (
@@ -184,6 +188,7 @@ class StateDB:
             row["name"]
             for row in self.conn.execute("PRAGMA table_info(paper_account_state)").fetchall()
         }
+        added_peak_mtm = False
         migrations = (
             ("peak_mtm_equity", "REAL NOT NULL DEFAULT 10000.0"),
             ("mtm_dd_pct", "REAL NOT NULL DEFAULT 0.0"),
@@ -195,25 +200,144 @@ class StateDB:
                 self.conn.execute(
                     f"ALTER TABLE paper_account_state ADD COLUMN {col_name} {col_def}"
                 )
+                if col_name == "peak_mtm_equity":
+                    added_peak_mtm = True
+        if added_peak_mtm:
+            self.conn.execute("UPDATE paper_account_state SET peak_mtm_equity = equity_usdt")
+
+        dr_cols = {
+            row["name"]
+            for row in self.conn.execute("PRAGMA table_info(daily_risk_state)").fetchall()
+        }
+        if "account_key" not in dr_cols:
+            self.conn.executescript(
+                """
+                CREATE TABLE daily_risk_state_new (
+                    account_key TEXT NOT NULL DEFAULT 'default',
+                    date_utc TEXT NOT NULL,
+                    starting_equity REAL NOT NULL,
+                    realized_pnl REAL NOT NULL DEFAULT 0.0,
+                    consecutive_losses INTEGER NOT NULL DEFAULT 0,
+                    locked INTEGER NOT NULL DEFAULT 0,
+                    lock_reason TEXT,
+                    PRIMARY KEY (account_key, date_utc)
+                );
+                INSERT INTO daily_risk_state_new (
+                    account_key, date_utc, starting_equity, realized_pnl, consecutive_losses, locked, lock_reason
+                )
+                SELECT 'default', date_utc, starting_equity, realized_pnl, consecutive_losses, locked, lock_reason
+                FROM daily_risk_state;
+                DROP TABLE daily_risk_state;
+                ALTER TABLE daily_risk_state_new RENAME TO daily_risk_state;
+                """
+            )
+
+        pos_pk_count = sum(
+            1
+            for row in self.conn.execute("PRAGMA table_info(paper_positions)").fetchall()
+            if int(row["pk"]) > 0
+        )
+        if pos_pk_count == 1:
+            self.conn.executescript(
+                """
+                CREATE TABLE paper_positions_new (
+                    pos_key TEXT NOT NULL,
+                    account_key TEXT NOT NULL DEFAULT 'default',
+                    symbol TEXT NOT NULL,
+                    sleeve TEXT NOT NULL,
+                    tier TEXT NOT NULL,
+                    direction TEXT NOT NULL,
+                    strategy_version TEXT NOT NULL,
+                    git_sha TEXT NOT NULL,
+                    code_hash TEXT NOT NULL,
+                    config_hash TEXT NOT NULL,
+                    leverage REAL NOT NULL,
+                    margin_allocated_usdt REAL NOT NULL,
+                    est_liq_price REAL NOT NULL,
+                    opened_at_ms INTEGER NOT NULL,
+                    entry REAL NOT NULL,
+                    qty REAL NOT NULL,
+                    notional REAL NOT NULL,
+                    risk_usdt REAL NOT NULL,
+                    trail_stop REAL NOT NULL,
+                    extreme REAL NOT NULL,
+                    funding_pnl REAL NOT NULL DEFAULT 0.0,
+                    legs_filled INTEGER NOT NULL DEFAULT 1,
+                    pending_legs_json TEXT NOT NULL DEFAULT '[]',
+                    payload_json TEXT NOT NULL,
+                    updated_at_utc TEXT NOT NULL,
+                    PRIMARY KEY (account_key, pos_key)
+                );
+                INSERT INTO paper_positions_new SELECT * FROM paper_positions;
+                DROP TABLE paper_positions;
+                ALTER TABLE paper_positions_new RENAME TO paper_positions;
+                """
+            )
+
+        trade_pk_count = sum(
+            1
+            for row in self.conn.execute("PRAGMA table_info(paper_trades)").fetchall()
+            if int(row["pk"]) > 0
+        )
+        if trade_pk_count == 1:
+            self.conn.executescript(
+                """
+                CREATE TABLE paper_trades_new (
+                    trade_id TEXT NOT NULL,
+                    account_key TEXT NOT NULL DEFAULT 'default',
+                    mode TEXT NOT NULL DEFAULT 'PAPER',
+                    strategy_version TEXT NOT NULL,
+                    git_sha TEXT NOT NULL,
+                    code_hash TEXT NOT NULL,
+                    config_hash TEXT NOT NULL,
+                    sleeve TEXT NOT NULL,
+                    symbol TEXT NOT NULL,
+                    direction TEXT NOT NULL,
+                    leverage REAL NOT NULL,
+                    legs_filled INTEGER NOT NULL,
+                    opened_at_ms INTEGER NOT NULL,
+                    closed_at_ms INTEGER NOT NULL,
+                    entry REAL NOT NULL,
+                    exit REAL NOT NULL,
+                    net_pnl REAL NOT NULL,
+                    net_r REAL NOT NULL,
+                    fees REAL NOT NULL,
+                    funding REAL NOT NULL,
+                    equity_after REAL NOT NULL,
+                    exit_reason TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    PRIMARY KEY (account_key, trade_id)
+                );
+                INSERT INTO paper_trades_new SELECT * FROM paper_trades;
+                DROP TABLE paper_trades;
+                ALTER TABLE paper_trades_new RENAME TO paper_trades;
+                """
+            )
 
     def close(self) -> None:
         self.conn.close()
 
-    def get_or_init_daily_state(self, date_utc: str, equity: float) -> dict[str, Any]:
+    def get_or_init_daily_state(
+        self, date_utc: str, equity: float, account_key: str = "default"
+    ) -> dict[str, Any]:
         row = self.conn.execute(
-            "SELECT * FROM daily_risk_state WHERE date_utc = ?", (date_utc,)
+            "SELECT * FROM daily_risk_state WHERE account_key = ? AND date_utc = ?",
+            (account_key, date_utc),
         ).fetchone()
         if row is None:
             self.conn.execute(
                 """
-                INSERT INTO daily_risk_state (date_utc, starting_equity, realized_pnl, consecutive_losses, locked, lock_reason)
-                VALUES (?, ?, 0.0, 0, 0, NULL)
+                INSERT INTO daily_risk_state (
+                    account_key, date_utc, starting_equity, realized_pnl, consecutive_losses, locked, lock_reason
+                )
+                VALUES (?, ?, ?, 0.0, 0, 0, NULL)
                 """,
-                (date_utc, equity),
+                (account_key, date_utc, equity),
             )
             self.conn.commit()
             row = self.conn.execute(
-                "SELECT * FROM daily_risk_state WHERE date_utc = ?", (date_utc,)
+                "SELECT * FROM daily_risk_state WHERE account_key = ? AND date_utc = ?",
+                (account_key, date_utc),
             ).fetchone()
         return dict(row)
 
@@ -224,14 +348,15 @@ class StateDB:
         consecutive_losses: int,
         locked: bool,
         lock_reason: str | None,
+        account_key: str = "default",
     ) -> None:
         self.conn.execute(
             """
             UPDATE daily_risk_state
             SET realized_pnl = ?, consecutive_losses = ?, locked = ?, lock_reason = ?
-            WHERE date_utc = ?
+            WHERE account_key = ? AND date_utc = ?
             """,
-            (realized_pnl, consecutive_losses, 1 if locked else 0, lock_reason, date_utc),
+            (realized_pnl, consecutive_losses, 1 if locked else 0, lock_reason, account_key, date_utc),
         )
         self.conn.commit()
 
@@ -435,8 +560,7 @@ class StateDB:
                         entry, qty, notional, risk_usdt, trail_stop, extreme,
                         funding_pnl, legs_filled, pending_legs_json, payload_json, updated_at_utc
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(pos_key) DO UPDATE SET
-                        account_key = excluded.account_key,
+                    ON CONFLICT(account_key, pos_key) DO UPDATE SET
                         symbol = excluded.symbol,
                         sleeve = excluded.sleeve,
                         tier = excluded.tier,
@@ -498,8 +622,7 @@ class StateDB:
                         sleeve, symbol, direction, leverage, legs_filled, opened_at_ms, closed_at_ms,
                         entry, exit, net_pnl, net_r, fees, funding, equity_after, exit_reason, payload_json
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(trade_id) DO UPDATE SET
-                        account_key = excluded.account_key,
+                    ON CONFLICT(account_key, trade_id) DO UPDATE SET
                         mode = excluded.mode,
                         strategy_version = excluded.strategy_version,
                         git_sha = excluded.git_sha,
