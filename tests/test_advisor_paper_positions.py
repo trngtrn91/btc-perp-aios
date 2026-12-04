@@ -256,3 +256,21 @@ class TestAdvisorPaperPositions(unittest.TestCase):
 
             self.assertEqual(hashlib.sha256(core_db_path.read_bytes()).hexdigest(), before_db)
             self.assertEqual(hashlib.sha256(paper_json.read_bytes()).hexdigest(), before_json)
+
+    def test_approve_card_blocks_duplicate_open_symbol_and_allows_after_close(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = AdvisorDB(Path(tmp) / "advisor.sqlite")
+            try:
+                now = _seed_card(db, card_id="card-btc-1", symbol="BTCUSDT", msg_id="m-dup-1")
+                _seed_card(db, card_id="card-btc-2", symbol="BTCUSDT", msg_id="m-dup-2")
+
+                pos1 = db.approve_card_to_paper("card-btc-1", fill_price=60000.0, opened_at_utc=now)
+                with self.assertRaises(ValueError):
+                    db.approve_card_to_paper("card-btc-2", fill_price=60100.0, opened_at_utc=now)
+
+                db.close_paper_position(pos1["position_id"], exit_price=61000.0, closed_at_utc=now)
+                pos2 = db.approve_card_to_paper("card-btc-2", fill_price=61100.0, opened_at_utc=now)
+                self.assertEqual(pos2["card_id"], "card-btc-2")
+                self.assertEqual(pos2["status"], "OPEN")
+            finally:
+                db.close()

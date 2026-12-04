@@ -591,6 +591,15 @@ class AdvisorDB:
             if existing is not None:
                 raise ValueError(f"Manual execution card {card_id} is already in the paper book")
 
+            dup_symbol = self.conn.execute(
+                "SELECT position_id FROM advisor_paper_positions WHERE symbol = ? AND status = 'OPEN' LIMIT 1",
+                (str(card["symbol"]),),
+            ).fetchone()
+            if dup_symbol is not None:
+                raise ValueError(
+                    f"An open Advisor paper position already exists for {card['symbol']}"
+                )
+
             resolved_fill = (
                 float(fill_price)
                 if (fill_price is not None and float(fill_price) > 0.0)

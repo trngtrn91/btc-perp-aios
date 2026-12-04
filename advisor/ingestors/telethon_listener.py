@@ -86,6 +86,7 @@ class TelethonSignalProcessor:
                 market = None
 
         core_state = self.core_reader.load_snapshot()
+        advisor_open = self.db.list_open_paper_positions()
         macro_eval = self.market_provider.get_macro_evaluation(
             now_utc=now, sentinel_override=core_state.macro_sentinel_override
         )
@@ -96,6 +97,7 @@ class TelethonSignalProcessor:
             macro_eval=macro_eval,
             source_label=f'Group "{chat_name or cid}" (msg #{mid})',
             now_utc=now,
+            advisor_open_positions=advisor_open,
         )
 
         sig_id, _ = self.db.record_signal(

@@ -374,6 +374,162 @@ class TestAdvisorGrader(unittest.TestCase):
         self.assertEqual(snap1, snap2)
         self.assertEqual(calls["klines"], 2)
 
+    def test_combined_core_and_advisor_open_book_guard(self) -> None:
+        now = datetime(2026, 12, 2, 12, 0, tzinfo=timezone.utc)
+
+        # 1) Duplicate open symbol in Advisor Open Book blocks new signal even when Core is empty
+        advisor_open_btc = [
+            {
+                "position_id": "pos-btcusdt-1",
+                "symbol": "BTCUSDT",
+                "direction": "LONG",
+                "status": "OPEN",
+                "risk_usdt": 100.0,
+            }
+        ]
+        ev_dup = grade_signal(
+            ParsedSignal(is_trade_signal=True, symbol="BTCUSDT", direction="LONG", confidence=0.9),
+            market=_market("BTCUSDT", live_price=60000.0, ema50_4h=61000.0, ema150_4h=59000.0),
+            core_state=_core_state(equity_usdt=10000.0),
+            macro_eval=_macro("ALLOW"),
+            source_label="Test",
+            now_utc=now,
+            advisor_open_positions=advisor_open_btc,
+        )
+        self.assertEqual(ev_dup.grade, "REJECT")
+        self.assertIn("DUPLICATE_OPEN_POSITION", ev_dup.reject_reasons)
+
+        # 2) Combined Core CTA + open Core-6 Advisor positions fill max_concurrent=3 for non-priority SOLUSDT
+        core_two = tuple(
+            CorePositionSnapshot(
+                symbol=s,
+                sleeve="CTA",
+                tier="CORE",
+                direction="SHORT",
+                leverage=10.0,
+                entry=100.0,
+                trail_stop=105.0,
+                qty=1.0,
+                notional=100.0,
+                risk_usdt=100.0,
+                margin_allocated_usdt=10.0,
+            )
+            for s in ("ETHUSDT", "BNBUSDT")
+        )
+        advisor_one = [
+            {
+                "position_id": "pos-xrpusdt-1",
+                "symbol": "XRPUSDT",
+                "direction": "SHORT",
+                "status": "OPEN",
+                "risk_usdt": 100.0,
+            }
+        ]
+        ev_slot = grade_signal(
+            ParsedSignal(is_trade_signal=True, symbol="SOLUSDT", direction="LONG", confidence=0.9),
+            market=_market("SOLUSDT", live_price=100.0, ema50_4h=105.0, ema150_4h=95.0),
+            core_state=_core_state(equity_usdt=10000.0, open_positions=core_two),
+            macro_eval=_macro("ALLOW"),
+            source_label="Test",
+            now_utc=now,
+            advisor_open_positions=advisor_one,
+        )
+        self.assertEqual(ev_slot.grade, "REJECT")
+        self.assertIn("PORTFOLIO_SLOT_OR_WEEKLY_CAP", ev_slot.reject_reasons)
+
+        # Priority major BTCUSDT still gets burst slot (+1 -> 4) when total open_core=3 and opposite-dir heat=0
+        ev_burst = grade_signal(
+            ParsedSignal(is_trade_signal=True, symbol="BTCUSDT", direction="LONG", confidence=0.9),
+            market=_market("BTCUSDT", live_price=60000.0, ema50_4h=61000.0, ema150_4h=59000.0),
+            core_state=_core_state(equity_usdt=10000.0, open_positions=core_two),
+            macro_eval=_macro("ALLOW"),
+            source_label="Test",
+            now_utc=now,
+            advisor_open_positions=advisor_one,
+        )
+        self.assertEqual(ev_burst.grade, "PASS")
+
+        # 3) Combined Core + Advisor same-dir risk_usdt > 3.5% triggers SAME_DIR_HEAT_CAP_EXCEEDED,
+        # while closed Advisor rows (status != 'OPEN') and opposite-direction rows are ignored.
+        core_long_one = (
+            CorePositionSnapshot(
+                symbol="ETHUSDT",
+                sleeve="CTA",
+                tier="CORE",
+                direction="LONG",
+                leverage=10.0,
+                entry=3000.0,
+                trail_stop=2850.0,
+                qty=1.0,
+                notional=3000.0,
+                risk_usdt=150.0,
+                margin_allocated_usdt=300.0,
+            ),
+        )
+        advisor_heat = [
+            {
+                "position_id": "pos-bnb-long",
+                "symbol": "BNBUSDT",
+                "direction": "LONG",
+                "status": "OPEN",
+                "risk_usdt": 150.0,
+            },
+            {
+                "position_id": "pos-xrp-closed",
+                "symbol": "XRPUSDT",
+                "direction": "LONG",
+                "status": "CLOSED_MANUAL",
+                "risk_usdt": 500.0,
+            },
+            {
+                "position_id": "pos-link-short",
+                "symbol": "LINKUSDT",
+                "direction": "SHORT",
+                "status": "OPEN",
+                "risk_usdt": 200.0,
+            },
+        ]
+        # 150 + 150 + 100 = 400 (4.00% > 3.50%) -> REJECT SAME_DIR_HEAT_CAP_EXCEEDED
+        ev_heat = grade_signal(
+            ParsedSignal(is_trade_signal=True, symbol="BTCUSDT", direction="LONG", confidence=0.9),
+            market=_market("BTCUSDT", live_price=60000.0, ema50_4h=61000.0, ema150_4h=59000.0),
+            core_state=_core_state(equity_usdt=10000.0, open_positions=core_long_one),
+            macro_eval=_macro("ALLOW"),
+            source_label="Test",
+            now_utc=now,
+            advisor_open_positions=advisor_heat,
+        )
+        self.assertEqual(ev_heat.grade, "REJECT")
+        self.assertIn("SAME_DIR_HEAT_CAP_EXCEEDED", ev_heat.reject_reasons)
+
+        # If BNBUSDT LONG is only 100 risk (150 + 100 + 100 = 350 = 3.50%), BTCUSDT LONG passes
+        advisor_heat_ok = [
+            {
+                "position_id": "pos-bnb-long",
+                "symbol": "BNBUSDT",
+                "direction": "LONG",
+                "status": "OPEN",
+                "risk_usdt": 100.0,
+            },
+            {
+                "position_id": "pos-xrp-closed",
+                "symbol": "XRPUSDT",
+                "direction": "LONG",
+                "status": "CLOSED_MANUAL",
+                "risk_usdt": 500.0,
+            },
+        ]
+        ev_heat_ok = grade_signal(
+            ParsedSignal(is_trade_signal=True, symbol="BTCUSDT", direction="LONG", confidence=0.9),
+            market=_market("BTCUSDT", live_price=60000.0, ema50_4h=61000.0, ema150_4h=59000.0),
+            core_state=_core_state(equity_usdt=10000.0, open_positions=core_long_one),
+            macro_eval=_macro("ALLOW"),
+            source_label="Test",
+            now_utc=now,
+            advisor_open_positions=advisor_heat_ok,
+        )
+        self.assertEqual(ev_heat_ok.grade, "PASS")
+
 
 if __name__ == "__main__":
     unittest.main()

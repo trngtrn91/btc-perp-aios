@@ -53,6 +53,7 @@ def cmd_grade(args: argparse.Namespace, config: AdvisorConfig) -> int:
         if norm_sym and parsed.is_trade_signal:
             market = provider.get_symbol_context(norm_sym, now_utc=now)
         core_state = core_reader.load_snapshot()
+        advisor_open = db.list_open_paper_positions()
         macro_eval = provider.get_macro_evaluation(
             now_utc=now, sentinel_override=core_state.macro_sentinel_override
         )
@@ -63,6 +64,7 @@ def cmd_grade(args: argparse.Namespace, config: AdvisorConfig) -> int:
             macro_eval=macro_eval,
             source_label="CLI",
             now_utc=now,
+            advisor_open_positions=advisor_open,
         )
         sig_id, _ = db.record_signal(
             source_type="CLI",
