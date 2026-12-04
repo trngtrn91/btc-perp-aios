@@ -45,11 +45,11 @@ export function TechStatCard({
         </span>
         <span className={`h-1.5 w-1.5 rounded-full ${accentDot}`} />
       </div>
-      <div className="mt-2.5 text-2xl font-bold tracking-tight text-[#0b0c0f] sm:text-3xl">
+      <div className="tabular-nums mt-2.5 text-2xl font-bold tracking-tight text-[#0b0c0f] sm:text-3xl">
         {value}
       </div>
       {hint ? (
-        <div className="font-mono-tech mt-1 text-[11px] text-[#5c6370]">{hint}</div>
+        <div className="font-mono-tech tabular-nums mt-1 text-[11px] text-[#5c6370]">{hint}</div>
       ) : null}
     </TechBracketBox>
   );
@@ -121,13 +121,15 @@ const BADGE_MAP: Record<string, string> = {
   ADVISOR: "border-amber-300 bg-amber-50 text-amber-800",
   CLOSED_MANUAL: "border-[#dde1e7] bg-[#f4f5f7] text-[#5c6370]",
   OPEN: "border-cyan-300 bg-cyan-50 text-cyan-800",
+  NORMAL_5PCT: "border-emerald-300 bg-emerald-50 text-emerald-800",
+  BRAKE_2_5PCT: "border-amber-300 bg-amber-50 text-amber-800",
 };
 
 export function StatusBadge({ status, label }: { status: string; label?: string }) {
   return (
     <span
       className={cn(
-        "font-mono-tech inline-flex items-center gap-1.5 border px-2 py-0.5 text-[10px] font-medium tracking-[0.12em] uppercase",
+        "font-mono-tech tabular-nums inline-flex items-center gap-1.5 border px-2 py-0.5 text-[10px] font-medium tracking-[0.12em] uppercase",
         BADGE_MAP[status] ?? "border-[#dde1e7] bg-white text-[#5c6370]",
       )}
     >
