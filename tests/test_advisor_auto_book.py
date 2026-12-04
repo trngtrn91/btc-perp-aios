@@ -1,0 +1,445 @@
+from __future__ import annotations
+
+import tempfile
+import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+
+from advisor.config import AdvisorConfig
+from advisor.ingestors.telegram_bot import DropBoxBotService
+from advisor.ingestors.telethon_listener import TelethonSignalProcessor
+from advisor.models import CoreStateSnapshot, SymbolMarketSnapshot
+from advisor.open_book_watcher import OpenBookWatcher
+from advisor.storage import AdvisorDB, ReadOnlyCoreReader
+
+
+class _FakeBotClient:
+    def __init__(self, *, fail_on_substring: str | None = None) -> None:
+        self.sent: list[tuple[str, str]] = []
+        self.fail_on_substring = fail_on_substring
+        self.fail_once = False
+
+    def send_message(self, chat_id: str, text: str) -> str:
+        if self.fail_on_substring and self.fail_on_substring in text and not self.fail_once:
+            self.fail_once = True
+            raise RuntimeError("Simulated Telegram send failure")
+        self.sent.append((str(chat_id), text))
+        return f"msg-{len(self.sent)}"
+
+    def dispatch_dm(self, chat_id: str, text: str) -> str:
+        return self.send_message(chat_id, text)
+
+
+class _FakeContextProvider:
+    def __init__(self, *, live_price: float = 61000.0) -> None:
+        self.live_price = live_price
+
+    def get_symbol_context(self, symbol: str, **kwargs: object) -> SymbolMarketSnapshot:
+        return SymbolMarketSnapshot(
+            symbol=symbol,
+            live_price=self.live_price,
+            change_24h_pct=1.8,
+            ema50_4h=60500.0 if symbol == "BTCUSDT" else 105.0,
+            ema150_4h=59000.0 if symbol == "BTCUSDT" else 95.0,
+            trend_4h="BULL",
+            atr14_4h_pct=1.5,
+            ema20_1h=self.live_price * 1.001,
+            ema50_1h=self.live_price * 0.995,
+            rsi14_1h=56.0,
+            trend_1h="BULL",
+            funding_rate_8h=0.0001,
+            fr_z=0.2,
+            oi_change_24h_pct=2.0,
+            as_of_utc="2026-12-04T12:00:00+00:00",
+        )
+
+    def get_macro_evaluation(self, **kwargs: object) -> dict[str, object]:
+        return {"regime": "ALLOW", "size_multiplier": 1.0, "rationale": "OK", "next_event": None}
+
+
+class _FakeCoreReader:
+    def __init__(self, state_path: Path) -> None:
+        self._ro = ReadOnlyCoreReader(state_path)
+
+    def load_snapshot(self) -> CoreStateSnapshot:
+        return CoreStateSnapshot(
+            source="sqlite_ro",
+            strategy_version="v3.2-cta-core",
+            mode="PAPER",
+            equity_usdt=10000.0,
+            open_positions=(),
+            week_counts={},
+            cb_locked=False,
+            cb_reason=None,
+            last_scan_utc="2026-12-04T12:00:00+00:00",
+            macro_regime="ALLOW",
+        )
+
+
+class _FakeLLM:
+    def extract_json(self, system_prompt: str, user_content: str, *, max_chars: int = 8000) -> dict[str, object]:
+        if "signal parser" in system_prompt:
+            if "SOL" in user_content:
+                return {
+                    "is_trade_signal": True,
+                    "ticker": "SOLUSDT",
+                    "direction": "LONG",
+                    "entry_low": 200.0,
+                    "entry_high": 200.0,
+                    "stop_loss": 190.0,
+                    "take_profit": 230.0,
+                    "leverage": 10.0,
+                    "confidence": 0.95,
+                    "notes": "SOL setup",
+                }
+            return {
+                "is_trade_signal": True,
+                "ticker": "BTCUSDT",
+                "direction": "LONG",
+                "entry_low": 61000.0,
+                "entry_high": 61000.0,
+                "stop_loss": 59500.0,
+                "take_profit": 64500.0,
+                "leverage": 10.0,
+                "confidence": 0.95,
+                "notes": "BTC setup",
+            }
+        return {
+            "ticker": "BTCUSDT",
+            "bias": "BULLISH",
+            "key_levels": ["60500", "64500"],
+            "timeframe": "4H",
+            "summary": "BTCUSDT LONG entry 61000 sl 59500 tp 64500 10x.",
+            "ttl_hours": 24,
+        }
+
+    def extract_json_from_youtube_url(self, youtube_url: str, system_prompt: str) -> dict[str, object]:
+        return {
+            "ticker": "SOLUSDT",
+            "bias": "BULLISH",
+            "key_levels": ["200", "190", "230"],
+            "timeframe": "4H",
+            "summary": "SOLUSDT LONG entry 200 sl 190 tp 230 10x.",
+            "ttl_hours": 48,
+        }
+
+
+def _make_cfg(root: Path) -> AdvisorConfig:
+    return AdvisorConfig(
+        repo_root=root,
+        advisor_db_path=root / "advisor.sqlite",
+        state_db_path=root / "state.sqlite",
+        core_data_dir=root,
+        calendar_path=root / "macro_calendar.json",
+        bot_token="fake-token",
+        allowed_user_id="123456",
+        gemini_api_key="fake-key",
+        llm_model="gemini-3.5-flash-lite",
+        llm_daily_cap=60,
+        chat_hourly_cap=10,
+        telethon_api_id=12345,
+        telethon_api_hash="hash",
+        telethon_session_path=root / "sess",
+        watch_chat_ids=("-100111",),
+        brief_time_ict="19:15",
+        open_book_poll_sec=15,
+    )
+
+
+class TestAdvisorAutoBook(unittest.TestCase):
+    def test_grade_and_plain_text_auto_book_and_suppress_duplicate_watcher(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = AdvisorDB(root / "advisor.sqlite")
+            try:
+                bot = _FakeBotClient()
+                watcher = OpenBookWatcher(
+                    db=db,
+                    core_reader=ReadOnlyCoreReader(root / "state.sqlite"),
+                    bot_client=bot,
+                    allowed_user_id="123456",
+                )
+                watcher.poll_once()
+
+                svc = DropBoxBotService(
+                    config=_make_cfg(root),
+                    db=db,
+                    bot_client=bot,
+                    core_reader=_FakeCoreReader(root / "state.sqlite"),
+                    market_provider=_FakeContextProvider(live_price=61100.0),
+                    llm_client=_FakeLLM(),
+                )
+                now = datetime(2026, 12, 4, 12, 0, tzinfo=timezone.utc)
+
+                # 1) /grade PASS -> card delivered + auto-opened at live market price + confirmation DM
+                svc.handle_update(
+                    {
+                        "update_id": 1,
+                        "message": {
+                            "message_id": 10,
+                            "from": {"id": 123456},
+                            "chat": {"id": 123456},
+                            "text": "/grade BTCUSDT LONG entry 61000 sl 59500 tp 64500 lev 10x",
+                        },
+                    },
+                    now_utc=now,
+                )
+                self.assertEqual(len(bot.sent), 2)
+                self.assertIn("PASS | MANUAL EXECUTION CARD", bot.sent[0][1])
+                self.assertIn("OPEN BOOK | OPENED [ADVISOR]", bot.sent[1][1])
+                open_pos = db.list_open_paper_positions()
+                self.assertEqual(len(open_pos), 1)
+                self.assertEqual(open_pos[0]["symbol"], "BTCUSDT")
+                self.assertAlmostEqual(open_pos[0]["entry_price"], 61100.0)
+                cards = db.list_active_cards(now)
+                self.assertEqual(cards[0]["delivered_to_telegram"], 1)
+
+                # Watcher poll must NOT re-emit OPENED for already-notified position
+                self.assertEqual(watcher.poll_once(now_utc=now), [])
+                self.assertEqual(len(bot.sent), 2)
+
+                # 2) Duplicate BTCUSDT setup via plain text -> REJECT DUPLICATE_OPEN_POSITION by combined G7
+                svc.handle_update(
+                    {
+                        "update_id": 2,
+                        "message": {
+                            "message_id": 11,
+                            "from": {"id": 123456},
+                            "chat": {"id": 123456},
+                            "text": "BTCUSDT LONG entry 61050 sl 59500 tp 64500 lev 10x",
+                        },
+                    },
+                    now_utc=now,
+                )
+                self.assertEqual(len(bot.sent), 3)
+                self.assertIn("DUPLICATE_OPEN_POSITION", bot.sent[2][1])
+                self.assertEqual(len(db.list_open_paper_positions()), 1)
+
+                # 3) Plain-text SOLUSDT PASS -> auto-opened + confirmation DM + no duplicate watcher alert
+                svc_sol = DropBoxBotService(
+                    config=_make_cfg(root),
+                    db=db,
+                    bot_client=bot,
+                    core_reader=_FakeCoreReader(root / "state.sqlite"),
+                    market_provider=_FakeContextProvider(live_price=200.0),
+                    llm_client=_FakeLLM(),
+                )
+                svc_sol.handle_update(
+                    {
+                        "update_id": 3,
+                        "message": {
+                            "message_id": 12,
+                            "from": {"id": 123456},
+                            "chat": {"id": 123456},
+                            "text": "SOLUSDT LONG entry 200 sl 190 tp 230 lev 10x",
+                        },
+                    },
+                    now_utc=now,
+                )
+                self.assertEqual(len(bot.sent), 5)
+                self.assertIn("PASS | MANUAL EXECUTION CARD", bot.sent[3][1])
+                self.assertIn("OPEN BOOK | OPENED [ADVISOR]", bot.sent[4][1])
+                self.assertEqual(len(db.list_open_paper_positions()), 2)
+                self.assertEqual(watcher.poll_once(now_utc=now), [])
+            finally:
+                db.close()
+
+    def test_x_and_youtube_url_auto_grade_books_leg1_and_telethon_stays_manual(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = AdvisorDB(root / "advisor.sqlite")
+            try:
+                bot = _FakeBotClient()
+                watcher = OpenBookWatcher(
+                    db=db,
+                    core_reader=ReadOnlyCoreReader(root / "state.sqlite"),
+                    bot_client=bot,
+                    allowed_user_id="123456",
+                )
+                watcher.poll_once()
+
+                svc_x = DropBoxBotService(
+                    config=_make_cfg(root),
+                    db=db,
+                    bot_client=bot,
+                    core_reader=_FakeCoreReader(root / "state.sqlite"),
+                    market_provider=_FakeContextProvider(live_price=61000.0),
+                    llm_client=_FakeLLM(),
+                    http_get_text=lambda url: '{"html": "<blockquote>BTCUSDT LONG entry 61000 sl 59500 tp 64500 10x</blockquote>"}',
+                )
+                now = datetime(2026, 12, 4, 12, 0, tzinfo=timezone.utc)
+                svc_x.handle_update(
+                    {
+                        "update_id": 10,
+                        "message": {
+                            "message_id": 100,
+                            "from": {"id": 123456},
+                            "chat": {"id": 123456},
+                            "text": "https://x.com/desk/status/100",
+                        },
+                    },
+                    now_utc=now,
+                )
+                # INTEL SAVED + Manual Card + OPEN BOOK | OPENED [ADVISOR]
+                self.assertEqual(len(bot.sent), 3)
+                self.assertIn("INTEL SAVED", bot.sent[0][1])
+                self.assertIn("PASS | MANUAL EXECUTION CARD", bot.sent[1][1])
+                self.assertIn("OPEN BOOK | OPENED [ADVISOR]", bot.sent[2][1])
+                self.assertEqual(len(db.list_open_paper_positions()), 1)
+                self.assertEqual(watcher.poll_once(now_utc=now), [])
+
+                # YouTube URL auto-grade PASS for SOLUSDT
+                svc_yt = DropBoxBotService(
+                    config=_make_cfg(root),
+                    db=db,
+                    bot_client=bot,
+                    core_reader=_FakeCoreReader(root / "state.sqlite"),
+                    market_provider=_FakeContextProvider(live_price=200.0),
+                    llm_client=_FakeLLM(),
+                    transcript_fetcher=lambda vid: "SOLUSDT LONG entry 200 sl 190 tp 230 10x",
+                )
+                svc_yt.handle_update(
+                    {
+                        "update_id": 11,
+                        "message": {
+                            "message_id": 101,
+                            "from": {"id": 123456},
+                            "chat": {"id": 123456},
+                            "text": "https://youtu.be/dQw4w9WgXcQ",
+                        },
+                    },
+                    now_utc=now,
+                )
+                self.assertEqual(len(bot.sent), 6)
+                self.assertIn("OPEN BOOK | OPENED [ADVISOR]", bot.sent[5][1])
+                self.assertEqual(len(db.list_open_paper_positions()), 2)
+                self.assertEqual(watcher.poll_once(now_utc=now), [])
+
+                # Passive Telethon group PASS -> card DM only, NOT auto-booked
+                # (Use a fresh symbol XRPUSDT after closing one slot so slot cap isn't hit)
+                open_pos = db.list_open_paper_positions()
+                db.close_paper_position(open_pos[0]["position_id"], exit_price=205.0, closed_at_utc=now)
+                watcher.poll_once(now_utc=now)
+
+                class _XrpLLM:
+                    def extract_json(self, system_prompt: str, user_content: str, *, max_chars: int = 2000) -> dict[str, object]:
+                        return {
+                            "is_trade_signal": True,
+                            "ticker": "XRPUSDT",
+                            "direction": "LONG",
+                            "entry_low": 2.0,
+                            "entry_high": 2.0,
+                            "stop_loss": 1.9,
+                            "take_profit": 2.3,
+                            "leverage": 10.0,
+                            "confidence": 0.94,
+                        }
+
+                proc = TelethonSignalProcessor(
+                    config=_make_cfg(root),
+                    db=db,
+                    bot_notifier=bot,
+                    core_reader=_FakeCoreReader(root / "state.sqlite"),
+                    market_provider=_FakeContextProvider(live_price=2.0),
+                    llm_client=_XrpLLM(),
+                )
+                res = proc.process_message(
+                    chat_id="-100111",
+                    chat_name="Alpha Desk",
+                    message_id="900",
+                    text="XRPUSDT LONG entry 2.0 sl 1.9 tp 2.3 10x",
+                    now_utc=now,
+                )
+                self.assertEqual(res["grade"], "PASS")
+                # Still only 1 open Advisor position (XRPUSDT was NOT auto-booked)
+                self.assertEqual(len(db.list_open_paper_positions()), 1)
+                self.assertNotEqual(db.list_open_paper_positions()[0]["symbol"], "XRPUSDT")
+            finally:
+                db.close()
+
+    def test_auto_book_fails_safely_on_stop_breach_and_retries_on_dm_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = AdvisorDB(root / "advisor.sqlite")
+            try:
+                now = datetime(2026, 12, 4, 12, 0, tzinfo=timezone.utc)
+
+                # Case A: Simulated stop breach during fill -> card sent + AUTO-BOOK SKIPPED
+                bot_a = _FakeBotClient()
+                svc_a = DropBoxBotService(
+                    config=_make_cfg(root),
+                    db=db,
+                    bot_client=bot_a,
+                    core_reader=_FakeCoreReader(root / "state.sqlite"),
+                    market_provider=_FakeContextProvider(live_price=61000.0),
+                    llm_client=_FakeLLM(),
+                )
+                original_approve = db.approve_card_to_paper
+
+                def _fail_stop(*args: object, **kwargs: object) -> dict[str, object]:
+                    raise ValueError("Fill price 58000 already breached initial stop 58200")
+
+                db.approve_card_to_paper = _fail_stop  # type: ignore[method-assign]
+                svc_a.handle_update(
+                    {
+                        "update_id": 1,
+                        "message": {
+                            "message_id": 200,
+                            "from": {"id": 123456},
+                            "chat": {"id": 123456},
+                            "text": "/grade BTCUSDT LONG entry 61000 sl 59500 10x",
+                        },
+                    },
+                    now_utc=now,
+                )
+                db.approve_card_to_paper = original_approve  # type: ignore[method-assign]
+                self.assertEqual(len(bot_a.sent), 2)
+                self.assertIn("PASS | MANUAL EXECUTION CARD", bot_a.sent[0][1])
+                self.assertIn("AUTO-BOOK SKIPPED | BTCUSDT", bot_a.sent[1][1])
+                self.assertEqual(db.list_open_paper_positions(), [])
+
+                # Case B: Confirmation DM send failure -> position remains open, watcher sends on next poll
+                bot_b = _FakeBotClient(fail_on_substring="OPEN BOOK | OPENED")
+                watcher = OpenBookWatcher(
+                    db=db,
+                    core_reader=ReadOnlyCoreReader(root / "state.sqlite"),
+                    bot_client=bot_b,
+                    allowed_user_id="123456",
+                )
+                watcher.poll_once(now_utc=now)
+
+                svc_b = DropBoxBotService(
+                    config=_make_cfg(root),
+                    db=db,
+                    bot_client=bot_b,
+                    core_reader=_FakeCoreReader(root / "state.sqlite"),
+                    market_provider=_FakeContextProvider(live_price=61000.0),
+                    llm_client=_FakeLLM(),
+                )
+                svc_b.handle_update(
+                    {
+                        "update_id": 2,
+                        "message": {
+                            "message_id": 201,
+                            "from": {"id": 123456},
+                            "chat": {"id": 123456},
+                            "text": "/grade BTCUSDT LONG entry 61000 sl 59500 10x",
+                        },
+                    },
+                    now_utc=now,
+                )
+                # Card sent, confirmation DM failed once -> position IS open, watcher retries & sends
+                self.assertEqual(len(db.list_open_paper_positions()), 1)
+                self.assertEqual(len(bot_b.sent), 1)
+                self.assertIn("PASS | MANUAL EXECUTION CARD", bot_b.sent[0][1])
+
+                events = watcher.poll_once(now_utc=now)
+                self.assertEqual(len(events), 1)
+                self.assertEqual(len(bot_b.sent), 2)
+                self.assertIn("OPEN BOOK | OPENED [ADVISOR]", bot_b.sent[1][1])
+            finally:
+                db.close()
+
+
+if __name__ == "__main__":
+    unittest.main()
