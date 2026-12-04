@@ -5,11 +5,13 @@ import json
 import sqlite3
 import threading
 import uuid
+from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 ADVISOR_SIDE_FRICTION = 0.0006  # 0.04% taker fee + 0.02% slippage matching core paper loop
+OPEN_BOOK_WATCHER_KV_KEY = "open_book_watcher_state_v1"
 
 from advisor.models import (
     CorePositionSnapshot,
@@ -507,6 +509,69 @@ class AdvisorDB:
                 """,
                 (key, json.dumps(value), to_iso_utc(now_utc)),
             )
+
+    def update_kv_atomic(
+        self,
+        key: str,
+        mutator: Callable[[Any], Any],
+        now_utc: datetime | None = None,
+    ) -> Any:
+        ts = now_utc or datetime.now(tz=timezone.utc)
+        with self._lock, self.conn:
+            row = self.conn.execute(
+                "SELECT value_json FROM advisor_kv_state WHERE key = ?",
+                (key,),
+            ).fetchone()
+            current = json.loads(row["value_json"]) if row is not None else None
+            updated = mutator(current)
+            self.conn.execute(
+                """
+                INSERT INTO advisor_kv_state (key, value_json, updated_at_utc)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value_json = excluded.value_json,
+                    updated_at_utc = excluded.updated_at_utc
+                """,
+                (key, json.dumps(updated), to_iso_utc(ts)),
+            )
+            return updated
+
+    def record_notified_advisor_open(
+        self,
+        position: Mapping[str, Any],
+        now_utc: datetime | None = None,
+    ) -> None:
+        position_id = str(position.get("position_id", "")).strip()
+        if not position_id:
+            return
+
+        def _mut(current: Any) -> Any:
+            if not isinstance(current, dict) or not current.get("initialized"):
+                return current
+            state = dict(current)
+            advisor_open = dict(state.get("advisor_open") or {})
+            advisor_open[position_id] = {
+                "position_id": position_id,
+                "card_id": str(position.get("card_id", "")),
+                "symbol": str(position.get("symbol", "")),
+                "direction": str(position.get("direction", "LONG")),
+                "legs_filled": int(position.get("legs_filled", 1) or 1),
+                "entry_price": float(position.get("entry_price", 0.0) or 0.0),
+                "initial_stop": float(position.get("initial_stop", 0.0) or 0.0),
+                "trail_stop": float(position.get("trail_stop", position.get("initial_stop", 0.0)) or 0.0),
+                "leverage": float(position.get("leverage", 5.0) or 5.0),
+                "notional_usdt": float(position.get("notional_usdt", 0.0) or 0.0),
+                "margin_allocated_usdt": float(position.get("margin_allocated_usdt", 0.0) or 0.0),
+                "risk_usdt": float(position.get("risk_usdt", 0.0) or 0.0),
+            }
+            state["advisor_open"] = advisor_open
+            return state
+
+        with self._lock:
+            existing = self.get_kv(OPEN_BOOK_WATCHER_KV_KEY)
+            if not isinstance(existing, dict) or not existing.get("initialized"):
+                return
+            self.update_kv_atomic(OPEN_BOOK_WATCHER_KV_KEY, _mut, now_utc=now_utc)
 
     def get_daily_llm_count(self, date_utc: str) -> int:
         with self._lock:
@@ -1009,3 +1074,146 @@ class ReadOnlyCoreReader:
             positioning=positioning,
             macro_sentinel_override=macro_override,
         )
+
+    def load_open_book_state(self, account_key: str = "default") -> dict[str, Any]:
+        """Strictly read-only Core open positions + recent closed trades for lifecycle diffing."""
+        if self.state_db_path.is_file():
+            try:
+                conn = self._connect_ro()
+                try:
+                    pos_rows = conn.execute(
+                        """
+                        SELECT pos_key, symbol, sleeve, tier, direction, leverage,
+                               margin_allocated_usdt, opened_at_ms, entry, qty,
+                               notional, risk_usdt, trail_stop, legs_filled, payload_json
+                        FROM paper_positions
+                        WHERE account_key = ?
+                        ORDER BY opened_at_ms ASC, pos_key ASC
+                        """,
+                        (account_key,),
+                    ).fetchall()
+                    trade_rows = conn.execute(
+                        """
+                        SELECT trade_id, sleeve, symbol, direction, leverage, legs_filled,
+                               opened_at_ms, closed_at_ms, entry, exit, net_pnl, net_r,
+                               fees, funding, equity_after, exit_reason, payload_json
+                        FROM paper_trades
+                        WHERE account_key = ?
+                        ORDER BY closed_at_ms DESC, trade_id DESC
+                        LIMIT 100
+                        """,
+                        (account_key,),
+                    ).fetchall()
+                finally:
+                    conn.close()
+
+                open_positions: list[dict[str, Any]] = []
+                for row in pos_rows:
+                    payload = json.loads(row["payload_json"]) if row["payload_json"] else {}
+                    open_positions.append(
+                        {
+                            "pos_key": str(row["pos_key"]),
+                            "symbol": str(row["symbol"]),
+                            "sleeve": str(row["sleeve"] or payload.get("sleeve", "CTA")),
+                            "tier": str(row["tier"] or payload.get("tier", "CORE")),
+                            "direction": str(row["direction"]),
+                            "leverage": float(row["leverage"] or 5.0),
+                            "margin_allocated_usdt": float(row["margin_allocated_usdt"] or 0.0),
+                            "opened_at_ms": int(row["opened_at_ms"] or payload.get("opened_at_ms", 0)),
+                            "entry": float(row["entry"] or 0.0),
+                            "qty": float(row["qty"] or 0.0),
+                            "notional": float(row["notional"] or 0.0),
+                            "risk_usdt": float(row["risk_usdt"] or 0.0),
+                            "trail_stop": float(row["trail_stop"] or 0.0),
+                            "legs_filled": int(row["legs_filled"] or payload.get("legs_filled", 1) or 1),
+                        }
+                    )
+
+                recent_trades: list[dict[str, Any]] = []
+                for row in trade_rows:
+                    recent_trades.append(
+                        {
+                            "trade_id": str(row["trade_id"]),
+                            "sleeve": str(row["sleeve"]),
+                            "symbol": str(row["symbol"]),
+                            "direction": str(row["direction"]),
+                            "leverage": float(row["leverage"] or 5.0),
+                            "legs_filled": int(row["legs_filled"] or 1),
+                            "opened_at_ms": int(row["opened_at_ms"] or 0),
+                            "closed_at_ms": int(row["closed_at_ms"] or 0),
+                            "entry": float(row["entry"] or 0.0),
+                            "exit": float(row["exit"] or 0.0),
+                            "net_pnl": float(row["net_pnl"] or 0.0),
+                            "net_r": float(row["net_r"] or 0.0),
+                            "exit_reason": str(row["exit_reason"] or "CLOSED"),
+                        }
+                    )
+
+                return {
+                    "healthy": True,
+                    "source": "sqlite_ro",
+                    "open_positions": open_positions,
+                    "recent_trades": recent_trades,
+                }
+            except Exception as exc:
+                return {
+                    "healthy": False,
+                    "source": "sqlite_error",
+                    "error": str(exc),
+                    "open_positions": [],
+                    "recent_trades": [],
+                }
+
+        paper_json = self._read_json_optional(self.core_data_dir / "paper_state.json")
+        if paper_json is not None:
+            open_positions = []
+            for pos_key, p in (paper_json.get("open_positions") or {}).items():
+                open_positions.append(
+                    {
+                        "pos_key": str(pos_key),
+                        "symbol": str(p["symbol"]),
+                        "sleeve": str(p.get("sleeve", "CTA")),
+                        "tier": str(p.get("tier", "CORE")),
+                        "direction": str(p["direction"]),
+                        "leverage": float(p.get("leverage", 5.0)),
+                        "margin_allocated_usdt": float(p.get("margin_allocated_usdt", 0.0)),
+                        "opened_at_ms": int(p.get("opened_at_ms", 0)),
+                        "entry": float(p["entry"]),
+                        "qty": float(p["qty"]),
+                        "notional": float(p["notional"]),
+                        "risk_usdt": float(p["risk_usdt"]),
+                        "trail_stop": float(p["trail_stop"]),
+                        "legs_filled": int(p.get("legs_filled", 1) or 1),
+                    }
+                )
+            recent_trades = [
+                {
+                    "trade_id": str(t.get("trade_id", f"{t.get('symbol', '')}:{t.get('closed_at_ms', 0)}")),
+                    "sleeve": str(t.get("sleeve", "CTA")),
+                    "symbol": str(t["symbol"]),
+                    "direction": str(t["direction"]),
+                    "leverage": float(t.get("leverage", 5.0)),
+                    "legs_filled": int(t.get("legs_filled", 1) or 1),
+                    "opened_at_ms": int(t.get("opened_at_ms", 0)),
+                    "closed_at_ms": int(t.get("closed_at_ms", 0)),
+                    "entry": float(t["entry"]),
+                    "exit": float(t["exit"]),
+                    "net_pnl": float(t.get("net_pnl", 0.0)),
+                    "net_r": float(t.get("net_r", 0.0)),
+                    "exit_reason": str(t.get("exit_reason", "CLOSED")),
+                }
+                for t in list(paper_json.get("closed_trades") or [])[-100:]
+            ]
+            return {
+                "healthy": True,
+                "source": "paper_state_json",
+                "open_positions": open_positions,
+                "recent_trades": recent_trades,
+            }
+
+        return {
+            "healthy": True,
+            "source": "empty",
+            "open_positions": [],
+            "recent_trades": [],
+        }

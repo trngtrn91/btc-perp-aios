@@ -13,6 +13,7 @@ from advisor.ingestors.telegram_bot import DropBoxBotService, TelegramBotClient
 from advisor.ingestors.telethon_listener import TelethonSignalProcessor, run_telethon_listener
 from advisor.llm_client import GeminiRESTClient
 from advisor.market_context import MarketContextProvider
+from advisor.open_book_watcher import OpenBookWatcher, open_book_watcher_loop
 from advisor.scheduler import brief_scheduler_loop, run_brief_once
 from advisor.storage import AdvisorDB, ReadOnlyCoreReader
 
@@ -191,6 +192,12 @@ async def _run_daemon_async(config: AdvisorConfig) -> None:
             llm_client=llm_client,
             brief_runner=lambda: brief_builder.build().rendered_text,
         )
+        watcher = OpenBookWatcher(
+            db=db,
+            core_reader=core_reader,
+            bot_client=bot_client,
+            allowed_user_id=config.allowed_user_id,
+        )
         tasks = [
             asyncio.to_thread(svc.run_forever),
             brief_scheduler_loop(
@@ -199,6 +206,10 @@ async def _run_daemon_async(config: AdvisorConfig) -> None:
                 bot_client,
                 allowed_user_id=config.allowed_user_id,
                 brief_time_ict=config.brief_time_ict,
+            ),
+            open_book_watcher_loop(
+                watcher,
+                poll_interval_sec=float(config.open_book_poll_sec),
             ),
         ]
         if config.telethon_api_id and config.telethon_api_hash and config.watch_chat_ids:

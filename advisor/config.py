@@ -13,6 +13,8 @@ DEFAULT_LLM_MODEL = "gemini-3.5-flash-lite"
 DEFAULT_BRIEF_TIME_ICT = "19:15"
 DEFAULT_LLM_DAILY_CAP = 60
 DEFAULT_CHAT_HOURLY_CAP = 10
+DEFAULT_OPEN_BOOK_POLL_SEC = 15
+MIN_OPEN_BOOK_POLL_SEC = 5
 SIGNAL_TTL_HOURS = 24
 X_INTEL_TTL_HOURS = 24
 X_INTEL_MAX_TTL_HOURS = 48
@@ -73,6 +75,7 @@ class AdvisorConfig:
     telethon_session_path: Path
     watch_chat_ids: tuple[str, ...]
     brief_time_ict: str
+    open_book_poll_sec: int = DEFAULT_OPEN_BOOK_POLL_SEC
 
 
 def load_config(
@@ -107,6 +110,11 @@ def load_config(
     daily_cap_raw = merged.get("ADVISOR_LLM_DAILY_CAP", "").strip()
     llm_daily_cap = int(daily_cap_raw) if daily_cap_raw.isdigit() else DEFAULT_LLM_DAILY_CAP
 
+    poll_raw = merged.get("ADVISOR_OPEN_BOOK_POLL_SEC", "").strip()
+    open_book_poll_sec = (
+        max(MIN_OPEN_BOOK_POLL_SEC, int(poll_raw)) if poll_raw.isdigit() else DEFAULT_OPEN_BOOK_POLL_SEC
+    )
+
     return AdvisorConfig(
         repo_root=base,
         advisor_db_path=_resolve_path(advisor_db_raw, base),
@@ -124,4 +132,5 @@ def load_config(
         telethon_session_path=_resolve_path(telethon_sess_raw, base),
         watch_chat_ids=watch_chat_ids,
         brief_time_ict=merged.get("ADVISOR_BRIEF_TIME_ICT", "").strip() or DEFAULT_BRIEF_TIME_ICT,
+        open_book_poll_sec=open_book_poll_sec,
     )

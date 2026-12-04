@@ -346,6 +346,33 @@ class TestAdvisorStorage(unittest.TestCase):
             self.assertTrue(same_day.cb_locked)
             self.assertFalse(next_day.cb_locked)
 
+    def test_open_book_poll_sec_config_and_update_kv_atomic(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_default = load_config(env={}, repo_root=root)
+            self.assertEqual(cfg_default.open_book_poll_sec, 15)
+
+            cfg_clamped = load_config(env={"ADVISOR_OPEN_BOOK_POLL_SEC": "2"}, repo_root=root)
+            self.assertEqual(cfg_clamped.open_book_poll_sec, 5)
+
+            cfg_custom = load_config(env={"ADVISOR_OPEN_BOOK_POLL_SEC": "30"}, repo_root=root)
+            self.assertEqual(cfg_custom.open_book_poll_sec, 30)
+
+            db = AdvisorDB(root / "advisor.sqlite")
+            try:
+                def inc(cur: object) -> dict[str, int]:
+                    d = dict(cur) if isinstance(cur, dict) else {"count": 0}
+                    d["count"] = int(d.get("count", 0)) + 1
+                    return d
+
+                r1 = db.update_kv_atomic("atomic_test", inc)
+                r2 = db.update_kv_atomic("atomic_test", inc)
+                self.assertEqual(r1, {"count": 1})
+                self.assertEqual(r2, {"count": 2})
+                self.assertEqual(db.get_kv("atomic_test"), {"count": 2})
+            finally:
+                db.close()
+
 
 if __name__ == "__main__":
     unittest.main()
