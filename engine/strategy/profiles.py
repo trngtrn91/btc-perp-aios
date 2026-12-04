@@ -3,6 +3,8 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 
+from engine.strategy.h1_risk import DEFAULT_H1_CONFIG, H1RiskConfig
+
 CORE_6_SYMBOLS: tuple[str, ...] = (
     "BTCUSDT",
     "ETHUSDT",
@@ -41,6 +43,8 @@ class StrategyProfile:
     use_smart_leverage: bool
     fee_rt: float
     slip_one_way: float
+    dynamic_risk_mode: str | None = None
+    h1_config: H1RiskConfig | None = None
 
 
 FROZEN_V31_PROFILE = StrategyProfile(
@@ -93,10 +97,38 @@ V32_CTA_CORE_PROFILE = StrategyProfile(
     slip_one_way=0.00015,
 )
 
+V35_CTA_CORE_H1_PROFILE = StrategyProfile(
+    name="v3.5-cta-core-h1",
+    strategy_version="v3.5-cta-core-h1",
+    universe=CORE_6_SYMBOLS,
+    core_symbols=CORE_6_SYMBOLS,
+    priority_majors=PRIORITY_MAJORS_2,
+    satellite_symbols=(),
+    spot_symbol_map={},
+    enable_wick_sleeve=False,
+    max_wick_slots=0,
+    wick_risk_pct=0.0,
+    max_concurrent=3,
+    priority_burst_slots=1,
+    max_sat_slots=0,
+    max_per_week=5,
+    risk_pct=5.0,
+    max_same_dir_heat_pct=10.0,
+    use_circuit_breaker=True,
+    daily_dd_limit_pct=7.5,
+    max_consecutive_losses=3,
+    use_smart_leverage=True,
+    fee_rt=0.0010,
+    slip_one_way=0.00015,
+    dynamic_risk_mode="h1",
+    h1_config=DEFAULT_H1_CONFIG,
+)
+
 PROFILES: dict[str, StrategyProfile] = {
     "v3.1": FROZEN_V31_PROFILE,
     "cta-wick-4h-v3.1": FROZEN_V31_PROFILE,
     "v3.2-cta-core": V32_CTA_CORE_PROFILE,
+    "v3.5-cta-core-h1": V35_CTA_CORE_H1_PROFILE,
 }
 
 ACTIVE_PAPER_PROFILE = "v3.2-cta-core"
