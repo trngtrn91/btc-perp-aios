@@ -240,7 +240,7 @@ class TestAdvisorDropbox(unittest.TestCase):
                 )
                 self.assertEqual(bot_client.sent, [])
 
-                # Authorized /grade command -> sends Manual Execution Card DM
+                # Authorized /grade command -> sends Manual Execution Card DM + auto-book OPENED DM
                 svc.handle_update(
                     {
                         "update_id": 2,
@@ -252,10 +252,11 @@ class TestAdvisorDropbox(unittest.TestCase):
                         },
                     }
                 )
-                self.assertEqual(len(bot_client.sent), 1)
+                self.assertEqual(len(bot_client.sent), 2)
                 self.assertIn("PASS | MANUAL EXECUTION CARD", bot_client.sent[0][1])
+                self.assertIn("OPEN BOOK | OPENED [ADVISOR]", bot_client.sent[1][1])
 
-                # Authorized X link -> saves intel item and replies with confirmation
+                # Authorized X link -> saves intel item (no trade setup cue -> intel only)
                 svc.handle_update(
                     {
                         "update_id": 3,
@@ -267,8 +268,8 @@ class TestAdvisorDropbox(unittest.TestCase):
                         },
                     }
                 )
-                self.assertEqual(len(bot_client.sent), 2)
-                self.assertIn("INTEL SAVED", bot_client.sent[1][1])
+                self.assertEqual(len(bot_client.sent), 3)
+                self.assertIn("INTEL SAVED", bot_client.sent[2][1])
                 self.assertEqual(db.get_kv("bot_last_update_id"), 3)
             finally:
                 db.close()
@@ -405,9 +406,11 @@ class TestAdvisorDropbox(unittest.TestCase):
                 self.assertEqual(len(cards), 1)
                 self.assertEqual(cards[0]["delivered_to_telegram"], 1)
 
-                self.assertEqual(len(bot_client.sent), 2)
+                self.assertEqual(len(bot_client.sent), 3)
                 self.assertIn("INTEL SAVED", bot_client.sent[0][1])
                 self.assertIn("PASS | MANUAL EXECUTION CARD", bot_client.sent[1][1])
+                self.assertIn("OPEN BOOK | OPENED [ADVISOR]", bot_client.sent[2][1])
+                self.assertEqual(len(db.list_open_paper_positions()), 1)
             finally:
                 db.close()
 

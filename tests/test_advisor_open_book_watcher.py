@@ -1,0 +1,491 @@
+from __future__ import annotations
+
+import hashlib
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from unittest.mock import patch
+
+from engine.storage.db import StateDB
+
+from advisor.models import ManualExecutionCard, ParsedSignal, PyramidLeg
+from advisor.open_book_watcher import OpenBookWatcher
+from advisor.storage import AdvisorDB, OPEN_BOOK_WATCHER_KV_KEY, ReadOnlyCoreReader
+
+
+class _FakeNotifier:
+    def __init__(self, *, fail_on_substring: str | None = None) -> None:
+        self.sent: list[tuple[str, str]] = []
+        self.fail_on_substring = fail_on_substring
+        self.fail_once = False
+
+    def send_message(self, chat_id: str, text: str) -> str:
+        if self.fail_on_substring and self.fail_on_substring in text:
+            if not self.fail_once:
+                self.fail_once = True
+                raise RuntimeError("Simulated Telegram 429")
+        self.sent.append((str(chat_id), text))
+        return f"msg-{len(self.sent)}"
+
+
+def _seed_advisor_card(
+    db: AdvisorDB,
+    *,
+    card_id: str,
+    symbol: str = "SOLUSDT",
+    direction: str = "LONG",
+    entry_ref: float = 200.0,
+    initial_stop: float = 190.0,
+    leverage: float = 10.0,
+    msg_id: str = "m-1",
+) -> datetime:
+    now = datetime(2026, 12, 4, 12, 0, tzinfo=timezone.utc)
+    sig = ParsedSignal(
+        is_trade_signal=True,
+        raw_ticker=symbol,
+        symbol=symbol,
+        direction=direction,
+        entry_low=entry_ref,
+        entry_high=entry_ref,
+        stop_loss=initial_stop,
+        leverage=leverage,
+        confidence=0.9,
+    )
+    sig_id, _ = db.record_signal(
+        source_type="DROPBOX",
+        source_chat_id="123456",
+        source_message_id=msg_id,
+        raw_text=f"{symbol} {direction}",
+        parsed_signal=sig,
+        grade="PASS",
+        reject_reasons=[],
+        market_snapshot={"mark_price": entry_ref},
+        created_at_utc=now,
+        expires_at_utc=now + timedelta(hours=24),
+    )
+    full_notional = 2000.0
+    legs = (
+        PyramidLeg(1, 50, entry_ref, 1000.0 / entry_ref, 1000.0, 1000.0 / leverage),
+        PyramidLeg(2, 30, entry_ref * 1.02, 600.0 / (entry_ref * 1.02), 600.0, 600.0 / leverage),
+        PyramidLeg(3, 20, entry_ref * 1.04, 400.0 / (entry_ref * 1.04), 400.0, 400.0 / leverage),
+    )
+    card = ManualExecutionCard(
+        card_id=card_id,
+        symbol=symbol,
+        tier="CORE",
+        direction=direction,  # type: ignore[arg-type]
+        entry_low=entry_ref,
+        entry_high=entry_ref,
+        entry_ref=entry_ref,
+        initial_stop=initial_stop,
+        sl_distance_pct=5.0,
+        atr14_pct=1.67,
+        suggested_leverage=leverage,
+        est_liq_price=182.0 if direction == "LONG" else 218.0,
+        equity_snapshot_usdt=10000.0,
+        risk_pct_applied=1.0,
+        macro_size_mult=1.0,
+        funding_size_mult=1.0,
+        risk_usdt=100.0,
+        full_notional_usdt=full_notional,
+        full_qty=full_notional / entry_ref,
+        leg1_notional_usdt=1000.0,
+        leg1_qty=1000.0 / entry_ref,
+        leg1_margin_usdt=1000.0 / leverage,
+        pyramid_legs=legs,
+        warnings=(),
+        gate_summary="PASS",
+        source_label="Drop-Box",
+        signal_tp_ref=None,
+        created_at_utc=now,
+        expires_at_utc=now + timedelta(hours=24),
+    )
+    db.record_manual_card(card, sig_id, "MANUAL CARD")
+    return now
+
+
+def _core_state_payload(
+    *,
+    open_positions: dict[str, dict[str, object]] | None = None,
+    closed_trades: list[dict[str, object]] | None = None,
+) -> dict[str, object]:
+    return {
+        "strategy_version": "v3.2-cta-core",
+        "mode": "PAPER",
+        "initial_equity_usdt": 10000.0,
+        "equity_usdt": 10000.0,
+        "week_counts": {},
+        "open_positions": open_positions or {},
+        "closed_count": len(closed_trades or []),
+        "closed_trades": closed_trades or [],
+        "last_bar_ms_by_symbol": {},
+        "version_identity": {},
+    }
+
+
+def _core_pos(
+    *,
+    symbol: str = "BTCUSDT",
+    sleeve: str = "CTA",
+    direction: str = "LONG",
+    opened_at_ms: int = 1733300000000,
+    entry: float = 95000.0,
+    trail_stop: float = 92150.0,
+    legs_filled: int = 1,
+    notional: float = 1500.0,
+    margin: float = 150.0,
+) -> dict[str, object]:
+    return {
+        "symbol": symbol,
+        "sleeve": sleeve,
+        "tier": "CORE",
+        "direction": direction,
+        "leverage": 10.0,
+        "margin_allocated_usdt": margin,
+        "est_liq_price": 86000.0,
+        "opened_at_ms": opened_at_ms,
+        "entry": entry,
+        "qty": notional / entry,
+        "notional": notional,
+        "risk_usdt": 100.0,
+        "trail_stop": trail_stop,
+        "extreme": entry,
+        "legs_filled": legs_filled,
+        "pending_legs": [],
+    }
+
+
+def _core_trade(
+    *,
+    trade_id: str,
+    symbol: str = "BTCUSDT",
+    sleeve: str = "CTA",
+    direction: str = "LONG",
+    opened_at_ms: int = 1733300000000,
+    closed_at_ms: int = 1733320000000,
+    entry: float = 95000.0,
+    exit_px: float = 98400.0,
+    legs_filled: int = 2,
+    net_pnl: float = 214.50,
+    net_r: float = 2.15,
+    exit_reason: str = "TRAIL_STOP",
+) -> dict[str, object]:
+    return {
+        "trade_id": trade_id,
+        "sleeve": sleeve,
+        "symbol": symbol,
+        "direction": direction,
+        "leverage": 10.0,
+        "legs_filled": legs_filled,
+        "opened_at_ms": opened_at_ms,
+        "closed_at_ms": closed_at_ms,
+        "entry": entry,
+        "exit": exit_px,
+        "net_pnl": net_pnl,
+        "net_r": net_r,
+        "fees": 2.0,
+        "funding": 0.0,
+        "equity_after": 10214.5,
+        "exit_reason": exit_reason,
+    }
+
+
+class TestAdvisorOpenBookWatcher(unittest.TestCase):
+    def test_first_boot_baseline_is_silent_and_idempotent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_path = root / "state.sqlite"
+            sdb = StateDB(state_path)
+            sdb.save_paper_state(
+                _core_state_payload(
+                    open_positions={"BTCUSDT:CTA": _core_pos()},
+                    closed_trades=[_core_trade(trade_id="t-old-1", opened_at_ms=1733000000000)],
+                )
+            )
+            sdb.close()
+
+            db = AdvisorDB(root / "advisor.sqlite")
+            try:
+                _seed_advisor_card(db, card_id="card-sol-1", msg_id="m-base")
+                p_old = db.approve_card_to_paper("card-sol-1")
+                _seed_advisor_card(db, card_id="card-sol-2", symbol="ETHUSDT", msg_id="m-base-2")
+                p_closed = db.approve_card_to_paper("card-sol-2")
+                db.close_paper_position(p_closed["position_id"], exit_price=210.0)
+
+                bot = _FakeNotifier()
+                watcher = OpenBookWatcher(
+                    db=db,
+                    core_reader=ReadOnlyCoreReader(state_path),
+                    bot_client=bot,
+                    allowed_user_id="123456",
+                )
+                events = watcher.poll_once()
+                self.assertEqual(events, [])
+                self.assertEqual(bot.sent, [])
+                state = db.get_kv(OPEN_BOOK_WATCHER_KV_KEY)
+                self.assertTrue(state["initialized"])
+                self.assertIn("BTCUSDT:CTA:1733300000000", state["core_open"])
+                self.assertIn(p_old["position_id"], state["advisor_open"])
+            finally:
+                db.close()
+
+    def test_core_open_leg_add_close_and_reopen_between_polls(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_path = root / "state.sqlite"
+            sdb = StateDB(state_path)
+            sdb.save_paper_state(_core_state_payload())
+            sdb.close()
+
+            db = AdvisorDB(root / "advisor.sqlite")
+            try:
+                bot = _FakeNotifier()
+                watcher = OpenBookWatcher(
+                    db=db,
+                    core_reader=ReadOnlyCoreReader(state_path),
+                    bot_client=bot,
+                    allowed_user_id="123456",
+                )
+                # Baseline empty
+                self.assertEqual(watcher.poll_once(), [])
+                self.assertEqual(bot.sent, [])
+
+                # 1) Core OPENED
+                sdb = StateDB(state_path)
+                sdb.save_paper_state(
+                    _core_state_payload(
+                        open_positions={"BTCUSDT:CTA": _core_pos(opened_at_ms=1000, legs_filled=1)}
+                    )
+                )
+                sdb.close()
+                ev1 = watcher.poll_once()
+                self.assertEqual(len(ev1), 1)
+                self.assertIn("OPEN BOOK | OPENED [CORE/CTA]", bot.sent[0][1])
+                self.assertIn("BTCUSDT LONG | 10x ISOLATED | LEG 1/3", bot.sent[0][1])
+
+                # 2) Idempotent re-poll -> 0 DMs
+                self.assertEqual(watcher.poll_once(), [])
+                self.assertEqual(len(bot.sent), 1)
+
+                # 3) Core LEG 2/3 ADDED
+                sdb = StateDB(state_path)
+                sdb.save_paper_state(
+                    _core_state_payload(
+                        open_positions={
+                            "BTCUSDT:CTA": _core_pos(
+                                opened_at_ms=1000, entry=95500.0, legs_filled=2, notional=2400.0, margin=240.0
+                            )
+                        }
+                    )
+                )
+                sdb.close()
+                ev2 = watcher.poll_once()
+                self.assertEqual(len(ev2), 1)
+                self.assertIn("OPEN BOOK | LEG 2/3 ADDED [CORE/CTA]", bot.sent[1][1])
+
+                # 4) Close + immediate reopen on same (symbol, sleeve) with new opened_at_ms
+                sdb = StateDB(state_path)
+                sdb.save_paper_state(
+                    _core_state_payload(
+                        open_positions={"BTCUSDT:CTA": _core_pos(opened_at_ms=2000, entry=99000.0, legs_filled=1)},
+                        closed_trades=[
+                            _core_trade(
+                                trade_id="t-1000",
+                                opened_at_ms=1000,
+                                closed_at_ms=1500,
+                                entry=95500.0,
+                                exit_px=98400.0,
+                                legs_filled=2,
+                                net_pnl=214.50,
+                                net_r=2.15,
+                                exit_reason="TRAIL_STOP",
+                            )
+                        ],
+                    )
+                )
+                sdb.close()
+                ev3 = watcher.poll_once()
+                self.assertEqual(len(ev3), 2)
+                joined = "\n---\n".join(msg for _, msg in bot.sent[2:])
+                self.assertIn("OPEN BOOK | CLOSED [CORE/CTA] | TRAIL_STOP", joined)
+                self.assertIn("+$214.50 (+2.15R)", joined)
+                self.assertIn("OPEN BOOK | OPENED [CORE/CTA]", joined)
+
+                # 5) Close without matching paper_trades row -> fallback EXIT_RECORD_PENDING
+                sdb = StateDB(state_path)
+                sdb.save_paper_state(
+                    _core_state_payload(
+                        open_positions={},
+                        closed_trades=[
+                            _core_trade(
+                                trade_id="t-1000",
+                                opened_at_ms=1000,
+                                closed_at_ms=1500,
+                            )
+                        ],
+                    )
+                )
+                sdb.close()
+                ev4 = watcher.poll_once()
+                self.assertEqual(len(ev4), 1)
+                self.assertIn("OPEN BOOK | CLOSED [CORE/CTA] | EXIT_RECORD_PENDING", bot.sent[-1][1])
+            finally:
+                db.close()
+
+    def test_advisor_open_legs_close_and_record_notified_suppression(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_path = root / "state.sqlite"
+            db = AdvisorDB(root / "advisor.sqlite")
+            try:
+                bot = _FakeNotifier()
+                watcher = OpenBookWatcher(
+                    db=db,
+                    core_reader=ReadOnlyCoreReader(state_path),
+                    bot_client=bot,
+                    allowed_user_id="123456",
+                )
+                # Before init, record_notified_advisor_open must be a no-op
+                db.record_notified_advisor_open({"position_id": "pos-noop"})
+                self.assertIsNone(db.get_kv(OPEN_BOOK_WATCHER_KV_KEY))
+
+                # Initialize baseline
+                watcher.poll_once()
+                self.assertEqual(bot.sent, [])
+
+                # Card 1: opened via normal path -> watcher emits OPENED, LEG 2/3, LEG 3/3, CLOSED_MANUAL
+                now = _seed_advisor_card(db, card_id="card-sol-1", symbol="SOLUSDT", msg_id="m-1")
+                p1 = db.approve_card_to_paper("card-sol-1", fill_price=200.0, opened_at_utc=now)
+                watcher.poll_once(now_utc=now + timedelta(seconds=10))
+                self.assertIn("OPEN BOOK | OPENED [ADVISOR]", bot.sent[-1][1])
+                self.assertIn("Card: card-sol-1", bot.sent[-1][1])
+
+                db.add_pyramid_leg(p1["position_id"], fill_price=204.0)
+                watcher.poll_once(now_utc=now + timedelta(seconds=20))
+                self.assertIn("OPEN BOOK | LEG 2/3 ADDED [ADVISOR]", bot.sent[-1][1])
+
+                db.add_pyramid_leg(p1["position_id"], fill_price=208.0)
+                watcher.poll_once(now_utc=now + timedelta(seconds=30))
+                self.assertIn("OPEN BOOK | LEG 3/3 ADDED [ADVISOR]", bot.sent[-1][1])
+
+                db.close_paper_position(p1["position_id"], exit_price=220.0, closed_at_utc=now + timedelta(hours=1))
+                watcher.poll_once(now_utc=now + timedelta(hours=1, seconds=5))
+                self.assertIn("OPEN BOOK | CLOSED [ADVISOR] | CLOSED_MANUAL", bot.sent[-1][1])
+
+                # Card 2: pre-recorded via record_notified_advisor_open -> watcher skips OPENED, still sends LEG 2/3
+                _seed_advisor_card(db, card_id="card-eth-2", symbol="ETHUSDT", msg_id="m-2")
+                p2 = db.approve_card_to_paper("card-eth-2", fill_price=200.0, opened_at_utc=now)
+                db.record_notified_advisor_open(p2, now_utc=now)
+                sent_before = len(bot.sent)
+                self.assertEqual(watcher.poll_once(now_utc=now + timedelta(hours=1, seconds=10)), [])
+                self.assertEqual(len(bot.sent), sent_before)
+
+                db.add_pyramid_leg(p2["position_id"], fill_price=204.0)
+                watcher.poll_once(now_utc=now + timedelta(hours=1, seconds=20))
+                self.assertEqual(len(bot.sent), sent_before + 1)
+                self.assertIn("OPEN BOOK | LEG 2/3 ADDED [ADVISOR]", bot.sent[-1][1])
+            finally:
+                db.close()
+
+    def test_per_event_commit_retries_failed_delivery_and_unhealthy_core_skips_diff(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_path = root / "state.sqlite"
+            sdb = StateDB(state_path)
+            sdb.save_paper_state(_core_state_payload())
+            sdb.close()
+
+            db = AdvisorDB(root / "advisor.sqlite")
+            try:
+                bot = _FakeNotifier(fail_on_substring="ETHUSDT")
+                watcher = OpenBookWatcher(
+                    db=db,
+                    core_reader=ReadOnlyCoreReader(state_path),
+                    bot_client=bot,
+                    allowed_user_id="123456",
+                )
+                watcher.poll_once()
+
+                # Open two Advisor positions; first succeeds, second fails once on send_message
+                now = _seed_advisor_card(db, card_id="card-btc-1", symbol="BTCUSDT", msg_id="m-r1")
+                _seed_advisor_card(db, card_id="card-eth-2", symbol="ETHUSDT", msg_id="m-r2")
+                db.approve_card_to_paper("card-btc-1", fill_price=200.0, opened_at_utc=now)
+                db.approve_card_to_paper("card-eth-2", fill_price=200.0, opened_at_utc=now + timedelta(seconds=1))
+
+                with self.assertRaises(RuntimeError):
+                    watcher.poll_once(now_utc=now + timedelta(seconds=10))
+                self.assertEqual(len(bot.sent), 1)
+                self.assertIn("BTCUSDT", bot.sent[0][1])
+
+                # Next poll retries ETHUSDT only, does NOT duplicate BTCUSDT
+                watcher.poll_once(now_utc=now + timedelta(seconds=20))
+                self.assertEqual(len(bot.sent), 2)
+                self.assertIn("ETHUSDT", bot.sent[1][1])
+
+                # Verify Core open position + unhealthy state.sqlite read skips Core diffing
+                sdb = StateDB(state_path)
+                sdb.save_paper_state(_core_state_payload(open_positions={"BTCUSDT:CTA": _core_pos()}))
+                sdb.close()
+                watcher.poll_once()
+                self.assertEqual(len(bot.sent), 3)
+
+                before_hash = hashlib.sha256(state_path.read_bytes()).hexdigest()
+                reader = ReadOnlyCoreReader(state_path)
+                _ = reader.load_open_book_state()
+                self.assertEqual(hashlib.sha256(state_path.read_bytes()).hexdigest(), before_hash)
+
+                with patch.object(
+                    reader,
+                    "load_open_book_state",
+                    return_value={"healthy": False, "open_positions": [], "recent_trades": []},
+                ):
+                    watcher.core_reader = reader
+                    watcher.poll_once()
+                # Must not emit false CLOSED alert for BTCUSDT:CTA
+                self.assertEqual(len(bot.sent), 3)
+
+                # Real corrupt state.sqlite file -> load_open_book_state returns healthy=False & skips Core diff
+                corrupt_path = root / "corrupt_state.sqlite"
+                corrupt_path.write_text("not a sqlite db", encoding="utf-8")
+                corrupt_reader = ReadOnlyCoreReader(corrupt_path)
+                corrupt_snap = corrupt_reader.load_open_book_state()
+                self.assertFalse(corrupt_snap["healthy"])
+                watcher.core_reader = corrupt_reader
+                watcher.poll_once()
+                self.assertEqual(len(bot.sent), 3)
+            finally:
+                db.close()
+
+    def test_advisor_opened_grace_window_prevents_auto_book_race(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = AdvisorDB(root / "advisor.sqlite")
+            try:
+                bot = _FakeNotifier()
+                watcher = OpenBookWatcher(
+                    db=db,
+                    core_reader=ReadOnlyCoreReader(root / "state.sqlite"),
+                    bot_client=bot,
+                    allowed_user_id="123456",
+                )
+                t0 = datetime(2026, 12, 4, 12, 0, 0, tzinfo=timezone.utc)
+                watcher.poll_once(now_utc=t0)
+
+                _seed_advisor_card(db, card_id="card-grace-1", symbol="LINKUSDT", msg_id="m-grace")
+                db.approve_card_to_paper("card-grace-1", fill_price=200.0, opened_at_utc=t0)
+
+                # Within 5s grace window (t0 + 2s) -> deferred, 0 alerts
+                self.assertEqual(watcher.poll_once(now_utc=t0 + timedelta(seconds=2)), [])
+                self.assertEqual(bot.sent, [])
+
+                # Past 5s grace window (t0 + 6s) without record_notified_advisor_open -> emits OPENED
+                events = watcher.poll_once(now_utc=t0 + timedelta(seconds=6))
+                self.assertEqual(len(events), 1)
+                self.assertIn("OPEN BOOK | OPENED [ADVISOR]", bot.sent[0][1])
+            finally:
+                db.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import sqlite3
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -256,3 +257,35 @@ class TestAdvisorPaperPositions(unittest.TestCase):
 
             self.assertEqual(hashlib.sha256(core_db_path.read_bytes()).hexdigest(), before_db)
             self.assertEqual(hashlib.sha256(paper_json.read_bytes()).hexdigest(), before_json)
+
+    def test_approve_card_blocks_duplicate_open_symbol_and_allows_after_close(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = AdvisorDB(Path(tmp) / "advisor.sqlite")
+            try:
+                now = _seed_card(db, card_id="card-btc-1", symbol="BTCUSDT", msg_id="m-dup-1")
+                _seed_card(db, card_id="card-btc-2", symbol="BTCUSDT", msg_id="m-dup-2")
+
+                pos1 = db.approve_card_to_paper("card-btc-1", fill_price=60000.0, opened_at_utc=now)
+                with self.assertRaises(ValueError):
+                    db.approve_card_to_paper("card-btc-2", fill_price=60100.0, opened_at_utc=now)
+
+                db.close_paper_position(pos1["position_id"], exit_price=61000.0, closed_at_utc=now)
+                pos2 = db.approve_card_to_paper("card-btc-2", fill_price=61100.0, opened_at_utc=now)
+                self.assertEqual(pos2["card_id"], "card-btc-2")
+                self.assertEqual(pos2["status"], "OPEN")
+
+                # Partial unique index also enforces open-symbol uniqueness at SQLite level
+                with self.assertRaises(sqlite3.IntegrityError):
+                    db.conn.execute(
+                        """
+                        INSERT INTO advisor_paper_positions (
+                            position_id, card_id, signal_id, symbol, direction, status,
+                            entry_price, initial_stop, trail_stop, est_liq_price, leverage,
+                            legs_filled, pyramid_legs_json, qty, notional_usdt,
+                            margin_allocated_usdt, risk_usdt, fees_paid_usdt, opened_at_utc
+                        ) VALUES ('pos-raw-dup', 'card-raw-dup', NULL, 'BTCUSDT', 'LONG', 'OPEN',
+                                  61100, 58000, 58000, 55000, 10, 1, '[]', 0.01, 611, 61.1, 100, 0.3, '2026-12-02T12:00:00+00:00')
+                        """
+                    )
+            finally:
+                db.close()

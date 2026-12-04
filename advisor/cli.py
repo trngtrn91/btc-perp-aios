@@ -13,6 +13,7 @@ from advisor.ingestors.telegram_bot import DropBoxBotService, TelegramBotClient
 from advisor.ingestors.telethon_listener import TelethonSignalProcessor, run_telethon_listener
 from advisor.llm_client import GeminiRESTClient
 from advisor.market_context import MarketContextProvider
+from advisor.open_book_watcher import OpenBookWatcher, open_book_watcher_loop
 from advisor.scheduler import brief_scheduler_loop, run_brief_once
 from advisor.storage import AdvisorDB, ReadOnlyCoreReader
 
@@ -53,6 +54,7 @@ def cmd_grade(args: argparse.Namespace, config: AdvisorConfig) -> int:
         if norm_sym and parsed.is_trade_signal:
             market = provider.get_symbol_context(norm_sym, now_utc=now)
         core_state = core_reader.load_snapshot()
+        advisor_open = db.list_open_paper_positions()
         macro_eval = provider.get_macro_evaluation(
             now_utc=now, sentinel_override=core_state.macro_sentinel_override
         )
@@ -63,6 +65,7 @@ def cmd_grade(args: argparse.Namespace, config: AdvisorConfig) -> int:
             macro_eval=macro_eval,
             source_label="CLI",
             now_utc=now,
+            advisor_open_positions=advisor_open,
         )
         sig_id, _ = db.record_signal(
             source_type="CLI",
@@ -189,6 +192,12 @@ async def _run_daemon_async(config: AdvisorConfig) -> None:
             llm_client=llm_client,
             brief_runner=lambda: brief_builder.build().rendered_text,
         )
+        watcher = OpenBookWatcher(
+            db=db,
+            core_reader=core_reader,
+            bot_client=bot_client,
+            allowed_user_id=config.allowed_user_id,
+        )
         tasks = [
             asyncio.to_thread(svc.run_forever),
             brief_scheduler_loop(
@@ -197,6 +206,10 @@ async def _run_daemon_async(config: AdvisorConfig) -> None:
                 bot_client,
                 allowed_user_id=config.allowed_user_id,
                 brief_time_ict=config.brief_time_ict,
+            ),
+            open_book_watcher_loop(
+                watcher,
+                poll_interval_sec=float(config.open_book_poll_sec),
             ),
         ]
         if config.telethon_api_id and config.telethon_api_hash and config.watch_chat_ids:
@@ -215,7 +228,10 @@ async def _run_daemon_async(config: AdvisorConfig) -> None:
 
 
 def cmd_daemon(config: AdvisorConfig) -> int:
-    print("[advisor.daemon] Starting Advisor Sidecar daemon (Bot + 19:15 ICT Brief)...", flush=True)
+    print(
+        "[advisor.daemon] Starting Advisor Sidecar daemon (Bot + Open Book Watcher + 19:15 ICT Brief)...",
+        flush=True,
+    )
     asyncio.run(_run_daemon_async(config))
     return 0
 
@@ -236,7 +252,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_brief.add_argument("--send", action="store_true", help="Send brief via @BotFather DM")
     p_brief.add_argument("--force", action="store_true", help="Force send even if SENT today")
 
-    sub.add_parser("daemon", help="Run Drop-Box Bot + 19:15 ICT Brief scheduler + Telethon listener")
+    sub.add_parser(
+        "daemon",
+        help="Run Drop-Box Bot + Open Book Watcher + 19:15 ICT Brief scheduler + Telethon listener",
+    )
     return parser
 
 

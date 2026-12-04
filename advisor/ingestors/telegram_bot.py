@@ -21,7 +21,8 @@ from advisor.ingestors.dropbox_parser import (
 from advisor.ingestors.signal_extractor import extract_trade_signal, passes_signal_prefilter
 from advisor.llm_client import LLMClient, LLMQuotaExceededError
 from advisor.market_context import MarketContextProvider
-from advisor.models import IntelItem
+from advisor.models import IntelItem, ManualExecutionCard
+from advisor.open_book_watcher import format_open_book_opened
 from advisor.storage import AdvisorDB, ReadOnlyCoreReader
 
 
@@ -158,7 +159,61 @@ class DropBoxBotService:
         chat_id = str((msg.get("chat") or {}).get("id", "")).strip()
         return from_id == allowed and chat_id == allowed
 
-    def _grade_and_format(self, raw_text: str, msg_id: str, chat_id: str, now: datetime) -> str:
+    def _auto_book_and_notify(
+        self,
+        *,
+        card: ManualExecutionCard,
+        live_price: float | None,
+        chat_id: str,
+        now: datetime,
+    ) -> None:
+        fill_price = (
+            float(live_price) if (live_price is not None and float(live_price) > 0.0) else card.entry_ref
+        )
+        try:
+            position = self.db.approve_card_to_paper(
+                card.card_id,
+                fill_price=fill_price,
+                opened_at_utc=now,
+            )
+        except ValueError as exc:
+            self.bot_client.send_message(
+                chat_id,
+                f"AUTO-BOOK SKIPPED | {card.symbol} ({card.card_id}): {exc}",
+            )
+            return
+
+        try:
+            self.bot_client.send_message(
+                chat_id,
+                format_open_book_opened("ADVISOR", position),
+            )
+            self.db.record_notified_advisor_open(position, now_utc=now)
+        except Exception as exc:
+            print(f"[advisor.bot] open-book notify error (watcher will retry): {exc}", flush=True)
+
+    def _dispatch_graded_outcome(
+        self,
+        *,
+        rendered_text: str,
+        card: ManualExecutionCard | None,
+        live_price: float | None,
+        chat_id: str,
+        now: datetime,
+    ) -> None:
+        dm_msg_id = self.bot_client.send_message(chat_id, rendered_text)
+        if card is not None:
+            self.db.mark_card_delivered(card.card_id, dm_msg_id, now)
+            self._auto_book_and_notify(
+                card=card,
+                live_price=live_price,
+                chat_id=chat_id,
+                now=now,
+            )
+
+    def _grade_and_format(
+        self, raw_text: str, msg_id: str, chat_id: str, now: datetime
+    ) -> tuple[str, ManualExecutionCard | None, float | None]:
         parsed = extract_trade_signal(raw_text, llm_client=self.llm_client)
         norm_sym = normalize_symbol(parsed.symbol or parsed.raw_ticker)
         market = None
@@ -169,6 +224,7 @@ class DropBoxBotService:
                 market = None
 
         core_state = self.core_reader.load_snapshot()
+        advisor_open = self.db.list_open_paper_positions()
         macro_eval = self.market_provider.get_macro_evaluation(
             now_utc=now, sentinel_override=core_state.macro_sentinel_override
         )
@@ -179,6 +235,7 @@ class DropBoxBotService:
             macro_eval=macro_eval,
             source_label=f"Drop-Box ({msg_id})",
             now_utc=now,
+            advisor_open_positions=advisor_open,
         )
         sig_id, _ = self.db.record_signal(
             source_type="DROPBOX",
@@ -193,11 +250,12 @@ class DropBoxBotService:
             created_at_utc=now,
             expires_at_utc=now + timedelta(hours=SIGNAL_TTL_HOURS),
         )
+        live_px = market.live_price if market is not None else None
         if evaluation.grade == "PASS" and evaluation.card is not None:
             rendered = format_manual_card(evaluation.card)
             self.db.record_manual_card(evaluation.card, sig_id, rendered)
-            return rendered
-        return format_reject_summary(evaluation)
+            return rendered, evaluation.card, live_px
+        return format_reject_summary(evaluation), None, live_px
 
     def _auto_grade_intel_item(
         self,
@@ -206,7 +264,7 @@ class DropBoxBotService:
         sig_msg_id: str,
         chat_id: str,
         now: datetime,
-    ) -> tuple[str | None, str | None, str | None]:
+    ) -> tuple[str | None, ManualExecutionCard | None, float | None, str | None]:
         """Extract and grade an actionable trade setup from a distilled Drop-Box IntelItem."""
         candidate_text = build_intel_signal_text(item)
         try:
@@ -217,10 +275,10 @@ class DropBoxBotService:
                 reraise_quota_error=True,
             )
         except LLMQuotaExceededError:
-            return None, None, "Note: Auto-grade skipped (daily LLM cap reached)."
+            return None, None, None, "Note: Auto-grade skipped (daily LLM cap reached)."
 
         if not parsed.is_trade_signal or parsed.confidence < 0.65:
-            return None, None, None
+            return None, None, None, None
 
         norm_sym = normalize_symbol(parsed.symbol or parsed.raw_ticker)
         market = None
@@ -231,6 +289,7 @@ class DropBoxBotService:
                 market = None
 
         core_state = self.core_reader.load_snapshot()
+        advisor_open = self.db.list_open_paper_positions()
         macro_eval = self.market_provider.get_macro_evaluation(
             now_utc=now, sentinel_override=core_state.macro_sentinel_override
         )
@@ -241,9 +300,10 @@ class DropBoxBotService:
             macro_eval=macro_eval,
             source_label=f"Drop-Box {item.source_type} ({item.source_url})",
             now_utc=now,
+            advisor_open_positions=advisor_open,
         )
         if evaluation.grade == "IGNORED":
-            return None, None, None
+            return None, None, None, None
 
         sig_id, _ = self.db.record_signal(
             source_type="DROPBOX",
@@ -258,11 +318,12 @@ class DropBoxBotService:
             created_at_utc=now,
             expires_at_utc=now + timedelta(hours=SIGNAL_TTL_HOURS),
         )
+        live_px = market.live_price if market is not None else None
         if evaluation.grade == "PASS" and evaluation.card is not None:
             rendered = format_manual_card(evaluation.card)
-            card_id = self.db.record_manual_card(evaluation.card, sig_id, rendered)
-            return rendered, card_id, None
-        return format_reject_summary(evaluation), None, None
+            self.db.record_manual_card(evaluation.card, sig_id, rendered)
+            return rendered, evaluation.card, live_px, None
+        return format_reject_summary(evaluation), None, live_px, None
 
     def handle_update(self, update: dict[str, Any], *, now_utc: datetime | None = None) -> None:
         now = (now_utc or datetime.now(tz=timezone.utc)).astimezone(timezone.utc)
@@ -317,8 +378,14 @@ class DropBoxBotService:
             if not body:
                 self.bot_client.send_message(chat_id, "Usage: /grade <signal text>")
                 return
-            reply = self._grade_and_format(body, msg_id, chat_id, now)
-            self.bot_client.send_message(chat_id, reply)
+            reply, card, live_px = self._grade_and_format(body, msg_id, chat_id, now)
+            self._dispatch_graded_outcome(
+                rendered_text=reply,
+                card=card,
+                live_price=live_px,
+                chat_id=chat_id,
+                now=now,
+            )
             return
 
         urls = extract_urls(text)
@@ -347,7 +414,7 @@ class DropBoxBotService:
                         created_at_utc=item.created_at_utc,
                         expires_at_utc=item.expires_at_utc,
                     )
-                    followup_text, card_id, quota_note = self._auto_grade_intel_item(
+                    followup_text, card, live_px, quota_note = self._auto_grade_intel_item(
                         item,
                         sig_msg_id=f"{msg_id}:url:{idx}",
                         chat_id=chat_id,
@@ -364,16 +431,26 @@ class DropBoxBotService:
                         receipt_lines.append(quota_note)
                     self.bot_client.send_message(chat_id, "\n".join(receipt_lines))
                     if followup_text:
-                        dm_msg_id = self.bot_client.send_message(chat_id, followup_text)
-                        if card_id is not None:
-                            self.db.mark_card_delivered(card_id, dm_msg_id, now)
+                        self._dispatch_graded_outcome(
+                            rendered_text=followup_text,
+                            card=card,
+                            live_price=live_px,
+                            chat_id=chat_id,
+                            now=now,
+                        )
                 except Exception as exc:
                     self.bot_client.send_message(chat_id, f"DROPBOX_ERROR ({url}): {exc}")
             return
 
         if passes_signal_prefilter(text):
-            reply = self._grade_and_format(text, msg_id, chat_id, now)
-            self.bot_client.send_message(chat_id, reply)
+            reply, card, live_px = self._grade_and_format(text, msg_id, chat_id, now)
+            self._dispatch_graded_outcome(
+                rendered_text=reply,
+                card=card,
+                live_price=live_px,
+                chat_id=chat_id,
+                now=now,
+            )
             return
 
         self.bot_client.send_message(

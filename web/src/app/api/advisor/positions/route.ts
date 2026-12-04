@@ -65,6 +65,18 @@ export async function POST(request: Request) {
     }
 
     const symbol = String(card.symbol ?? "");
+    const existingOpenSym = db
+      .prepare(
+        `SELECT position_id FROM advisor_paper_positions WHERE symbol = ? AND status = 'OPEN' LIMIT 1`,
+      )
+      .get(symbol);
+    if (existingOpenSym) {
+      return NextResponse.json(
+        { error: `An open Advisor paper position already exists for ${symbol}` },
+        { status: 409 },
+      );
+    }
+
     const livePrices = await fetchLiveMarkPrices([symbol]);
     const liveMark = livePrices[symbol];
     const entryRef = Number(card.entry_ref ?? 0);
@@ -105,6 +117,19 @@ export async function POST(request: Request) {
         db.exec("ROLLBACK");
         return NextResponse.json(
           { error: "Signal card has already been approved into the paper book" },
+          { status: 409 },
+        );
+      }
+
+      const dupOpenSym = db
+        .prepare(
+          `SELECT position_id FROM advisor_paper_positions WHERE symbol = ? AND status = 'OPEN' LIMIT 1`,
+        )
+        .get(symbol);
+      if (dupOpenSym) {
+        db.exec("ROLLBACK");
+        return NextResponse.json(
+          { error: `An open Advisor paper position already exists for ${symbol}` },
           { status: 409 },
         );
       }
@@ -159,10 +184,10 @@ export async function POST(request: Request) {
   } catch (err) {
     const msg = err instanceof Error ? err.message : "Failed to approve card to paper book";
     if (msg.toLowerCase().includes("unique")) {
-      return NextResponse.json(
-        { error: "Signal card has already been approved into the paper book" },
-        { status: 409 },
-      );
+      const conflictMsg = msg.toLowerCase().includes("symbol")
+        ? "An open Advisor paper position already exists for this symbol"
+        : "Signal card has already been approved into the paper book";
+      return NextResponse.json({ error: conflictMsg }, { status: 409 });
     }
     console.error("[POST /api/advisor/positions] failed:", err);
     return NextResponse.json({ error: msg }, { status: 500 });

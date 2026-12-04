@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 import uuid
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -60,6 +61,7 @@ def grade_signal(
     macro_eval: dict[str, Any],
     source_label: str,
     now_utc: datetime | None = None,
+    advisor_open_positions: Sequence[Mapping[str, Any]] = (),
 ) -> GradeEvaluation:
     """
     Deterministically grade a parsed signal against frozen `v3.2-cta-core` rules
@@ -310,7 +312,13 @@ def grade_signal(
             )
         )
 
-    open_syms = {p.symbol for p in core_state.open_positions}
+    active_advisor = [
+        p
+        for p in advisor_open_positions
+        if str(p.get("status", "OPEN")).upper() == "OPEN"
+    ]
+    advisor_syms = {str(p.get("symbol", "")).upper() for p in active_advisor if p.get("symbol")}
+    open_syms = {p.symbol.upper() for p in core_state.open_positions} | advisor_syms
     if norm_sym in open_syms:
         rejects.append("DUPLICATE_OPEN_POSITION")
         gates.append(
@@ -318,7 +326,7 @@ def grade_signal(
                 gate_id="G7_DUP",
                 passed=False,
                 reason_code="DUPLICATE_OPEN_POSITION",
-                detail=f"{norm_sym} already open in core paper desk",
+                detail=f"{norm_sym} already open in Open Book",
             )
         )
 
@@ -327,6 +335,10 @@ def grade_signal(
         1
         for p in core_state.open_positions
         if p.sleeve == "CTA" and p.symbol in V32_CTA_CORE_PROFILE.core_symbols
+    ) + sum(
+        1
+        for p in active_advisor
+        if str(p.get("symbol", "")).upper() in V32_CTA_CORE_PROFILE.core_symbols
     )
     core_cap = (
         V32_CTA_CORE_PROFILE.max_concurrent + V32_CTA_CORE_PROFILE.priority_burst_slots
@@ -352,11 +364,13 @@ def grade_signal(
     risk_usdt = equity * (risk_pct_applied / 100.0)
 
     max_heat = V32_CTA_CORE_PROFILE.max_same_dir_heat_pct or 3.5
-    cur_dir_heat = (
-        (sum(p.risk_usdt for p in core_state.open_positions if p.direction == direction) / equity) * 100.0
-        if equity > 0
-        else 0.0
+    core_dir_risk = sum(p.risk_usdt for p in core_state.open_positions if p.direction == direction)
+    advisor_dir_risk = sum(
+        float(p.get("risk_usdt", 0.0) or 0.0)
+        for p in active_advisor
+        if str(p.get("direction", "")).upper() == direction
     )
+    cur_dir_heat = ((core_dir_risk + advisor_dir_risk) / equity) * 100.0 if equity > 0 else 0.0
     cand_heat = (risk_usdt / equity) * 100.0 if equity > 0 else 0.0
     if (cur_dir_heat + cand_heat) > max_heat + 1e-9:
         rejects.append("SAME_DIR_HEAT_CAP_EXCEEDED")
