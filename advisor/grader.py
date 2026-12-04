@@ -318,7 +318,7 @@ def grade_signal(
         if str(p.get("status", "OPEN")).upper() == "OPEN"
     ]
     advisor_syms = {str(p.get("symbol", "")).upper() for p in active_advisor if p.get("symbol")}
-    open_syms = {p.symbol for p in core_state.open_positions} | advisor_syms
+    open_syms = {p.symbol.upper() for p in core_state.open_positions} | advisor_syms
     if norm_sym in open_syms:
         rejects.append("DUPLICATE_OPEN_POSITION")
         gates.append(

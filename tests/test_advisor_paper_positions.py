@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import sqlite3
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -272,5 +273,19 @@ class TestAdvisorPaperPositions(unittest.TestCase):
                 pos2 = db.approve_card_to_paper("card-btc-2", fill_price=61100.0, opened_at_utc=now)
                 self.assertEqual(pos2["card_id"], "card-btc-2")
                 self.assertEqual(pos2["status"], "OPEN")
+
+                # Partial unique index also enforces open-symbol uniqueness at SQLite level
+                with self.assertRaises(sqlite3.IntegrityError):
+                    db.conn.execute(
+                        """
+                        INSERT INTO advisor_paper_positions (
+                            position_id, card_id, signal_id, symbol, direction, status,
+                            entry_price, initial_stop, trail_stop, est_liq_price, leverage,
+                            legs_filled, pyramid_legs_json, qty, notional_usdt,
+                            margin_allocated_usdt, risk_usdt, fees_paid_usdt, opened_at_utc
+                        ) VALUES ('pos-raw-dup', 'card-raw-dup', NULL, 'BTCUSDT', 'LONG', 'OPEN',
+                                  61100, 58000, 58000, 55000, 10, 1, '[]', 0.01, 611, 61.1, 100, 0.3, '2026-12-02T12:00:00+00:00')
+                        """
+                    )
             finally:
                 db.close()

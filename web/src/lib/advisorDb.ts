@@ -36,6 +36,8 @@ CREATE TABLE IF NOT EXISTS advisor_paper_positions (
 
 CREATE INDEX IF NOT EXISTS idx_advisor_paper_status_opened
     ON advisor_paper_positions (status, opened_at_utc DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_advisor_paper_open_symbol
+    ON advisor_paper_positions (symbol) WHERE status = 'OPEN';
 `;
 
 export interface NodeSqliteRunResult {

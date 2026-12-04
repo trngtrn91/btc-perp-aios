@@ -228,7 +228,10 @@ async def _run_daemon_async(config: AdvisorConfig) -> None:
 
 
 def cmd_daemon(config: AdvisorConfig) -> int:
-    print("[advisor.daemon] Starting Advisor Sidecar daemon (Bot + 19:15 ICT Brief)...", flush=True)
+    print(
+        "[advisor.daemon] Starting Advisor Sidecar daemon (Bot + Open Book Watcher + 19:15 ICT Brief)...",
+        flush=True,
+    )
     asyncio.run(_run_daemon_async(config))
     return 0
 
@@ -249,7 +252,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_brief.add_argument("--send", action="store_true", help="Send brief via @BotFather DM")
     p_brief.add_argument("--force", action="store_true", help="Force send even if SENT today")
 
-    sub.add_parser("daemon", help="Run Drop-Box Bot + 19:15 ICT Brief scheduler + Telethon listener")
+    sub.add_parser(
+        "daemon",
+        help="Run Drop-Box Bot + Open Book Watcher + 19:15 ICT Brief scheduler + Telethon listener",
+    )
     return parser
 
 

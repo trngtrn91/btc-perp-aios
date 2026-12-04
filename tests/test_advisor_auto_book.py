@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import tempfile
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from advisor.config import AdvisorConfig
@@ -433,7 +433,7 @@ class TestAdvisorAutoBook(unittest.TestCase):
                 self.assertEqual(len(bot_b.sent), 1)
                 self.assertIn("PASS | MANUAL EXECUTION CARD", bot_b.sent[0][1])
 
-                events = watcher.poll_once(now_utc=now)
+                events = watcher.poll_once(now_utc=now + timedelta(seconds=6))
                 self.assertEqual(len(events), 1)
                 self.assertEqual(len(bot_b.sent), 2)
                 self.assertIn("OPEN BOOK | OPENED [ADVISOR]", bot_b.sent[1][1])

@@ -184,10 +184,10 @@ export async function POST(request: Request) {
   } catch (err) {
     const msg = err instanceof Error ? err.message : "Failed to approve card to paper book";
     if (msg.toLowerCase().includes("unique")) {
-      return NextResponse.json(
-        { error: "Signal card has already been approved into the paper book" },
-        { status: 409 },
-      );
+      const conflictMsg = msg.toLowerCase().includes("symbol")
+        ? "An open Advisor paper position already exists for this symbol"
+        : "Signal card has already been approved into the paper book";
+      return NextResponse.json({ error: conflictMsg }, { status: 409 });
     }
     console.error("[POST /api/advisor/positions] failed:", err);
     return NextResponse.json({ error: msg }, { status: 500 });

@@ -357,20 +357,20 @@ class TestAdvisorOpenBookWatcher(unittest.TestCase):
                 # Card 1: opened via normal path -> watcher emits OPENED, LEG 2/3, LEG 3/3, CLOSED_MANUAL
                 now = _seed_advisor_card(db, card_id="card-sol-1", symbol="SOLUSDT", msg_id="m-1")
                 p1 = db.approve_card_to_paper("card-sol-1", fill_price=200.0, opened_at_utc=now)
-                watcher.poll_once()
+                watcher.poll_once(now_utc=now + timedelta(seconds=10))
                 self.assertIn("OPEN BOOK | OPENED [ADVISOR]", bot.sent[-1][1])
                 self.assertIn("Card: card-sol-1", bot.sent[-1][1])
 
                 db.add_pyramid_leg(p1["position_id"], fill_price=204.0)
-                watcher.poll_once()
+                watcher.poll_once(now_utc=now + timedelta(seconds=20))
                 self.assertIn("OPEN BOOK | LEG 2/3 ADDED [ADVISOR]", bot.sent[-1][1])
 
                 db.add_pyramid_leg(p1["position_id"], fill_price=208.0)
-                watcher.poll_once()
+                watcher.poll_once(now_utc=now + timedelta(seconds=30))
                 self.assertIn("OPEN BOOK | LEG 3/3 ADDED [ADVISOR]", bot.sent[-1][1])
 
                 db.close_paper_position(p1["position_id"], exit_price=220.0, closed_at_utc=now + timedelta(hours=1))
-                watcher.poll_once()
+                watcher.poll_once(now_utc=now + timedelta(hours=1, seconds=5))
                 self.assertIn("OPEN BOOK | CLOSED [ADVISOR] | CLOSED_MANUAL", bot.sent[-1][1])
 
                 # Card 2: pre-recorded via record_notified_advisor_open -> watcher skips OPENED, still sends LEG 2/3
@@ -378,11 +378,11 @@ class TestAdvisorOpenBookWatcher(unittest.TestCase):
                 p2 = db.approve_card_to_paper("card-eth-2", fill_price=200.0, opened_at_utc=now)
                 db.record_notified_advisor_open(p2, now_utc=now)
                 sent_before = len(bot.sent)
-                self.assertEqual(watcher.poll_once(), [])
+                self.assertEqual(watcher.poll_once(now_utc=now + timedelta(hours=1, seconds=10)), [])
                 self.assertEqual(len(bot.sent), sent_before)
 
                 db.add_pyramid_leg(p2["position_id"], fill_price=204.0)
-                watcher.poll_once()
+                watcher.poll_once(now_utc=now + timedelta(hours=1, seconds=20))
                 self.assertEqual(len(bot.sent), sent_before + 1)
                 self.assertIn("OPEN BOOK | LEG 2/3 ADDED [ADVISOR]", bot.sent[-1][1])
             finally:
@@ -414,12 +414,12 @@ class TestAdvisorOpenBookWatcher(unittest.TestCase):
                 db.approve_card_to_paper("card-eth-2", fill_price=200.0, opened_at_utc=now + timedelta(seconds=1))
 
                 with self.assertRaises(RuntimeError):
-                    watcher.poll_once()
+                    watcher.poll_once(now_utc=now + timedelta(seconds=10))
                 self.assertEqual(len(bot.sent), 1)
                 self.assertIn("BTCUSDT", bot.sent[0][1])
 
                 # Next poll retries ETHUSDT only, does NOT duplicate BTCUSDT
-                watcher.poll_once()
+                watcher.poll_once(now_utc=now + timedelta(seconds=20))
                 self.assertEqual(len(bot.sent), 2)
                 self.assertIn("ETHUSDT", bot.sent[1][1])
 
@@ -444,6 +444,45 @@ class TestAdvisorOpenBookWatcher(unittest.TestCase):
                     watcher.poll_once()
                 # Must not emit false CLOSED alert for BTCUSDT:CTA
                 self.assertEqual(len(bot.sent), 3)
+
+                # Real corrupt state.sqlite file -> load_open_book_state returns healthy=False & skips Core diff
+                corrupt_path = root / "corrupt_state.sqlite"
+                corrupt_path.write_text("not a sqlite db", encoding="utf-8")
+                corrupt_reader = ReadOnlyCoreReader(corrupt_path)
+                corrupt_snap = corrupt_reader.load_open_book_state()
+                self.assertFalse(corrupt_snap["healthy"])
+                watcher.core_reader = corrupt_reader
+                watcher.poll_once()
+                self.assertEqual(len(bot.sent), 3)
+            finally:
+                db.close()
+
+    def test_advisor_opened_grace_window_prevents_auto_book_race(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = AdvisorDB(root / "advisor.sqlite")
+            try:
+                bot = _FakeNotifier()
+                watcher = OpenBookWatcher(
+                    db=db,
+                    core_reader=ReadOnlyCoreReader(root / "state.sqlite"),
+                    bot_client=bot,
+                    allowed_user_id="123456",
+                )
+                t0 = datetime(2026, 12, 4, 12, 0, 0, tzinfo=timezone.utc)
+                watcher.poll_once(now_utc=t0)
+
+                _seed_advisor_card(db, card_id="card-grace-1", symbol="LINKUSDT", msg_id="m-grace")
+                db.approve_card_to_paper("card-grace-1", fill_price=200.0, opened_at_utc=t0)
+
+                # Within 5s grace window (t0 + 2s) -> deferred, 0 alerts
+                self.assertEqual(watcher.poll_once(now_utc=t0 + timedelta(seconds=2)), [])
+                self.assertEqual(bot.sent, [])
+
+                # Past 5s grace window (t0 + 6s) without record_notified_advisor_open -> emits OPENED
+                events = watcher.poll_once(now_utc=t0 + timedelta(seconds=6))
+                self.assertEqual(len(events), 1)
+                self.assertIn("OPEN BOOK | OPENED [ADVISOR]", bot.sent[0][1])
             finally:
                 db.close()
 

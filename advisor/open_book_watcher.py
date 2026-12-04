@@ -6,11 +6,13 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Literal, Protocol
 
+from advisor.models import parse_iso_utc
 from advisor.storage import AdvisorDB, OPEN_BOOK_WATCHER_KV_KEY, ReadOnlyCoreReader
 
 BookSource = Literal["CORE", "ADVISOR"]
 BookEventType = Literal["OPENED", "LEG_ADDED", "CLOSED"]
 MAX_TRACKED_CLOSED_IDS = 500
+ADVISOR_OPEN_GRACE_SEC = 5.0
 
 
 class OpenBookSender(Protocol):
@@ -386,6 +388,7 @@ class OpenBookWatcher:
         # 2. Advisor Open Book transitions
         prev_adv_open: dict[str, dict[str, Any]] = dict(prev.get("advisor_open") or {})
         prev_adv_closed = set(prev.get("advisor_closed_ids") or [])
+        raw_adv_by_id = {str(pos["position_id"]): pos for pos in advisor_open_list}
         cur_adv_open = {
             str(pos["position_id"]): _normalize_advisor_open(pos)
             for pos in sorted(
@@ -420,6 +423,14 @@ class OpenBookWatcher:
             old_pos = prev_adv_open.get(pid)
             direction = "SHORT" if str(cur_pos["direction"]).upper() == "SHORT" else "LONG"
             if old_pos is None:
+                opened_raw = (raw_adv_by_id.get(pid) or {}).get("opened_at_utc")
+                if opened_raw:
+                    try:
+                        age_sec = (now - parse_iso_utc(str(opened_raw))).total_seconds()
+                        if 0.0 <= age_sec < ADVISOR_OPEN_GRACE_SEC:
+                            continue
+                    except ValueError:
+                        pass
                 ev = OpenBookEvent(
                     source="ADVISOR",
                     event_type="OPENED",
