@@ -74,6 +74,10 @@ interface PaperStatePayload {
   mode: string;
   initial_equity_usdt: number;
   equity_usdt: number;
+  peak_mtm_equity?: number;
+  mtm_dd_pct?: number;
+  h1_tier?: "NORMAL_5PCT" | "BRAKE_2_5PCT" | string;
+  active_risk_pct?: number;
   open_positions: Record<string, OpenPosition>;
   closed_count: number;
   closed_trades?: ClosedPaperTrade[];
@@ -106,7 +110,14 @@ interface CoinDiagnostic {
 
 interface PaperScanPayload {
   strategy_version: string;
+  profile?: string;
   scanned_at_utc: string;
+  peak_mtm_equity?: number;
+  mtm_dd_pct?: number;
+  h1_tier?: "NORMAL_5PCT" | "BRAKE_2_5PCT" | string;
+  active_risk_pct?: number;
+  max_same_dir_heat_pct?: number;
+  daily_dd_limit_pct?: number;
   macro_regime: string;
   circuit_breaker_locked: boolean;
   circuit_breaker_reason: string | null;
@@ -145,26 +156,34 @@ export default function LivePaperDashboardPage() {
   const [macro, setMacro] = useState<MacroPayload | null>(null);
   const [positioning, setPositioning] = useState<PositioningPayload | null>(null);
   const [loading, setLoading] = useState(true);
+  const [isRefreshing, setIsRefreshing] = useState(false);
   const [scanning, setScanning] = useState(false);
   const [refreshingPos, setRefreshingPos] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const advisor = useAdvisorData();
 
-  const loadOverview = useCallback(async () => {
+  const loadOverview = useCallback(async (silent = false) => {
+    if (silent) {
+      setIsRefreshing(true);
+    }
     try {
       const res = await fetch("/api/overview", { cache: "no-store" });
+      if (!res.ok) {
+        throw new Error(`Overview HTTP ${res.status}`);
+      }
       const data = await res.json();
+      setErrorMsg(null);
       setPaperState(data.paperState);
       setPaperScan(data.paperScan);
       setMacro(data.macro);
       if (data.positioning) {
         setPositioning(data.positioning);
       }
-      setPositioning(data.positioning);
     } catch {
       setErrorMsg("Failed to load live PAPER telemetry.");
     } finally {
       setLoading(false);
+      setIsRefreshing(false);
     }
   }, []);
 
@@ -209,15 +228,68 @@ export default function LivePaperDashboardPage() {
 
   if (loading) {
     return (
-      <div className="font-mono-tech py-16 text-center text-xs tracking-[0.18em] text-[#5c6370] uppercase">
-        // LOADING LIVE PAPER TELEMETRY...
+      <div className="space-y-8" aria-busy="true" aria-label="Loading live paper telemetry">
+        <div className="flex flex-col justify-between gap-4 border-b border-[#dde1e7] pb-6 lg:flex-row lg:items-end">
+          <div className="space-y-2">
+            <div className="h-3 w-64 animate-pulse bg-[#dde1e7]" />
+            <div className="h-9 w-80 animate-pulse bg-[#dde1e7]" />
+          </div>
+          <div className="flex gap-3">
+            <div className="h-9 w-36 animate-pulse border border-[#dde1e7] bg-white" />
+            <div className="h-9 w-40 animate-pulse bg-[#dde1e7]" />
+          </div>
+        </div>
+        <div className="h-11 w-full animate-pulse border border-[#dde1e7] bg-white" />
+        <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
+          {[0, 1, 2, 3].map((slot) => (
+            <div key={slot} className="h-28 animate-pulse border border-[#dde1e7] bg-white p-4">
+              <div className="h-3 w-28 bg-[#f4f5f7]" />
+              <div className="mt-4 h-7 w-32 bg-[#dde1e7]" />
+              <div className="mt-2 h-3 w-40 bg-[#f4f5f7]" />
+            </div>
+          ))}
+        </div>
       </div>
     );
   }
 
+  const hasTelemetry = Boolean(paperState || paperScan);
+  const activeProfile = paperState?.strategy_version ?? paperScan?.strategy_version ?? "v3.5-cta-core-h1";
+  const isV35H1 = activeProfile === "v3.5-cta-core-h1";
+  const isCore6Only = isV35H1 || activeProfile === "v3.2-cta-core";
+  const activeWatchlist = isCore6Only ? WATCHLIST.filter((item) => item.tier === "CORE") : WATCHLIST;
   const equity = paperState?.equity_usdt ?? 10000;
   const initEq = paperState?.initial_equity_usdt ?? 10000;
   const netReturnPct = ((equity - initEq) / initEq) * 100;
+  const h1Tier =
+    (paperState?.h1_tier ?? paperScan?.h1_tier ?? "NORMAL_5PCT") === "BRAKE_2_5PCT"
+      ? "BRAKE_2_5PCT"
+      : "NORMAL_5PCT";
+  const isBrakeTier = h1Tier === "BRAKE_2_5PCT";
+  const activeRiskPct =
+    paperState?.active_risk_pct ??
+    paperScan?.active_risk_pct ??
+    (isV35H1 ? (isBrakeTier ? 2.5 : 5.0) : 1.0);
+  const mtmDdPct = Math.max(0, paperState?.mtm_dd_pct ?? paperScan?.mtm_dd_pct ?? 0);
+  const peakMtmEquity = paperState?.peak_mtm_equity ?? paperScan?.peak_mtm_equity ?? equity;
+  const rawMaxHeatPct =
+    paperScan?.max_same_dir_heat_pct !== undefined
+      ? paperScan.max_same_dir_heat_pct
+      : isV35H1
+        ? activeRiskPct * 2
+        : activeProfile === "v3.2-cta-core"
+          ? 3.5
+          : null;
+  const maxSameDirHeatPct = rawMaxHeatPct ?? activeRiskPct * 2;
+  const dailyDdLimitPct =
+    paperScan?.daily_dd_limit_pct ?? (isV35H1 ? Math.min(7.5, activeRiskPct * 3) : 3.0);
+  const mtmDdToneClass =
+    mtmDdPct >= 15
+      ? "text-rose-700"
+      : mtmDdPct >= 10
+        ? "text-amber-700"
+        : "text-[#0b0c0f]";
+
   const openList = Object.values(paperState?.open_positions ?? {});
   const openCta = openList.filter((p) => (p.sleeve ?? "CTA") === "CTA").length;
   const openWick = openList.filter((p) => p.sleeve === "WICK").length;
@@ -232,31 +304,113 @@ export default function LivePaperDashboardPage() {
   return (
     <div className="space-y-8">
       {/* Header Row */}
-      <div className="flex flex-col justify-between gap-4 border-b border-[#dde1e7] pb-6 lg:flex-row lg:items-end">
-        <div>
-          <div className="font-mono-tech text-[10px] tracking-[0.2em] text-[#5c6370] uppercase">
-            // LIVE PAPER ENGINE · {paperState?.strategy_version ?? "cta-4h-v3.0-pyramid3"} · 4H BAR-CLOSE
+      <div className="space-y-4 border-b border-[#dde1e7] pb-6">
+        <div className="flex flex-col justify-between gap-4 lg:flex-row lg:items-end">
+          <div>
+            <div className="font-mono-tech text-[10px] tracking-[0.2em] text-[#5c6370] uppercase">
+              // LIVE PAPER ENGINE · {activeProfile} · 4H BAR-CLOSE
+            </div>
+            <h1 className="mt-1 text-3xl tracking-tight text-[#0b0c0f] sm:text-4xl">
+              <span className="font-bold">BTCPERP.OS </span>
+              <span className="font-light">Live Paper Desk</span>
+            </h1>
           </div>
-          <h1 className="mt-1 text-3xl tracking-tight text-[#0b0c0f] sm:text-4xl">
-            <span className="font-bold">BTCPERP.OS </span>
-            <span className="font-light">Live Paper Desk</span>
-          </h1>
+
+          <div className="flex flex-wrap items-center gap-3">
+            <TechButton
+              variant="bracket"
+              onClick={() => void loadOverview(true)}
+              disabled={isRefreshing}
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${isRefreshing ? "animate-spin" : ""}`} />
+              {isRefreshing ? "SYNCING..." : "SYNC OVERVIEW"}
+            </TechButton>
+
+            <TechButton
+              variant="bracket"
+              onClick={handleRefreshPositioning}
+              disabled={refreshingPos}
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${refreshingPos ? "animate-spin" : ""}`} />
+              {refreshingPos ? "SYNCING..." : "REFRESH $0 FEEDS"}
+            </TechButton>
+
+            <TechButton variant="solid" onClick={handleRunPaperScan} disabled={scanning}>
+              <Play className="h-3.5 w-3.5" />
+              {scanning
+                ? isV35H1 || activeProfile === "v3.2-cta-core"
+                  ? "SCANNING CORE-6..."
+                  : "SCANNING 8 COINS..."
+                : "RUN 4H PAPER SCAN"}
+            </TechButton>
+          </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-3">
-          <TechButton
-            variant="bracket"
-            onClick={handleRefreshPositioning}
-            disabled={refreshingPos}
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${refreshingPos ? "animate-spin" : ""}`} />
-            {refreshingPos ? "SYNCING..." : "REFRESH $0 FEEDS"}
-          </TechButton>
+        {/* H1 Dynamic Sizing & MTM Drawdown Status Strip */}
+        <div
+          data-testid="h1-status-strip"
+          className="font-mono-tech flex flex-wrap items-center justify-between gap-3 border border-[#dde1e7] bg-white px-4 py-2.5 text-[11px]"
+        >
+          <div className="flex flex-wrap items-center gap-3">
+            <span className="inline-flex items-center gap-1.5 border border-[#dde1e7] bg-[#f4f5f7] px-2 py-0.5 text-[10px] font-semibold tracking-[0.12em] text-[#0b0c0f] uppercase">
+              <span className="h-1.5 w-1.5 rounded-full bg-cyan-500" />
+              PROFILE {activeProfile}
+            </span>
 
-          <TechButton variant="solid" onClick={handleRunPaperScan} disabled={scanning}>
-            <Play className="h-3.5 w-3.5" />
-            {scanning ? "SCANNING 8 COINS..." : "RUN 4H PAPER SCAN"}
-          </TechButton>
+            {!hasTelemetry ? (
+              <StatusBadge status="IGNORED" label="AWAITING SCAN" />
+            ) : isV35H1 ? (
+              <StatusBadge
+                status={h1Tier}
+                label={
+                  isBrakeTier
+                    ? `BRAKE · ${activeRiskPct.toFixed(1)}% RISK`
+                    : `NORMAL · ${activeRiskPct.toFixed(1)}% RISK`
+                }
+              />
+            ) : (
+              <StatusBadge status="BASELINE" label={`FIXED · ${activeRiskPct.toFixed(1)}% RISK`} />
+            )}
+
+            <div className="flex flex-wrap items-center gap-1.5 text-[#5c6370]">
+              <span className="tracking-[0.12em] uppercase">MTM DD</span>
+              <strong
+                className={`tabular-nums font-bold ${hasTelemetry ? mtmDdToneClass : "text-[#5c6370]"}`}
+              >
+                {hasTelemetry ? `${mtmDdPct.toFixed(2)}%` : "—"}
+              </strong>
+              {isV35H1 ? (
+                <span className="text-[10px] text-[#5c6370]">
+                  (&gt;=15% BRAKE · &lt;10% RESET)
+                </span>
+              ) : null}
+            </div>
+          </div>
+
+          <div className="tabular-nums flex flex-wrap items-center gap-4 text-[10px] tracking-[0.12em] text-[#5c6370] uppercase">
+            <span>
+              PEAK MTM{" "}
+              <strong className="text-[#0b0c0f]">
+                {hasTelemetry ? formatUsd(peakMtmEquity) : "—"}
+              </strong>
+            </span>
+            <span>
+              HEAT CAP{" "}
+              <strong className="text-[#0b0c0f]">
+                {!hasTelemetry
+                  ? "—"
+                  : rawMaxHeatPct === null
+                    ? "UNLIMITED"
+                    : `${rawMaxHeatPct.toFixed(1)}%`}
+              </strong>
+            </span>
+            <span>
+              DAILY CB{" "}
+              <strong className={hasTelemetry ? "text-rose-700" : "text-[#0b0c0f]"}>
+                {hasTelemetry ? `-${dailyDdLimitPct.toFixed(1)}%` : "—"}
+              </strong>
+            </span>
+          </div>
         </div>
       </div>
 
@@ -270,10 +424,12 @@ export default function LivePaperDashboardPage() {
       <TechBracketBox className="p-4">
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2 border-b border-[#dde1e7] pb-2">
           <div className="font-mono-tech text-[10px] font-semibold tracking-[0.18em] text-[#0b0c0f] uppercase">
-            // DUAL-ENGINE RULESET · {paperState?.strategy_version ?? "cta-wick-4h-v3.1"}
+            // ACTIVE RULESET · {activeProfile}
           </div>
           <span className="font-mono-tech text-[10px] text-[#5c6370]">
-            SLEEVE A (BREAKOUT CTA) + SLEEVE B (LIQUIDATION WICK) · LOCKED FOR PAPER SOAK
+            {isV35H1
+              ? "CORE-6 CTA BREAKOUT · CAUSAL H1 DYNAMIC SIZING · PAPER MODE"
+              : "SLEEVE A (BREAKOUT CTA) + SLEEVE B (LIQUIDATION WICK) · LOCKED FOR PAPER SOAK"}
           </span>
         </div>
         <div className="font-mono-tech grid grid-cols-1 gap-3 text-[11px] sm:grid-cols-2 lg:grid-cols-4">
@@ -289,22 +445,30 @@ export default function LivePaperDashboardPage() {
           </div>
           <div className="border border-[#dde1e7] bg-white p-3">
             <div className="text-[10px] font-semibold tracking-[0.14em] text-violet-700 uppercase">
-              2. SLEEVE B · 4H LIQ WICK
+              {isV35H1 ? "2. H1 DYNAMIC SIZING" : "2. SLEEVE B · 4H LIQ WICK"}
             </div>
-            <ul className="mt-1.5 space-y-1 text-[#0b0c0f]">
-              <li>• Trend EMA50/150 + &gt;=50% Rejection Wick</li>
-              <li>• StochRSI Flush (&lt;=25 Long / &gt;=75 Short)</li>
-              <li>• Spot CVD Absorption · 0.5% risk · 2 slots</li>
-            </ul>
+            {isV35H1 ? (
+              <ul className="mt-1.5 space-y-1 text-[#0b0c0f]">
+                <li>• 5.0% risk normal (&lt;15% MTM DD)</li>
+                <li>• 2.5% brake (&gt;=15% MTM DD)</li>
+                <li>• Resets to 5.0% only at &lt;10% MTM DD</li>
+              </ul>
+            ) : (
+              <ul className="mt-1.5 space-y-1 text-[#0b0c0f]">
+                <li>• Trend EMA50/150 + &gt;=50% Rejection Wick</li>
+                <li>• StochRSI Flush (&lt;=25 Long / &gt;=75 Short)</li>
+                <li>• Spot CVD Absorption · 0.5% risk · 2 slots</li>
+              </ul>
+            )}
           </div>
           <div className="border border-[#dde1e7] bg-white p-3">
             <div className="text-[10px] font-semibold tracking-[0.14em] text-[#0b0c0f] uppercase">
               3. PYRAMID, TRAIL &amp; CAPS
             </div>
             <ul className="mt-1.5 space-y-1 text-[#0b0c0f]">
-              <li>• CTA: 50/30/20 Pyramid · BTC/ETH unlim/wk</li>
-              <li>• Core 1.0% (3 slots) · Sat 0.5% (+1 slot)</li>
-              <li>• Both sleeves: 3.0x ATR Chandelier trail</li>
+              <li>• Core-6 CTA · 50/30/20 Pyramid</li>
+              <li>• 2x heat cap ({maxSameDirHeatPct.toFixed(1)}% same-dir)</li>
+              <li>• 3.0x ATR Chandelier trail</li>
             </ul>
           </div>
           <div className="border border-[#dde1e7] bg-white p-3">
@@ -313,7 +477,7 @@ export default function LivePaperDashboardPage() {
             </div>
             <ul className="mt-1.5 space-y-1 text-[#0b0c0f]">
               <li>• Isolated 5x–20x (liq always &gt; SL)</li>
-              <li>• -3.0% Daily DD or 3 losses → LOCK</li>
+              <li>• -{dailyDdLimitPct.toFixed(1)}% Daily DD or 3 losses → LOCK</li>
               <li>• FOMC/CPI/NFP/BoJ HALT · Crowd 0.5x</li>
             </ul>
           </div>
@@ -395,8 +559,12 @@ export default function LivePaperDashboardPage() {
         />
         <TechStatCard
           label="OPEN POSITIONS"
-          value={`${openList.length} / 6`}
-          hint={`CTA ${openCta}/4 · WICK ${openWick}/2 · Advisor ${openAdvisorPositions.length}`}
+          value={`${openList.length} / ${isCore6Only ? 4 : 6}`}
+          hint={
+            isCore6Only
+              ? `CTA ${openCta}/4 · Advisor ${openAdvisorPositions.length}`
+              : `CTA ${openCta}/4 · WICK ${openWick}/2 · Advisor ${openAdvisorPositions.length}`
+          }
         />
         <TechStatCard
           label="CLOSED TRADES · KILL-SWITCH"
@@ -404,7 +572,7 @@ export default function LivePaperDashboardPage() {
           hint={
             closedTrades.length > 0
               ? `Win ${winRate}% · Net ${netReturnPct >= 0 ? "+" : ""}${netReturnPct.toFixed(2)}%`
-              : "-3% Daily DD / 3-Loss Cap"
+              : `-${dailyDdLimitPct.toFixed(1)}% Daily DD / 3-Loss Cap`
           }
         />
       </div>
@@ -426,7 +594,9 @@ export default function LivePaperDashboardPage() {
 
           {totalOpenBookCount === 0 ? (
             <div className="font-mono-tech border border-dashed border-[#dde1e7] bg-white/60 px-4 py-10 text-center text-xs text-[#5c6370]">
-              // NO OPEN PAPER POSITIONS — WATCHING SLEEVE A (4H BREAKOUT) &amp; SLEEVE B (4H LIQ WICK + STOCHRSI)
+              {isCore6Only
+                ? "// NO OPEN PAPER POSITIONS — WATCHING CORE-6 4H BREAKOUT CTA"
+                : "// NO OPEN PAPER POSITIONS — WATCHING SLEEVE A (4H BREAKOUT) & SLEEVE B (4H LIQ WICK + STOCHRSI)"}
             </div>
           ) : (
             <div className="space-y-3">
@@ -544,15 +714,17 @@ export default function LivePaperDashboardPage() {
         </TechBracketBox>
       </div>
 
-      {/* 8-Coin Live Watchlist */}
+      {/* Priority Live Watchlist */}
       <section className="space-y-3">
         <div className="flex flex-wrap items-end justify-between gap-2 border-b border-[#dde1e7] pb-2">
           <div>
             <div className="font-mono-tech text-[10px] tracking-[0.18em] text-[#5c6370] uppercase">
-              // PRIORITY WATCHLIST (BTC → ETH TOP PRIORITY · CORE 1x / SATELLITE 0.5x)
+              {isCore6Only
+                ? "// PRIORITY WATCHLIST (BTC → ETH TOP PRIORITY · CORE-6 1x)"
+                : "// PRIORITY WATCHLIST (BTC → ETH TOP PRIORITY · CORE 1x / SATELLITE 0.5x)"}
             </div>
             <h2 className="text-lg font-bold tracking-tight text-[#0b0c0f]">
-              Live 8-Coin Scanner Status
+              {isCore6Only ? "Live Core-6 Scanner Status" : "Live 8-Coin Scanner Status"}
             </h2>
           </div>
           <span className="font-mono-tech text-[11px] text-[#5c6370]">
@@ -563,7 +735,7 @@ export default function LivePaperDashboardPage() {
         </div>
 
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
-          {WATCHLIST.map((item) => {
+          {activeWatchlist.map((item) => {
             const openPos =
               paperState?.open_positions?.[item.symbol] ??
               paperState?.open_positions?.[`${item.symbol}:WICK`];
@@ -847,7 +1019,7 @@ export default function LivePaperDashboardPage() {
       <AdvisorSectionContainer advisor={advisor} />
 
       <div className="font-mono-tech flex items-center justify-between border-t border-[#dde1e7] pt-4 text-[11px] text-[#5c6370]">
-        <span>BTCPERP.OS // LIVE PAPER DESK · DUAL-ENGINE cta-wick-4h-v3.1</span>
+        <span>BTCPERP.OS // LIVE PAPER DESK · {activeProfile}</span>
         <span>LOCALHOST · PORT 3001</span>
       </div>
     </div>

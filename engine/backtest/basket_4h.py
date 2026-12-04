@@ -16,6 +16,12 @@ from engine.models import Candle, FundingPoint
 from engine.providers.binance_rest import fetch_funding_history, fetch_klines
 from engine.storage.atomic import atomic_write_json
 from engine.storage.locks import LockAcquisitionError, execution_lock
+from engine.strategy.h1_risk import (
+    DEFAULT_H1_CONFIG,
+    H1RiskConfig,
+    H1_TIER_NORMAL,
+    evaluate_h1_risk_state,
+)
 from engine.strategy.profiles import StrategyProfile, get_strategy_profile
 from engine.strategy.sizing import compute_smart_isolated_leverage
 
@@ -146,6 +152,8 @@ def simulate_portfolio(
     max_consecutive_losses: int = 3,
     use_smart_leverage: bool = False,
     force_close_end: bool = True,
+    dynamic_risk_mode: str | None = None,
+    h1_config: H1RiskConfig | None = None,
 ) -> dict[str, Any]:
     """
     True shared-equity multi-asset 4H portfolio simulation:
@@ -204,6 +212,22 @@ def simulate_portfolio(
     cb_days: dict[str, dict[str, Any]] = {}
     heat_cap_blocked = 0
     cb_blocked = 0
+    is_h1 = dynamic_risk_mode == "h1"
+    active_h1_cfg = h1_config or DEFAULT_H1_CONFIG
+    h1_tier = H1_TIER_NORMAL
+    active_risk_pct = float(risk_pct)
+    active_max_heat_pct = max_same_dir_heat_pct
+    active_cb_dd_limit = float(daily_dd_limit_pct)
+    current_mtm_dd_pct = 0.0
+
+    def _bar_mark_prices(bar_ts: int) -> dict[str, float]:
+        marks: dict[str, float] = {}
+        for pos in open_positions.values():
+            sym = pos["symbol"]
+            pst = sym_state[sym]
+            pidx = pst["idx_by_ms"].get(bar_ts)
+            marks[sym] = pst["perp"][pidx].close if pidx is not None else float(pos["entry"])
+        return marks
 
     for ts in timeline:
         dt = datetime.fromtimestamp(ts / 1000, tz=timezone.utc)
@@ -293,7 +317,7 @@ def simulate_portfolio(
                         if st_cb["starting_equity"] > 0 and st_cb["realized_pnl"] < 0
                         else 0.0
                     )
-                    if dd_day >= daily_dd_limit_pct or st_cb["consecutive_losses"] >= max_consecutive_losses:
+                    if dd_day >= active_cb_dd_limit or st_cb["consecutive_losses"] >= max_consecutive_losses:
                         st_cb["locked"] = True
 
                 sleeve_name = pos.get("sleeve", "CTA")
@@ -331,11 +355,30 @@ def simulate_portfolio(
 
         cb_locked = bool(cb_days.get(date_utc, {}).get("locked", False)) if use_circuit_breaker else False
 
+        if is_h1:
+            h1_pre = evaluate_h1_risk_state(
+                closed_equity=equity,
+                open_positions=open_positions,
+                mark_prices=_bar_mark_prices(ts),
+                fee_rt=fee_rt,
+                prev_peak_mtm_equity=peak_mtm,
+                prev_tier=h1_tier,
+                config=active_h1_cfg,
+            )
+            peak_mtm = h1_pre.peak_mtm_equity
+            max_dd_mtm = max(max_dd_mtm, h1_pre.mtm_dd_pct)
+            current_mtm_dd_pct = h1_pre.mtm_dd_pct
+            h1_tier = h1_pre.h1_tier
+            active_risk_pct = h1_pre.active_risk_pct
+            active_max_heat_pct = h1_pre.max_same_dir_heat_pct
+            active_cb_dd_limit = h1_pre.daily_dd_limit_pct
+
         # 2A. Scan Sleeve A: Breakout CTA + StochRSI NOT_PINNED_95 guard
         if force_close_end and ts == timeline[-1]:
-            mtm_eq = equity
-            peak_mtm = max(peak_mtm, mtm_eq)
-            max_dd_mtm = max(max_dd_mtm, ((peak_mtm - mtm_eq) / peak_mtm) * 100.0 if peak_mtm > 0 else 0.0)
+            if not is_h1:
+                mtm_eq = equity
+                peak_mtm = max(peak_mtm, mtm_eq)
+                max_dd_mtm = max(max_dd_mtm, ((peak_mtm - mtm_eq) / peak_mtm) * 100.0 if peak_mtm > 0 else 0.0)
             break
 
         if not cb_locked:
@@ -418,15 +461,15 @@ def simulate_portfolio(
                     continue
                 entry = b.close * (1.0 + slip_one_way if is_long else 1.0 - slip_one_way)
                 sl_dist = max(b.close * 0.015, atr * 3.0)
-                risk_usdt = equity * (risk_pct / 100.0) * rmult
+                risk_usdt = equity * (active_risk_pct / 100.0) * rmult
 
-                if max_same_dir_heat_pct is not None and equity > 0:
+                if active_max_heat_pct is not None and equity > 0:
                     cur_dir_heat = (
                         sum(p["risk_usdt"] for p in open_positions.values() if p["is_long"] == is_long)
                         / equity
                     ) * 100.0
                     cand_heat = (risk_usdt / equity) * 100.0
-                    if (cur_dir_heat + cand_heat) > max_same_dir_heat_pct + 1e-9:
+                    if (cur_dir_heat + cand_heat) > active_max_heat_pct + 1e-9:
                         heat_cap_blocked += 1
                         continue
 
@@ -537,13 +580,13 @@ def simulate_portfolio(
                     sl_dist = max(abs(entry - raw_sl), b.close * 0.015, atr * 1.0)
                     risk_usdt = equity * (wick_risk_pct / 100.0) * rmult
 
-                    if max_same_dir_heat_pct is not None and equity > 0:
+                    if active_max_heat_pct is not None and equity > 0:
                         cur_dir_heat = (
                             sum(p["risk_usdt"] for p in open_positions.values() if p["is_long"] == is_long)
                             / equity
                         ) * 100.0
                         cand_heat = (risk_usdt / equity) * 100.0
-                        if (cur_dir_heat + cand_heat) > max_same_dir_heat_pct + 1e-9:
+                        if (cur_dir_heat + cand_heat) > active_max_heat_pct + 1e-9:
                             heat_cap_blocked += 1
                             continue
 
@@ -582,22 +625,39 @@ def simulate_portfolio(
             cb_blocked += 1
 
         # 3. Track 4H bar-level MTM drawdown
-        unrealized = 0.0
-        for pos in open_positions.values():
-            pst = sym_state[pos["symbol"]]
-            pidx = pst["idx_by_ms"].get(ts)
-            mark_px = pst["perp"][pidx].close if pidx is not None else pos["entry"]
-            gross_u = (
-                (mark_px - pos["entry"]) * pos["qty"]
-                if pos["is_long"]
-                else (pos["entry"] - mark_px) * pos["qty"]
+        if is_h1:
+            h1_post = evaluate_h1_risk_state(
+                closed_equity=equity,
+                open_positions=open_positions,
+                mark_prices=_bar_mark_prices(ts),
+                fee_rt=fee_rt,
+                prev_peak_mtm_equity=peak_mtm,
+                prev_tier=h1_tier,
+                config=active_h1_cfg,
             )
-            unrealized += gross_u - (pos["notional"] * fee_rt) + pos["funding_pnl"]
-        mtm_equity = equity + unrealized
-        peak_mtm = max(peak_mtm, mtm_equity)
-        max_dd_mtm = max(
-            max_dd_mtm, ((peak_mtm - mtm_equity) / peak_mtm) * 100.0 if peak_mtm > 0 else 0.0
-        )
+            peak_mtm = h1_post.peak_mtm_equity
+            max_dd_mtm = max(max_dd_mtm, h1_post.mtm_dd_pct)
+            current_mtm_dd_pct = h1_post.mtm_dd_pct
+            h1_tier = h1_post.h1_tier
+            active_risk_pct = h1_post.active_risk_pct
+            active_max_heat_pct = h1_post.max_same_dir_heat_pct
+            active_cb_dd_limit = h1_post.daily_dd_limit_pct
+        else:
+            unrealized = 0.0
+            for pos in open_positions.values():
+                pst = sym_state[pos["symbol"]]
+                pidx = pst["idx_by_ms"].get(ts)
+                mark_px = pst["perp"][pidx].close if pidx is not None else pos["entry"]
+                gross_u = (
+                    (mark_px - pos["entry"]) * pos["qty"]
+                    if pos["is_long"]
+                    else (pos["entry"] - mark_px) * pos["qty"]
+                )
+                unrealized += gross_u - (pos["notional"] * fee_rt) + pos["funding_pnl"]
+            mtm_equity = equity + unrealized
+            peak_mtm = max(peak_mtm, mtm_equity)
+            current_mtm_dd_pct = ((peak_mtm - mtm_equity) / peak_mtm) * 100.0 if peak_mtm > 0 else 0.0
+            max_dd_mtm = max(max_dd_mtm, current_mtm_dd_pct)
 
     n = len(closed_trades)
     weeks = max(1.0, (end_ms - start_ms) / (7.0 * 86_400_000.0))
@@ -634,6 +694,10 @@ def simulate_portfolio(
         "total_fees": round(sum(t["fees"] for t in closed_trades), 2),
         "total_funding": round(sum(t["funding"] for t in closed_trades), 2),
         "ending_equity": round(equity, 2),
+        "peak_mtm_equity": peak_mtm,
+        "mtm_dd_pct": round(current_mtm_dd_pct, 4),
+        "h1_tier": h1_tier,
+        "active_risk_pct": active_risk_pct,
         "heat_cap_blocked": heat_cap_blocked,
         "cb_blocked": cb_blocked,
         "per_symbol": per_sym,
@@ -656,7 +720,7 @@ def build_canonical_basket_config(
 ) -> dict[str, Any]:
     """Canonical configuration dictionary covering all material rules, tiers, and friction."""
     if profile is not None and profile.name != "v3.1":
-        return {
+        cfg: dict[str, Any] = {
             "strategy_version": profile.strategy_version,
             "profile_name": profile.name,
             "timeframe": "4h",
@@ -701,6 +765,24 @@ def build_canonical_basket_config(
             "exit_rule": "Uncapped 3.0x ATR Chandelier Trailing Stop",
             "macro_overlay": "Tier-1 Calendar Blackout (FOMC/CPI/NFP/PCE/BoJ) + Funding Crowding 0.5x",
         }
+        if profile.dynamic_risk_mode == "h1" and profile.h1_config is not None:
+            cfg.update(
+                {
+                    "dynamic_risk_mode": "h1",
+                    "h1_normal_risk_pct": profile.h1_config.normal_risk_pct,
+                    "h1_brake_risk_pct": profile.h1_config.brake_risk_pct,
+                    "h1_trigger_dd_pct": profile.h1_config.trigger_dd_pct,
+                    "h1_reset_dd_pct": profile.h1_config.reset_dd_pct,
+                    "h1_same_dir_heat_mult": profile.h1_config.same_dir_heat_mult,
+                    "h1_daily_cb_floor_pct": profile.h1_config.daily_cb_floor_pct,
+                    "entry_rule": (
+                        "Sleeve A (CTA Core-6): 4H Donchian24 + EMA50/150 + Vol>=1.05x + Spot CVD + "
+                        "Outside VAH/VAL + StochRSI Guard; causal H1 dynamic sizing "
+                        "(5.0%/2.5% at >=15%/<10% MTM DD, 2x same-dir heat, -7.5% daily CB)"
+                    ),
+                }
+            )
+        return cfg
 
     return {
         "strategy_version": "cta-wick-4h-v3.1",
@@ -978,6 +1060,8 @@ def run_profile_trial(
             "daily_dd_limit_pct": profile.daily_dd_limit_pct,
             "max_consecutive_losses": profile.max_consecutive_losses,
             "use_smart_leverage": profile.use_smart_leverage,
+            "dynamic_risk_mode": profile.dynamic_risk_mode,
+            "h1_config": profile.h1_config,
         }
 
         if dataset == "365d":

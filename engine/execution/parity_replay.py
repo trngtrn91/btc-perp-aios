@@ -24,7 +24,7 @@ from engine.execution.paper_loop import (
 from engine.learning.governance import compute_config_hash
 from engine.reporting.sheets_reporter import SheetsReporter
 from engine.storage.db import StateDB
-from engine.strategy.profiles import StrategyProfile, get_strategy_profile
+from engine.strategy.profiles import ACTIVE_PAPER_PROFILE, StrategyProfile, get_strategy_profile
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 
@@ -161,12 +161,59 @@ def _compare_open_positions(
     return mismatches, comparisons
 
 
+def _compare_h1_state(
+    paper_state: dict[str, Any],
+    engine_res: dict[str, Any],
+    *,
+    profile: StrategyProfile,
+    qty_rel_tol: float,
+) -> tuple[list[str], dict[str, Any], dict[str, Any]]:
+    paper_eq = float(paper_state.get("equity_usdt", 10000.0))
+    engine_eq = float(engine_res.get("ending_equity", 10000.0))
+    paper_peak = float(paper_state.get("peak_mtm_equity", paper_eq))
+    engine_peak = float(engine_res.get("peak_mtm_equity", engine_eq))
+    paper_dd = float(paper_state.get("mtm_dd_pct", 0.0))
+    engine_dd = float(engine_res.get("mtm_dd_pct", 0.0))
+
+    paper_h1_state = {
+        "h1_tier": paper_state.get("h1_tier"),
+        "active_risk_pct": paper_state.get("active_risk_pct"),
+        "peak_mtm_equity": round(paper_peak, 2),
+        "mtm_dd_pct": round(paper_dd, 4),
+    }
+    engine_h1_state = {
+        "h1_tier": engine_res.get("h1_tier"),
+        "active_risk_pct": engine_res.get("active_risk_pct"),
+        "peak_mtm_equity": round(engine_peak, 2),
+        "mtm_dd_pct": round(engine_dd, 4),
+    }
+    mismatches: list[str] = []
+    if profile.dynamic_risk_mode == "h1":
+        if paper_h1_state["h1_tier"] != engine_h1_state["h1_tier"]:
+            mismatches.append(
+                f"H1 tier mismatch: paper={paper_h1_state['h1_tier']!r} vs engine={engine_h1_state['h1_tier']!r}"
+            )
+        if paper_h1_state["active_risk_pct"] != engine_h1_state["active_risk_pct"]:
+            mismatches.append(
+                f"H1 active_risk_pct mismatch: paper={paper_h1_state['active_risk_pct']} vs engine={engine_h1_state['active_risk_pct']}"
+            )
+        peak_rel_diff = _rel_diff(paper_peak, engine_peak)
+        if peak_rel_diff > qty_rel_tol:
+            mismatches.append(
+                f"H1 peak_mtm_equity rel diff {peak_rel_diff:.3e} > {qty_rel_tol:.3e}"
+            )
+        dd_diff = abs(paper_dd - engine_dd)
+        if dd_diff > 1e-3:
+            mismatches.append(f"H1 mtm_dd_pct diff {dd_diff:.5f} > 1e-3")
+    return mismatches, paper_h1_state, engine_h1_state
+
+
 def replay_paper_vs_engine(
     datasets: dict[str, dict[str, Any]],
     start_ms: int,
     end_ms: int,
     *,
-    profile_name: str = "v3.2-cta-core",
+    profile_name: str = ACTIVE_PAPER_PROFILE,
     entry_rel_tol: float = 1e-6,
     stop_rel_tol: float = 1e-6,
     qty_rel_tol: float = 1e-4,
@@ -216,7 +263,10 @@ def replay_paper_vs_engine(
                 max_consecutive_losses=profile.max_consecutive_losses,
             )
             reporter = SheetsReporter(db)
-            state = _default_paper_state(strategy_version=profile.strategy_version)
+            state = _default_paper_state(
+                strategy_version=profile.strategy_version,
+                active_risk_pct=profile.risk_pct,
+            )
             state["version_identity"] = version_identity
 
             paper_entry_events: list[dict[str, Any]] = []
@@ -282,6 +332,8 @@ def replay_paper_vs_engine(
         max_consecutive_losses=profile.max_consecutive_losses,
         use_smart_leverage=True,
         force_close_end=False,
+        dynamic_risk_mode=profile.dynamic_risk_mode,
+        h1_config=profile.h1_config,
     )
 
     paper_closed = state["closed_trades"]
@@ -304,7 +356,13 @@ def replay_paper_vs_engine(
         stop_rel_tol=stop_rel_tol,
         qty_rel_tol=qty_rel_tol,
     )
-    mismatches = closed_mismatches + open_mismatches
+    h1_mismatches, paper_h1_state, engine_h1_state = _compare_h1_state(
+        state,
+        engine_res,
+        profile=profile,
+        qty_rel_tol=qty_rel_tol,
+    )
+    mismatches = closed_mismatches + open_mismatches + h1_mismatches
 
     return {
         "parity_passed": len(mismatches) == 0,
@@ -319,6 +377,8 @@ def replay_paper_vs_engine(
         "engine_open_count": len(engine_open),
         "paper_ending_equity": round(float(state["equity_usdt"]), 2),
         "engine_ending_equity": engine_res["ending_equity"],
+        "paper_h1_state": paper_h1_state,
+        "engine_h1_state": engine_h1_state,
         "max_diffs": {k: round(v, 8) for k, v in max_diffs.items()},
         "mismatches": mismatches,
         "trade_comparisons": trade_comparisons,
@@ -332,8 +392,8 @@ def verify_recorded_paper_db(
     start_ms: int,
     end_ms: int,
     *,
-    profile_name: str = "v3.1",
-    account_key: str = "default",
+    profile_name: str = ACTIVE_PAPER_PROFILE,
+    account_key: str | None = None,
     entry_rel_tol: float = 1e-6,
     stop_rel_tol: float = 1e-6,
     qty_rel_tol: float = 1e-4,
@@ -341,14 +401,15 @@ def verify_recorded_paper_db(
 ) -> dict[str, Any]:
     """Verify live SQLite `paper_trades` & `paper_positions` against engine reference."""
     profile = get_strategy_profile(profile_name)
+    resolved_account = account_key or profile.name
     db = StateDB(db_path)
     try:
-        recorded = db.load_paper_state(account_key=account_key)
+        recorded = db.load_paper_state(account_key=resolved_account)
     finally:
         db.close()
 
     if recorded is None:
-        raise ValueError(f"No recorded paper state found in {db_path} for account '{account_key}'")
+        raise ValueError(f"No recorded paper state found in {db_path} for account '{resolved_account}'")
 
     engine_res = simulate_portfolio(
         datasets,
@@ -372,6 +433,8 @@ def verify_recorded_paper_db(
         max_consecutive_losses=profile.max_consecutive_losses,
         use_smart_leverage=True,
         force_close_end=False,
+        dynamic_risk_mode=profile.dynamic_risk_mode,
+        h1_config=profile.h1_config,
     )
 
     closed_mismatches, trade_comparisons, max_diffs = _compare_closed_trades(
@@ -389,16 +452,24 @@ def verify_recorded_paper_db(
         stop_rel_tol=stop_rel_tol,
         qty_rel_tol=qty_rel_tol,
     )
-    mismatches = closed_mismatches + open_mismatches
+    h1_mismatches, paper_h1_state, engine_h1_state = _compare_h1_state(
+        recorded,
+        engine_res,
+        profile=profile,
+        qty_rel_tol=qty_rel_tol,
+    )
+    mismatches = closed_mismatches + open_mismatches + h1_mismatches
 
     return {
         "parity_passed": len(mismatches) == 0,
         "profile": profile.name,
-        "account_key": account_key,
+        "account_key": resolved_account,
         "paper_closed_count": len(recorded["closed_trades"]),
         "engine_closed_count": len(engine_res["trades"]),
         "paper_open_count": len(recorded["open_positions"]),
         "engine_open_count": len(engine_res["open_positions"]),
+        "paper_h1_state": paper_h1_state,
+        "engine_h1_state": engine_h1_state,
         "max_diffs": {k: round(v, 8) for k, v in max_diffs.items()},
         "mismatches": mismatches,
         "trade_comparisons": trade_comparisons,
@@ -408,7 +479,7 @@ def verify_recorded_paper_db(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Verify 1-for-1 paper_loop vs basket_4h signal/qty/stop parity")
-    parser.add_argument("--profile", type=str, default="v3.2-cta-core")
+    parser.add_argument("--profile", type=str, default=ACTIVE_PAPER_PROFILE)
     parser.add_argument("--dataset", type=str, default="365d", choices=["365d", "holdout"])
     parser.add_argument("--bars", type=int, default=240, help="Trailing 4H bars to replay (0 = full window)")
     args = parser.parse_args()
