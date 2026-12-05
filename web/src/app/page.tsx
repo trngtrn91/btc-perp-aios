@@ -12,6 +12,7 @@ import {
 import { useCallback, useEffect, useState } from "react";
 import { AdvisorPaperPositionRow } from "@/components/advisor/AdvisorPaperPositionRow";
 import { AdvisorSectionContainer } from "@/components/advisor/AdvisorSectionContainer";
+import { ClosedAdvisorTradesPanel } from "@/components/advisor/ClosedAdvisorTradesPanel";
 import { useAdvisorData } from "@/components/advisor/useAdvisorData";
 import {
   StatusBadge,
@@ -603,13 +604,17 @@ export default function LivePaperDashboardPage() {
               {openList.map((pos) => {
                 const liveDiag = paperScan?.diagnostics?.[pos.symbol];
                 const upnl = liveDiag?.unrealized_pnl_usdt;
+                const upnlPct =
+                  typeof upnl === "number" && pos.margin_allocated_usdt > 0
+                    ? (upnl / pos.margin_allocated_usdt) * 100
+                    : null;
                 const sleeve = pos.sleeve ?? "CTA";
                 return (
                 <div
                   key={`${pos.symbol}-${sleeve}`}
                   className="font-mono-tech flex flex-wrap items-center justify-between gap-3 border border-[#dde1e7] bg-white p-3.5 text-xs"
                 >
-                  <div className="flex items-center gap-2.5">
+                  <div className="flex flex-wrap items-center gap-2.5">
                     <span className="text-sm font-bold text-[#0b0c0f]">{pos.symbol}</span>
                     <span
                       className={`border px-1.5 py-0.5 text-[10px] font-semibold ${
@@ -629,7 +634,7 @@ export default function LivePaperDashboardPage() {
                     </span>
                     {typeof upnl === "number" ? (
                       <span
-                        className={`border px-1.5 py-0.5 text-[10px] font-semibold ${
+                        className={`tabular-nums border px-1.5 py-0.5 text-[10px] font-semibold ${
                           upnl >= 0
                             ? "border-emerald-300 bg-emerald-50 text-emerald-800"
                             : "border-rose-300 bg-rose-50 text-rose-800"
@@ -637,29 +642,33 @@ export default function LivePaperDashboardPage() {
                       >
                         uPnL {upnl >= 0 ? "+" : ""}
                         {formatUsd(upnl)}
+                        {upnlPct !== null ? ` (${upnlPct >= 0 ? "+" : ""}${upnlPct.toFixed(2)}%)` : ""}
                       </span>
                     ) : null}
                   </div>
                   <div className="flex flex-wrap gap-4 text-[11px] text-[#5c6370]">
                     <span>
-                      MARGIN <strong className="text-[#0b0c0f]">{formatUsd(pos.margin_allocated_usdt)}</strong>
+                      OPENED <strong className="tabular-nums text-[#0b0c0f]">{formatUtcShort(pos.opened_at_ms)}</strong>
                     </span>
                     <span>
-                      ENTRY <strong className="text-[#0b0c0f]">{pos.entry.toFixed(4)}</strong>
+                      MARGIN <strong className="tabular-nums text-[#0b0c0f]">{formatUsd(pos.margin_allocated_usdt)}</strong>
+                    </span>
+                    <span>
+                      ENTRY <strong className="tabular-nums text-[#0b0c0f]">{pos.entry.toFixed(4)}</strong>
                     </span>
                     {liveDiag?.live_price ? (
                       <span>
-                        MARK <strong className="text-[#0b0c0f]">{liveDiag.live_price.toFixed(4)}</strong>
+                        MARK <strong className="tabular-nums text-[#0b0c0f]">{liveDiag.live_price.toFixed(4)}</strong>
                       </span>
                     ) : null}
                     <span>
-                      TRAIL SL <strong className="text-rose-700">{pos.trail_stop.toFixed(4)}</strong>
+                      TRAIL SL <strong className="tabular-nums text-rose-700">{pos.trail_stop.toFixed(4)}</strong>
                     </span>
                     <span>
-                      LIQ <strong className="text-amber-700">{pos.est_liq_price.toFixed(4)}</strong>
+                      LIQ <strong className="tabular-nums text-amber-700">{pos.est_liq_price.toFixed(4)}</strong>
                     </span>
                     <span>
-                      RISK <strong className="text-[#0b0c0f]">{formatUsd(pos.risk_usdt)}</strong>
+                      RISK <strong className="tabular-nums text-[#0b0c0f]">{formatUsd(pos.risk_usdt)}</strong>
                     </span>
                   </div>
                 </div>
@@ -940,81 +949,91 @@ export default function LivePaperDashboardPage() {
         </div>
       </section>
 
-      {/* Live Closed PAPER Trades Ledger */}
-      <section className="space-y-3">
-        <div className="flex items-end justify-between border-b border-[#dde1e7] pb-2">
-          <div>
-            <div className="font-mono-tech text-[10px] tracking-[0.18em] text-[#5c6370] uppercase">
-              // LIVE PAPER EXECUTION LEDGER (NO BACKTEST DATA)
+      {/* Live Closed PAPER Trades + Closed Advisor Paper Trades (Side-by-Side) */}
+      <div className="grid grid-cols-1 gap-6 xl:grid-cols-2">
+        <section className="min-w-0 space-y-3">
+          <div className="flex items-end justify-between border-b border-[#dde1e7] pb-2">
+            <div>
+              <div className="font-mono-tech text-[10px] tracking-[0.18em] text-[#5c6370] uppercase">
+                // LIVE PAPER EXECUTION LEDGER (NO BACKTEST DATA)
+              </div>
+              <h2 className="text-lg font-bold tracking-tight text-[#0b0c0f]">
+                Closed Paper Trades ({closedTrades.length})
+              </h2>
             </div>
-            <h2 className="text-lg font-bold tracking-tight text-[#0b0c0f]">
-              Closed Paper Trades ({closedTrades.length})
-            </h2>
           </div>
-        </div>
 
-        <TechBracketBox className="overflow-x-auto">
-          <table className="w-full text-left text-xs">
-            <thead className="font-mono-tech border-b border-[#dde1e7] bg-[#f4f5f7] text-[10px] tracking-[0.14em] text-[#5c6370] uppercase">
-              <tr>
-                <th className="px-3 py-3">ID</th>
-                <th className="px-3 py-3">Symbol</th>
-                <th className="px-3 py-3">Opened (UTC)</th>
-                <th className="px-3 py-3">Dir</th>
-                <th className="px-3 py-3">Lev</th>
-                <th className="px-3 py-3">Legs</th>
-                <th className="px-3 py-3">Entry → Exit</th>
-                <th className="px-3 py-3">Fees / Fund</th>
-                <th className="px-3 py-3">Net PnL / R</th>
-                <th className="px-3 py-3">Equity</th>
-              </tr>
-            </thead>
-            <tbody className="font-mono-tech divide-y divide-[#dde1e7]">
-              {closedTrades.length === 0 ? (
+          <TechBracketBox className="overflow-x-auto">
+            <table className="w-full border-collapse text-left text-[11px]">
+              <thead className="font-mono-tech border-b border-[#dde1e7] bg-[#f4f5f7] text-[10px] tracking-[0.1em] text-[#5c6370] uppercase">
                 <tr>
-                  <td colSpan={10} className="px-4 py-10 text-center text-[#5c6370]">
-                    No closed PAPER trades yet. Click RUN 4H PAPER SCAN or leave run-paper-daemon.ps1 running.
-                  </td>
+                  <th className="px-2 py-2.5">Symbol</th>
+                  <th className="px-2 py-2.5">Opened</th>
+                  <th className="px-2 py-2.5">Dir</th>
+                  <th className="px-2 py-2.5">Lev</th>
+                  <th className="px-2 py-2.5">Entry → Exit</th>
+                  <th className="px-2 py-2.5">Fees / Fund</th>
+                  <th className="px-2 py-2.5">Net PnL / R</th>
+                  <th className="px-2 py-2.5">Equity</th>
                 </tr>
-              ) : (
-                [...closedTrades].reverse().map((t) => (
-                  <tr key={t.trade_id} className="hover:bg-white">
-                    <td className="px-3 py-2.5 font-semibold text-[#0b0c0f]">{t.trade_id}</td>
-                    <td className="px-3 py-2.5 font-bold text-[#0b0c0f]">
-                      {t.symbol}{" "}
-                      <span className="text-[10px] font-normal text-[#5c6370]">
-                        [{t.sleeve ?? "CTA"}]
-                      </span>
+              </thead>
+              <tbody className="font-mono-tech divide-y divide-[#dde1e7]">
+                {closedTrades.length === 0 ? (
+                  <tr>
+                    <td colSpan={8} className="px-4 py-10 text-center text-xs text-[#5c6370]">
+                      No closed PAPER trades yet. Click RUN 4H PAPER SCAN or leave run-paper-daemon.ps1 running.
                     </td>
-                    <td className="px-3 py-2.5 text-[#5c6370]">{formatUtcShort(t.opened_at_ms)}</td>
-                    <td className="px-3 py-2.5">
-                      <StatusBadge status={t.direction} />
-                    </td>
-                    <td className="px-3 py-2.5 font-semibold text-cyan-800">{t.leverage ?? 5}x</td>
-                    <td className="px-3 py-2.5">{t.legs_filled}/3</td>
-                    <td className="px-3 py-2.5">
-                      {t.entry} → {t.exit}
-                    </td>
-                    <td className="px-3 py-2.5 text-[#5c6370]">
-                      -{formatUsd(t.fees)} / {t.funding >= 0 ? "+" : ""}
-                      {formatUsd(t.funding)}
-                    </td>
-                    <td
-                      className={`px-3 py-2.5 font-semibold ${
-                        t.net_pnl >= 0 ? "text-emerald-700" : "text-rose-700"
-                      }`}
-                    >
-                      {formatUsd(t.net_pnl)} ({t.net_r >= 0 ? "+" : ""}
-                      {t.net_r}R)
-                    </td>
-                    <td className="px-3 py-2.5">{formatUsd(t.equity_after)}</td>
                   </tr>
-                ))
-              )}
-            </tbody>
-          </table>
-        </TechBracketBox>
-      </section>
+                ) : (
+                  [...closedTrades].reverse().map((t) => (
+                    <tr key={t.trade_id} className="hover:bg-white">
+                      <td className="px-2 py-2 font-bold text-[#0b0c0f]">
+                        {t.symbol.replace(/USDT$/, "")}{" "}
+                        <span className="text-[10px] font-normal text-[#5c6370]">
+                          [{t.sleeve ?? "CTA"}]
+                        </span>
+                      </td>
+                      <td className="tabular-nums whitespace-nowrap px-2 py-2 text-[#5c6370]">
+                        {formatUtcShort(t.opened_at_ms).replace(" UTC", "")}
+                      </td>
+                      <td className="px-2 py-2">
+                        <StatusBadge status={t.direction} />
+                      </td>
+                      <td className="tabular-nums px-2 py-2 font-semibold text-cyan-800">
+                        {t.leverage ?? 5}x
+                      </td>
+                      <td className="tabular-nums whitespace-nowrap px-2 py-2">
+                        {t.entry.toFixed(2)} → {t.exit.toFixed(2)}
+                      </td>
+                      <td className="tabular-nums whitespace-nowrap px-2 py-2 text-[#5c6370]">
+                        -{formatUsd(t.fees)}/{t.funding >= 0 ? "+" : ""}
+                        {formatUsd(t.funding)}
+                      </td>
+                      <td
+                        className={`tabular-nums whitespace-nowrap px-2 py-2 font-semibold ${
+                          t.net_pnl >= 0 ? "text-emerald-700" : "text-rose-700"
+                        }`}
+                      >
+                        {formatUsd(t.net_pnl)} ({t.net_r >= 0 ? "+" : ""}
+                        {t.net_r}R)
+                      </td>
+                      <td className="tabular-nums whitespace-nowrap px-2 py-2">
+                        {formatUsd(t.equity_after)}
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </TechBracketBox>
+        </section>
+
+        <ClosedAdvisorTradesPanel
+          positions={advisor.data?.closed_paper_positions ?? []}
+          totalRealizedPnl={advisor.data?.status.advisor_realized_pnl_usdt ?? 0}
+          totalClosedCount={advisor.data?.status.closed_paper_count ?? 0}
+        />
+      </div>
 
       <AdvisorSectionContainer advisor={advisor} />
 
