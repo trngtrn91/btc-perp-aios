@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
@@ -146,7 +147,7 @@ def is_watched_chat(
         cleaned = str(target).strip()
         if not cleaned:
             continue
-        if cleaned.lstrip("-").isdigit():
+        if re.fullmatch(r"-?\d+", cleaned):
             if cid_str == cleaned:
                 return True
         elif uname_norm and uname_norm == cleaned.lstrip("@").lower():
@@ -171,12 +172,14 @@ async def run_telethon_listener(config: AdvisorConfig, processor: TelethonSignal
         config.telethon_api_hash,
     )
 
-    watch_cache: dict[str, Any] = {"ts": 0.0, "chats": list(config.watch_chat_ids)}
+    watch_cache: dict[str, Any] = {"ts": -5.0, "chats": list(config.watch_chat_ids)}
 
-    def _current_watch_chats() -> list[str]:
+    async def _current_watch_chats() -> list[str]:
         now_mono = time.monotonic()
         if (now_mono - float(watch_cache["ts"])) >= 5.0:
-            watch_cache["chats"] = processor.db.get_watch_chats(fallback=config.watch_chat_ids)
+            watch_cache["chats"] = await asyncio.to_thread(
+                processor.db.get_watch_chats, fallback=config.watch_chat_ids
+            )
             watch_cache["ts"] = now_mono
         return list(watch_cache["chats"])
 
@@ -185,7 +188,7 @@ async def run_telethon_listener(config: AdvisorConfig, processor: TelethonSignal
         text = str(getattr(event, "raw_text", "") or "").strip()
         if not text:
             return
-        watch_chats = _current_watch_chats()
+        watch_chats = await _current_watch_chats()
         if not watch_chats:
             return
         chat = await event.get_chat()

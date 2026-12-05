@@ -36,7 +36,7 @@ export function AdvisorPaperPositionRow({
     upnl = gross - pos.fees_paid_usdt - estExitFee;
   }
   const upnlPct =
-    typeof upnl === "number" && pos.margin_allocated_usdt > 0
+    typeof upnl === "number" && Number.isFinite(upnl) && pos.margin_allocated_usdt > 0
       ? (upnl / pos.margin_allocated_usdt) * 100
       : null;
 

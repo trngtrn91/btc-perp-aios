@@ -40,17 +40,17 @@ export function ClosedAdvisorTradesPanel({
       </div>
 
       <TechBracketBox className="overflow-x-auto bg-white">
-        <table className="w-full border-collapse text-left text-[11px]">
-          <thead className="font-mono-tech border-b border-[#dde1e7] bg-[#f4f5f7] text-[10px] tracking-[0.1em] text-[#5c6370] uppercase">
+        <table className="w-full border-collapse text-left text-[10.5px]">
+          <thead className="font-mono-tech border-b border-[#dde1e7] bg-[#f4f5f7] text-[9.5px] tracking-[0.05em] text-[#5c6370] uppercase">
             <tr>
-              <th className="px-2 py-2.5">Symbol</th>
-              <th className="px-2 py-2.5">Opened</th>
-              <th className="px-2 py-2.5">Dir</th>
-              <th className="px-2 py-2.5">Lev</th>
-              <th className="px-2 py-2.5">Entry → Exit</th>
-              <th className="px-2 py-2.5">Fees</th>
-              <th className="px-2 py-2.5">Net PnL / R</th>
-              <th className="px-2 py-2.5">Status</th>
+              <th className="px-1.5 py-2.5">Symbol</th>
+              <th className="px-1.5 py-2.5">Opened</th>
+              <th className="px-1.5 py-2.5">Dir</th>
+              <th className="px-1.5 py-2.5">Lev</th>
+              <th className="px-1.5 py-2.5">Entry → Exit</th>
+              <th className="px-1.5 py-2.5">Fees</th>
+              <th className="px-1.5 py-2.5">Net PnL / R</th>
+              <th className="px-1.5 py-2.5">Status</th>
             </tr>
           </thead>
           <tbody className="font-mono-tech divide-y divide-[#dde1e7]">
@@ -66,27 +66,27 @@ export function ClosedAdvisorTradesPanel({
                 const rMult = pos.realized_r_multiple ?? 0;
                 return (
                   <tr key={pos.position_id} className="hover:bg-[#f8fafc]">
-                    <td className="px-2 py-2 font-bold text-[#0b0c0f]">
+                    <td className="px-1.5 py-2 font-bold text-[#0b0c0f]">
                       {pos.symbol.replace(/USDT$/, "")}
                     </td>
-                    <td className="tabular-nums whitespace-nowrap px-2 py-2 text-[#5c6370]">
+                    <td className="tabular-nums whitespace-nowrap px-1.5 py-2 text-[#5c6370]">
                       {formatIsoUtcShort(pos.opened_at_utc).replace(" UTC", "")}
                     </td>
-                    <td className="px-2 py-2">
+                    <td className="px-1.5 py-2">
                       <StatusBadge status={pos.direction} />
                     </td>
-                    <td className="tabular-nums px-2 py-2 font-semibold text-cyan-800">
+                    <td className="tabular-nums px-1.5 py-2 font-semibold text-cyan-800">
                       {pos.leverage.toFixed(0)}x
                     </td>
-                    <td className="tabular-nums whitespace-nowrap px-2 py-2 text-[#0b0c0f]">
+                    <td className="tabular-nums whitespace-nowrap px-1.5 py-2 text-[#0b0c0f]">
                       {formatPrice(pos.entry_price)} →{" "}
                       {pos.exit_price !== null ? formatPrice(pos.exit_price) : "—"}
                     </td>
-                    <td className="tabular-nums whitespace-nowrap px-2 py-2 text-[#5c6370]">
+                    <td className="tabular-nums whitespace-nowrap px-1.5 py-2 text-[#5c6370]">
                       -{formatUsd(pos.fees_paid_usdt)}
                     </td>
                     <td
-                      className={`tabular-nums whitespace-nowrap px-2 py-2 font-semibold ${
+                      className={`tabular-nums whitespace-nowrap px-1.5 py-2 font-semibold ${
                         pnl >= 0 ? "text-emerald-700" : "text-rose-700"
                       }`}
                     >
@@ -94,7 +94,7 @@ export function ClosedAdvisorTradesPanel({
                       {formatUsd(pnl)} ({rMult >= 0 ? "+" : ""}
                       {rMult.toFixed(2)}R)
                     </td>
-                    <td className="px-2 py-2">
+                    <td className="px-1.5 py-2">
                       <StatusBadge
                         status={pos.status}
                         label={pos.status.replace("CLOSED_", "")}

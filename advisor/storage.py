@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
 import threading
 import uuid
@@ -550,13 +551,19 @@ class AdvisorDB:
     @staticmethod
     def _normalize_watch_chat(raw_chat: str) -> str:
         cleaned = str(raw_chat or "").strip()
-        if not cleaned or any(ord(ch) < 32 for ch in cleaned):
-            raise ValueError("Watch chat ID or @username must be a non-empty single-line string")
+        if (
+            not cleaned
+            or len(cleaned) > 128
+            or any(ord(ch) < 32 or ch.isspace() for ch in cleaned)
+        ):
+            raise ValueError(
+                "Watch chat ID or @username must be a non-empty single-token string (<=128 chars)"
+            )
         return cleaned
 
     @staticmethod
     def _watch_chat_key(item: str) -> str:
-        if item.lstrip("-").isdigit():
+        if re.fullmatch(r"-?\d+", item):
             return item
         return item.lstrip("@").lower()
 
@@ -663,67 +670,6 @@ class AdvisorDB:
             except Exception:
                 self.conn.rollback()
                 raise
-
-    @staticmethod
-    def _normalize_watch_chat(raw_chat: str) -> str:
-        cleaned = str(raw_chat or "").strip()
-        if not cleaned or any(ord(ch) < 32 for ch in cleaned):
-            raise ValueError("Watch chat ID or @username must be a non-empty single-line string")
-        return cleaned
-
-    @staticmethod
-    def _watch_chat_key(item: str) -> str:
-        if item.lstrip("-").isdigit():
-            return item
-        return item.lstrip("@").lower()
-
-    def get_watch_chats(self, fallback: Sequence[str] = ()) -> list[str]:
-        stored = self.get_kv(TELETHON_WATCH_CHATS_KV_KEY)
-        if isinstance(stored, list):
-            return [str(x).strip() for x in stored if str(x).strip()]
-        return [str(x).strip() for x in fallback if str(x).strip()]
-
-    def add_watch_chat(
-        self,
-        raw_chat: str,
-        *,
-        fallback: Sequence[str] = (),
-        now_utc: datetime | None = None,
-    ) -> list[str]:
-        cleaned = self._normalize_watch_chat(raw_chat)
-        target_key = self._watch_chat_key(cleaned)
-
-        def _mut(current: Any) -> list[str]:
-            base = (
-                [str(x).strip() for x in current if str(x).strip()]
-                if isinstance(current, list)
-                else [str(x).strip() for x in fallback if str(x).strip()]
-            )
-            if any(self._watch_chat_key(item) == target_key for item in base):
-                return base
-            return [*base, cleaned]
-
-        return list(self.update_kv_atomic(TELETHON_WATCH_CHATS_KV_KEY, _mut, now_utc=now_utc))
-
-    def remove_watch_chat(
-        self,
-        raw_chat: str,
-        *,
-        fallback: Sequence[str] = (),
-        now_utc: datetime | None = None,
-    ) -> list[str]:
-        cleaned = self._normalize_watch_chat(raw_chat)
-        target_key = self._watch_chat_key(cleaned)
-
-        def _mut(current: Any) -> list[str]:
-            base = (
-                [str(x).strip() for x in current if str(x).strip()]
-                if isinstance(current, list)
-                else [str(x).strip() for x in fallback if str(x).strip()]
-            )
-            return [item for item in base if self._watch_chat_key(item) != target_key]
-
-        return list(self.update_kv_atomic(TELETHON_WATCH_CHATS_KV_KEY, _mut, now_utc=now_utc))
 
     def get_daily_llm_count(self, date_utc: str) -> int:
         with self._lock:
@@ -893,13 +839,19 @@ class AdvisorDB:
     @staticmethod
     def _normalize_watch_chat(raw_chat: str) -> str:
         cleaned = str(raw_chat or "").strip()
-        if not cleaned or any(ord(ch) < 32 for ch in cleaned):
-            raise ValueError("Watch chat ID or @username must be a non-empty single-line string")
+        if (
+            not cleaned
+            or len(cleaned) > 128
+            or any(ord(ch) < 32 or ch.isspace() for ch in cleaned)
+        ):
+            raise ValueError(
+                "Watch chat ID or @username must be a non-empty single-token string (<=128 chars)"
+            )
         return cleaned
 
     @staticmethod
     def _watch_chat_key(item: str) -> str:
-        if item.lstrip("-").isdigit():
+        if re.fullmatch(r"-?\d+", item):
             return item
         return item.lstrip("@").lower()
 

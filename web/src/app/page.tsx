@@ -605,7 +605,7 @@ export default function LivePaperDashboardPage() {
                 const liveDiag = paperScan?.diagnostics?.[pos.symbol];
                 const upnl = liveDiag?.unrealized_pnl_usdt;
                 const upnlPct =
-                  typeof upnl === "number" && pos.margin_allocated_usdt > 0
+                  typeof upnl === "number" && Number.isFinite(upnl) && pos.margin_allocated_usdt > 0
                     ? (upnl / pos.margin_allocated_usdt) * 100
                     : null;
                 const sleeve = pos.sleeve ?? "CTA";
@@ -964,17 +964,17 @@ export default function LivePaperDashboardPage() {
           </div>
 
           <TechBracketBox className="overflow-x-auto">
-            <table className="w-full border-collapse text-left text-[11px]">
-              <thead className="font-mono-tech border-b border-[#dde1e7] bg-[#f4f5f7] text-[10px] tracking-[0.1em] text-[#5c6370] uppercase">
+            <table className="w-full border-collapse text-left text-[10.5px]">
+              <thead className="font-mono-tech border-b border-[#dde1e7] bg-[#f4f5f7] text-[9.5px] tracking-[0.05em] text-[#5c6370] uppercase">
                 <tr>
-                  <th className="px-2 py-2.5">Symbol</th>
-                  <th className="px-2 py-2.5">Opened</th>
-                  <th className="px-2 py-2.5">Dir</th>
-                  <th className="px-2 py-2.5">Lev</th>
-                  <th className="px-2 py-2.5">Entry → Exit</th>
-                  <th className="px-2 py-2.5">Fees / Fund</th>
-                  <th className="px-2 py-2.5">Net PnL / R</th>
-                  <th className="px-2 py-2.5">Equity</th>
+                  <th className="px-1.5 py-2.5">Symbol</th>
+                  <th className="px-1.5 py-2.5">Opened</th>
+                  <th className="px-1.5 py-2.5">Dir</th>
+                  <th className="px-1.5 py-2.5">Lev</th>
+                  <th className="px-1.5 py-2.5">Entry → Exit</th>
+                  <th className="px-1.5 py-2.5">Fees / Fund</th>
+                  <th className="px-1.5 py-2.5">Net PnL / R</th>
+                  <th className="px-1.5 py-2.5">Equity</th>
                 </tr>
               </thead>
               <tbody className="font-mono-tech divide-y divide-[#dde1e7]">
@@ -987,37 +987,37 @@ export default function LivePaperDashboardPage() {
                 ) : (
                   [...closedTrades].reverse().map((t) => (
                     <tr key={t.trade_id} className="hover:bg-white">
-                      <td className="px-2 py-2 font-bold text-[#0b0c0f]">
+                      <td className="px-1.5 py-2 font-bold text-[#0b0c0f]">
                         {t.symbol.replace(/USDT$/, "")}{" "}
                         <span className="text-[10px] font-normal text-[#5c6370]">
                           [{t.sleeve ?? "CTA"}]
                         </span>
                       </td>
-                      <td className="tabular-nums whitespace-nowrap px-2 py-2 text-[#5c6370]">
+                      <td className="tabular-nums whitespace-nowrap px-1.5 py-2 text-[#5c6370]">
                         {formatUtcShort(t.opened_at_ms).replace(" UTC", "")}
                       </td>
-                      <td className="px-2 py-2">
+                      <td className="px-1.5 py-2">
                         <StatusBadge status={t.direction} />
                       </td>
-                      <td className="tabular-nums px-2 py-2 font-semibold text-cyan-800">
+                      <td className="tabular-nums px-1.5 py-2 font-semibold text-cyan-800">
                         {t.leverage ?? 5}x
                       </td>
-                      <td className="tabular-nums whitespace-nowrap px-2 py-2">
+                      <td className="tabular-nums whitespace-nowrap px-1.5 py-2">
                         {t.entry.toFixed(2)} → {t.exit.toFixed(2)}
                       </td>
-                      <td className="tabular-nums whitespace-nowrap px-2 py-2 text-[#5c6370]">
+                      <td className="tabular-nums whitespace-nowrap px-1.5 py-2 text-[#5c6370]">
                         -{formatUsd(t.fees)}/{t.funding >= 0 ? "+" : ""}
                         {formatUsd(t.funding)}
                       </td>
                       <td
-                        className={`tabular-nums whitespace-nowrap px-2 py-2 font-semibold ${
+                        className={`tabular-nums whitespace-nowrap px-1.5 py-2 font-semibold ${
                           t.net_pnl >= 0 ? "text-emerald-700" : "text-rose-700"
                         }`}
                       >
                         {formatUsd(t.net_pnl)} ({t.net_r >= 0 ? "+" : ""}
                         {t.net_r}R)
                       </td>
-                      <td className="tabular-nums whitespace-nowrap px-2 py-2">
+                      <td className="tabular-nums whitespace-nowrap px-1.5 py-2">
                         {formatUsd(t.equity_after)}
                       </td>
                     </tr>

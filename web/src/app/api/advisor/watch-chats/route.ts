@@ -22,7 +22,7 @@ function fallbackWatchChats(): string[] {
 
 function normalizeChatInput(raw: unknown): string {
   const s = typeof raw === "string" ? raw.trim() : "";
-  if (!s || /[\r\n\x00-\x1f]/.test(s)) {
+  if (!s || s.length > 128 || /[\r\n\x00-\x1f\s]/.test(s)) {
     return "";
   }
   return s;
