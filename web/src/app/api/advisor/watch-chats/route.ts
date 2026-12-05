@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import path from "node:path";
 import { NextResponse } from "next/server";
 import {
   openAdvisorDbReadWrite,
@@ -55,12 +56,7 @@ async function handleWatchChatMutation(request: Request, mode: "ADD" | "REMOVE")
   }
 
   const { absolute: dbPath } = resolveDbPath();
-  if (!fs.existsSync(dbPath)) {
-    return NextResponse.json(
-      { error: "Advisor database not initialized yet" },
-      { status: 404 },
-    );
-  }
+  fs.mkdirSync(path.dirname(dbPath), { recursive: true });
 
   let db: NodeSqliteDatabase | null = null;
   try {

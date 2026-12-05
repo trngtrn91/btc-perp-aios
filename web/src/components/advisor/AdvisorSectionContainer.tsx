@@ -130,7 +130,6 @@ export function AdvisorSectionContainer({ advisor }: AdvisorSectionContainerProp
           />
 
           <TelethonWatchlistCard
-            available={data.available}
             watchChats={data.watch_chats ?? []}
             isBusy={busyWatchChat}
             onAdd={addWatchChat}

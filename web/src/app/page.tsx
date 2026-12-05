@@ -982,7 +982,7 @@ export default function LivePaperDashboardPage() {
                 {closedTrades.length === 0 ? (
                   <tr>
                     <td colSpan={8} className="px-4 py-10 text-center text-xs text-[#5c6370]">
-                      No closed PAPER trades yet. Click RUN 4H PAPER SCAN or leave run-paper-daemon.ps1 running.
+                      No closed PAPER trades yet.
                     </td>
                   </tr>
                 ) : (
