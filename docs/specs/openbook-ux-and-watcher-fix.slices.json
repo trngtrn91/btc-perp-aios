@@ -1,0 +1,71 @@
+{
+  "spec": "docs/specs/openbook-ux-and-watcher-fix.md",
+  "feature": "openbook-ux-and-watcher-fix",
+  "branch": "feat/openbook-ux-and-watcher-fix",
+  "slices": [
+    {
+      "id": "slice-1-stale-bar-entry-guard",
+      "title": "Live Stale-Bar Entry Guard in paper_loop",
+      "depends_on": [],
+      "allowed_files": [
+        "engine/execution/paper_loop.py",
+        "tests/test_session3_hardening.py",
+        "tests/test_advisor_guardrails.py"
+      ],
+      "verify_cmd": "python -m unittest discover -s tests -p \"test_*.py\" -v"
+    },
+    {
+      "id": "slice-2-watcher-account-key-fix",
+      "title": "Resolve Active Core account_key in ReadOnlyCoreReader",
+      "depends_on": ["slice-1-stale-bar-entry-guard"],
+      "allowed_files": [
+        "advisor/storage.py",
+        "tests/test_advisor_storage.py",
+        "tests/test_advisor_open_book_watcher.py"
+      ],
+      "verify_cmd": "python -m unittest discover -s tests -p \"test_advisor_*.py\" -v"
+    },
+    {
+      "id": "slice-3-telethon-watchlist-backend",
+      "title": "Dynamic Telethon Watchlist Storage & API",
+      "depends_on": ["slice-2-watcher-account-key-fix"],
+      "allowed_files": [
+        "advisor/storage.py",
+        "advisor/ingestors/telethon_listener.py",
+        "advisor/cli.py",
+        "web/src/app/api/advisor/route.ts",
+        "web/src/app/api/advisor/watch-chats/route.ts",
+        "tests/test_advisor_storage.py",
+        "tests/test_advisor_telethon_listener.py"
+      ],
+      "verify_cmd": "python -m unittest discover -s tests -p \"test_advisor_*.py\" -v"
+    },
+    {
+      "id": "slice-4-openbook-and-advisor-ux",
+      "title": "Open Book Timestamp + uPnL %, Card Dedup, Collapsible Intel/Audit, Watchlist UI",
+      "depends_on": ["slice-3-telethon-watchlist-backend"],
+      "allowed_files": [
+        "web/src/app/page.tsx",
+        "web/src/components/advisor/types.ts",
+        "web/src/components/advisor/useAdvisorData.ts",
+        "web/src/components/advisor/AdvisorPaperPositionRow.tsx",
+        "web/src/components/advisor/ActiveIntelList.tsx",
+        "web/src/components/advisor/SignalAuditTable.tsx",
+        "web/src/components/advisor/TelethonWatchlistCard.tsx",
+        "web/src/components/advisor/AdvisorSectionContainer.tsx"
+      ],
+      "verify_cmd": "cd web; npx.cmd tsc --noEmit --noUnusedLocals --noUnusedParameters"
+    },
+    {
+      "id": "slice-5-closed-trades-dual-column",
+      "title": "Side-by-Side Closed Paper & Advisor Trades (No Legs, Zero H-Scroll)",
+      "depends_on": ["slice-4-openbook-and-advisor-ux"],
+      "allowed_files": [
+        "web/src/app/page.tsx",
+        "web/src/components/advisor/ClosedAdvisorTradesPanel.tsx",
+        "web/src/components/advisor/AdvisorSectionContainer.tsx"
+      ],
+      "verify_cmd": "cd web; npx.cmd tsc --noEmit --noUnusedLocals --noUnusedParameters"
+    }
+  ]
+}
