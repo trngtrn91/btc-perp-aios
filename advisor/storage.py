@@ -2,16 +2,20 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
 import threading
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from engine.strategy.profiles import ACTIVE_PAPER_PROFILE
+
 ADVISOR_SIDE_FRICTION = 0.0006  # 0.04% taker fee + 0.02% slippage matching core paper loop
 OPEN_BOOK_WATCHER_KV_KEY = "open_book_watcher_state_v1"
+TELETHON_WATCH_CHATS_KV_KEY = "telethon_watch_chats_v1"
 
 from advisor.models import (
     CorePositionSnapshot,
@@ -544,6 +548,104 @@ class AdvisorDB:
                 self.conn.rollback()
                 raise
 
+    @staticmethod
+    def _normalize_watch_chat(raw_chat: str) -> str:
+        cleaned = str(raw_chat or "").strip()
+        if (
+            not cleaned
+            or len(cleaned) > 128
+            or any(ord(ch) < 32 or ch.isspace() for ch in cleaned)
+        ):
+            raise ValueError(
+                "Enter a numeric Telegram chat ID (e.g. -1001234567890) or valid @username (5-32 chars)"
+            )
+        if re.fullmatch(r"-?\d{4,20}", cleaned):
+            return cleaned
+        tme_match = re.fullmatch(
+            r"(?:https?://)?(?:www\.)?(?:t\.me|telegram\.me)/([^/?#]+)/?",
+            cleaned,
+            re.IGNORECASE,
+        )
+        if tme_match:
+            slug = tme_match.group(1)
+            if slug.startswith("+") or slug.lower() in {"joinchat", "c"}:
+                raise ValueError(
+                    "Private Telegram links cannot be watched by URL — enter the numeric chat ID (e.g. -1001234567890) instead"
+                )
+            if re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{4,31}", slug):
+                return f"@{slug}"
+            raise ValueError(
+                "Enter a numeric Telegram chat ID (e.g. -1001234567890) or valid @username (5-32 chars)"
+            )
+        user_match = re.fullmatch(r"@([A-Za-z][A-Za-z0-9_]{4,31})", cleaned)
+        if user_match:
+            return f"@{user_match.group(1)}"
+        raise ValueError(
+            "Enter a numeric Telegram chat ID (e.g. -1001234567890) or valid @username (5-32 chars)"
+        )
+
+    @staticmethod
+    def _watch_chat_key(item: str) -> str:
+        if re.fullmatch(r"-?\d+", item):
+            return item
+        return item.lstrip("@").lower()
+
+    def get_watch_chats(self, fallback: Sequence[str] = ()) -> list[str]:
+        stored = self.get_kv(TELETHON_WATCH_CHATS_KV_KEY)
+        if isinstance(stored, list):
+            return [str(x).strip() for x in stored if str(x).strip()]
+        return [str(x).strip() for x in fallback if str(x).strip()]
+
+    def add_watch_chat(
+        self,
+        raw_chat: str,
+        *,
+        fallback: Sequence[str] = (),
+        now_utc: datetime | None = None,
+    ) -> list[str]:
+        cleaned = self._normalize_watch_chat(raw_chat)
+        target_key = self._watch_chat_key(cleaned)
+
+        def _mut(current: Any) -> list[str]:
+            base = (
+                [str(x).strip() for x in current if str(x).strip()]
+                if isinstance(current, list)
+                else [str(x).strip() for x in fallback if str(x).strip()]
+            )
+            if any(self._watch_chat_key(item) == target_key for item in base):
+                return base
+            return [*base, cleaned]
+
+        return list(self.update_kv_atomic(TELETHON_WATCH_CHATS_KV_KEY, _mut, now_utc=now_utc))
+
+    def remove_watch_chat(
+        self,
+        raw_chat: str,
+        *,
+        fallback: Sequence[str] = (),
+        now_utc: datetime | None = None,
+    ) -> list[str]:
+        raw_str = str(raw_chat or "").strip()
+        if not raw_str or any(ord(ch) < 32 or ch.isspace() for ch in raw_str):
+            raise ValueError(
+                "Enter a numeric Telegram chat ID (e.g. -1001234567890) or valid @username (5-32 chars)"
+            )
+        try:
+            cleaned = self._normalize_watch_chat(raw_str)
+        except ValueError:
+            cleaned = raw_str
+        target_key = self._watch_chat_key(cleaned)
+
+        def _mut(current: Any) -> list[str]:
+            base = (
+                [str(x).strip() for x in current if str(x).strip()]
+                if isinstance(current, list)
+                else [str(x).strip() for x in fallback if str(x).strip()]
+            )
+            return [item for item in base if self._watch_chat_key(item) != target_key]
+
+        return list(self.update_kv_atomic(TELETHON_WATCH_CHATS_KV_KEY, _mut, now_utc=now_utc))
+
     def record_notified_advisor_open(
         self,
         position: Mapping[str, Any],
@@ -765,6 +867,104 @@ class AdvisorDB:
                 self.conn.rollback()
                 raise
 
+    @staticmethod
+    def _normalize_watch_chat(raw_chat: str) -> str:
+        cleaned = str(raw_chat or "").strip()
+        if (
+            not cleaned
+            or len(cleaned) > 128
+            or any(ord(ch) < 32 or ch.isspace() for ch in cleaned)
+        ):
+            raise ValueError(
+                "Enter a numeric Telegram chat ID (e.g. -1001234567890) or valid @username (5-32 chars)"
+            )
+        if re.fullmatch(r"-?\d{4,20}", cleaned):
+            return cleaned
+        tme_match = re.fullmatch(
+            r"(?:https?://)?(?:www\.)?(?:t\.me|telegram\.me)/([^/?#]+)/?",
+            cleaned,
+            re.IGNORECASE,
+        )
+        if tme_match:
+            slug = tme_match.group(1)
+            if slug.startswith("+") or slug.lower() in {"joinchat", "c"}:
+                raise ValueError(
+                    "Private Telegram links cannot be watched by URL — enter the numeric chat ID (e.g. -1001234567890) instead"
+                )
+            if re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{4,31}", slug):
+                return f"@{slug}"
+            raise ValueError(
+                "Enter a numeric Telegram chat ID (e.g. -1001234567890) or valid @username (5-32 chars)"
+            )
+        user_match = re.fullmatch(r"@([A-Za-z][A-Za-z0-9_]{4,31})", cleaned)
+        if user_match:
+            return f"@{user_match.group(1)}"
+        raise ValueError(
+            "Enter a numeric Telegram chat ID (e.g. -1001234567890) or valid @username (5-32 chars)"
+        )
+
+    @staticmethod
+    def _watch_chat_key(item: str) -> str:
+        if re.fullmatch(r"-?\d+", item):
+            return item
+        return item.lstrip("@").lower()
+
+    def get_watch_chats(self, fallback: Sequence[str] = ()) -> list[str]:
+        stored = self.get_kv(TELETHON_WATCH_CHATS_KV_KEY)
+        if isinstance(stored, list):
+            return [str(x).strip() for x in stored if str(x).strip()]
+        return [str(x).strip() for x in fallback if str(x).strip()]
+
+    def add_watch_chat(
+        self,
+        raw_chat: str,
+        *,
+        fallback: Sequence[str] = (),
+        now_utc: datetime | None = None,
+    ) -> list[str]:
+        cleaned = self._normalize_watch_chat(raw_chat)
+        target_key = self._watch_chat_key(cleaned)
+
+        def _mut(current: Any) -> list[str]:
+            base = (
+                [str(x).strip() for x in current if str(x).strip()]
+                if isinstance(current, list)
+                else [str(x).strip() for x in fallback if str(x).strip()]
+            )
+            if any(self._watch_chat_key(item) == target_key for item in base):
+                return base
+            return [*base, cleaned]
+
+        return list(self.update_kv_atomic(TELETHON_WATCH_CHATS_KV_KEY, _mut, now_utc=now_utc))
+
+    def remove_watch_chat(
+        self,
+        raw_chat: str,
+        *,
+        fallback: Sequence[str] = (),
+        now_utc: datetime | None = None,
+    ) -> list[str]:
+        raw_str = str(raw_chat or "").strip()
+        if not raw_str or any(ord(ch) < 32 or ch.isspace() for ch in raw_str):
+            raise ValueError(
+                "Enter a numeric Telegram chat ID (e.g. -1001234567890) or valid @username (5-32 chars)"
+            )
+        try:
+            cleaned = self._normalize_watch_chat(raw_str)
+        except ValueError:
+            cleaned = raw_str
+        target_key = self._watch_chat_key(cleaned)
+
+        def _mut(current: Any) -> list[str]:
+            base = (
+                [str(x).strip() for x in current if str(x).strip()]
+                if isinstance(current, list)
+                else [str(x).strip() for x in fallback if str(x).strip()]
+            )
+            return [item for item in base if self._watch_chat_key(item) != target_key]
+
+        return list(self.update_kv_atomic(TELETHON_WATCH_CHATS_KV_KEY, _mut, now_utc=now_utc))
+
     def list_open_paper_positions(self) -> list[dict[str, Any]]:
         with self._lock:
             rows = self.conn.execute(
@@ -959,6 +1159,28 @@ class ReadOnlyCoreReader:
         except Exception:
             return None
 
+    @staticmethod
+    def _resolve_account_key(conn: sqlite3.Connection, requested_key: str) -> str:
+        hit = conn.execute(
+            "SELECT account_key FROM paper_account_state WHERE account_key = ? LIMIT 1",
+            (requested_key,),
+        ).fetchone()
+        if hit is not None:
+            return str(hit["account_key"])
+        if requested_key == "default":
+            active_hit = conn.execute(
+                "SELECT account_key FROM paper_account_state WHERE account_key = ? LIMIT 1",
+                (ACTIVE_PAPER_PROFILE,),
+            ).fetchone()
+            if active_hit is not None:
+                return str(active_hit["account_key"])
+            latest_hit = conn.execute(
+                "SELECT account_key FROM paper_account_state ORDER BY updated_at_utc DESC LIMIT 1"
+            ).fetchone()
+            if latest_hit is not None:
+                return str(latest_hit["account_key"])
+        return requested_key
+
     def load_snapshot(
         self, account_key: str = "default", *, now_utc: datetime | None = None
     ) -> CoreStateSnapshot:
@@ -976,17 +1198,23 @@ class ReadOnlyCoreReader:
         if self.state_db_path.is_file():
             conn = self._connect_ro()
             try:
+                resolved_key = self._resolve_account_key(conn, account_key)
                 acc = conn.execute(
                     "SELECT * FROM paper_account_state WHERE account_key = ?",
-                    (account_key,),
+                    (resolved_key,),
                 ).fetchone()
                 pos_rows = conn.execute(
                     "SELECT pos_key, payload_json FROM paper_positions WHERE account_key = ? ORDER BY opened_at_ms ASC",
-                    (account_key,),
+                    (resolved_key,),
                 ).fetchall()
                 dr_row = conn.execute(
-                    "SELECT * FROM daily_risk_state ORDER BY date_utc DESC LIMIT 1"
+                    "SELECT * FROM daily_risk_state WHERE account_key = ? ORDER BY date_utc DESC LIMIT 1",
+                    (resolved_key,),
                 ).fetchone()
+                if dr_row is None:
+                    dr_row = conn.execute(
+                        "SELECT * FROM daily_risk_state ORDER BY date_utc DESC LIMIT 1"
+                    ).fetchone()
                 cyc_row = conn.execute(
                     "SELECT * FROM paper_cycles ORDER BY id DESC LIMIT 1"
                 ).fetchone()
@@ -1134,6 +1362,7 @@ class ReadOnlyCoreReader:
             try:
                 conn = self._connect_ro()
                 try:
+                    resolved_key = self._resolve_account_key(conn, account_key)
                     pos_rows = conn.execute(
                         """
                         SELECT pos_key, symbol, sleeve, tier, direction, leverage,
@@ -1143,7 +1372,7 @@ class ReadOnlyCoreReader:
                         WHERE account_key = ?
                         ORDER BY opened_at_ms ASC, pos_key ASC
                         """,
-                        (account_key,),
+                        (resolved_key,),
                     ).fetchall()
                     trade_rows = conn.execute(
                         """
@@ -1155,7 +1384,7 @@ class ReadOnlyCoreReader:
                         ORDER BY closed_at_ms DESC, trade_id DESC
                         LIMIT 100
                         """,
-                        (account_key,),
+                        (resolved_key,),
                     ).fetchall()
                 finally:
                     conn.close()

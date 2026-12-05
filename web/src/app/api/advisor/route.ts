@@ -25,6 +25,14 @@ import {
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
+function defaultWatchChatsFromEnv(): string[] {
+  const raw = resolveEnvConfig("ADVISOR_WATCH_CHAT_IDS", "");
+  return raw
+    .split(",")
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+}
+
 function emptyPayload(dbDisplay: string, dailyCap: number): AdvisorApiResponse {
   return {
     available: false,
@@ -50,6 +58,7 @@ function emptyPayload(dbDisplay: string, dailyCap: number): AdvisorApiResponse {
     open_paper_positions: [],
     closed_paper_positions: [],
     approved_card_ids: [],
+    watch_chats: defaultWatchChatsFromEnv(),
   };
 }
 
@@ -69,19 +78,21 @@ export async function GET() {
     const nowMs = Date.now();
     const todayUtc = new Date(nowMs).toISOString().slice(0, 10);
 
-    const cardRows = db
-      .prepare(
-        `SELECT card_id, signal_id, symbol, direction, entry_low, entry_high, entry_ref,
-                initial_stop, sl_distance_pct, atr14_pct, suggested_leverage, est_liq_price,
-                equity_snapshot_usdt, risk_pct_applied, macro_size_mult, funding_size_mult,
-                warnings_json, risk_usdt, full_notional_usdt, full_qty,
-                leg1_notional_usdt, leg1_qty, leg1_margin_usdt, pyramid_legs_json,
-                rendered_text, delivered_to_telegram, created_at_utc, expires_at_utc
-         FROM advisor_manual_cards
-         ORDER BY created_at_utc DESC
-         LIMIT 50`,
-      )
-      .all();
+    const cardRows = tableExists(db, "advisor_manual_cards")
+      ? db
+          .prepare(
+            `SELECT card_id, signal_id, symbol, direction, entry_low, entry_high, entry_ref,
+                    initial_stop, sl_distance_pct, atr14_pct, suggested_leverage, est_liq_price,
+                    equity_snapshot_usdt, risk_pct_applied, macro_size_mult, funding_size_mult,
+                    warnings_json, risk_usdt, full_notional_usdt, full_qty,
+                    leg1_notional_usdt, leg1_qty, leg1_margin_usdt, pyramid_legs_json,
+                    rendered_text, delivered_to_telegram, created_at_utc, expires_at_utc
+             FROM advisor_manual_cards
+             ORDER BY created_at_utc DESC
+             LIMIT 50`,
+          )
+          .all()
+      : [];
 
     const activeCards: ManualCardItem[] = cardRows
       .filter((row) => isFutureIso(row.expires_at_utc, nowMs))
@@ -116,15 +127,17 @@ export async function GET() {
         expires_at_utc: String(row.expires_at_utc ?? ""),
       }));
 
-    const signalRows = db
-      .prepare(
-        `SELECT id, source_type, source_chat_name, symbol, direction, grade,
-                reject_reasons_json, confidence, created_at_utc, expires_at_utc
-         FROM advisor_signals
-         ORDER BY id DESC
-         LIMIT 25`,
-      )
-      .all();
+    const signalRows = tableExists(db, "advisor_signals")
+      ? db
+          .prepare(
+            `SELECT id, source_type, source_chat_name, symbol, direction, grade,
+                    reject_reasons_json, confidence, created_at_utc, expires_at_utc
+             FROM advisor_signals
+             ORDER BY id DESC
+             LIMIT 25`,
+          )
+          .all()
+      : [];
 
     const recentSignals: SignalAuditItem[] = signalRows.map((row) => ({
       id: Number(row.id ?? 0),
@@ -139,15 +152,17 @@ export async function GET() {
       expires_at_utc: String(row.expires_at_utc ?? ""),
     }));
 
-    const intelRows = db
-      .prepare(
-        `SELECT id, source_type, source_url, ticker, bias, key_levels_json,
-                timeframe, summary, parser_backend, created_at_utc, expires_at_utc
-         FROM advisor_intel_items
-         ORDER BY id DESC
-         LIMIT 40`,
-      )
-      .all();
+    const intelRows = tableExists(db, "advisor_intel_items")
+      ? db
+          .prepare(
+            `SELECT id, source_type, source_url, ticker, bias, key_levels_json,
+                    timeframe, summary, parser_backend, created_at_utc, expires_at_utc
+             FROM advisor_intel_items
+             ORDER BY id DESC
+             LIMIT 40`,
+          )
+          .all()
+      : [];
 
     const activeIntel: IntelItem[] = intelRows
       .filter((row) => isFutureIso(row.expires_at_utc, nowMs))
@@ -166,14 +181,16 @@ export async function GET() {
         expires_at_utc: String(row.expires_at_utc ?? ""),
       }));
 
-    const briefRow = db
-      .prepare(
-        `SELECT id, brief_date_ict, scheduled_for_utc, sent_at_utc, status, rendered_text
-         FROM advisor_briefs
-         ORDER BY id DESC
-         LIMIT 1`,
-      )
-      .get();
+    const briefRow = tableExists(db, "advisor_briefs")
+      ? db
+          .prepare(
+            `SELECT id, brief_date_ict, scheduled_for_utc, sent_at_utc, status, rendered_text
+             FROM advisor_briefs
+             ORDER BY id DESC
+             LIMIT 1`,
+          )
+          .get()
+      : undefined;
 
     const latestBrief: PreNycBrief | null = briefRow
       ? {
@@ -237,10 +254,13 @@ export async function GET() {
       mapPaperPositionRow(row, {}),
     );
 
+    const hasKvTable = tableExists(db, "advisor_kv_state");
     let llmCallsToday = 0;
-    const kvRow = db
-      .prepare(`SELECT value_json FROM advisor_kv_state WHERE key = ? LIMIT 1`)
-      .get(`llm_daily:${todayUtc}`);
+    const kvRow = hasKvTable
+      ? db
+          .prepare(`SELECT value_json FROM advisor_kv_state WHERE key = ? LIMIT 1`)
+          .get(`llm_daily:${todayUtc}`)
+      : undefined;
     if (kvRow && typeof kvRow.value_json === "string") {
       try {
         const parsed: unknown = JSON.parse(kvRow.value_json);
@@ -252,6 +272,25 @@ export async function GET() {
         }
       } catch {
         llmCallsToday = 0;
+      }
+    }
+
+    let watchChats: string[] = defaultWatchChatsFromEnv();
+    const watchRow = hasKvTable
+      ? db
+          .prepare(`SELECT value_json FROM advisor_kv_state WHERE key = ? LIMIT 1`)
+          .get("telethon_watch_chats_v1")
+      : undefined;
+    if (watchRow && typeof watchRow.value_json === "string") {
+      try {
+        const parsedWatch: unknown = JSON.parse(watchRow.value_json);
+        if (Array.isArray(parsedWatch)) {
+          watchChats = parsedWatch
+            .map((x) => String(x ?? "").trim())
+            .filter((x) => x.length > 0);
+        }
+      } catch {
+        // fallback to env watchChats
       }
     }
 
@@ -279,6 +318,7 @@ export async function GET() {
       open_paper_positions: openPaperPositions,
       closed_paper_positions: closedPaperPositions,
       approved_card_ids: approvedCardIds,
+      watch_chats: watchChats,
     };
 
     return NextResponse.json(payload);

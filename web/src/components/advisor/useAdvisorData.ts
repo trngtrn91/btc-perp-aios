@@ -13,11 +13,14 @@ export interface UseAdvisorDataResult {
   actionError: string | null;
   busyCardId: string | null;
   busyPositionId: string | null;
+  busyWatchChat: boolean;
   nowMs: number;
   refresh: () => Promise<void>;
   approveCard: (cardId: string) => Promise<void>;
   addLeg: (positionId: string) => Promise<void>;
   closePosition: (positionId: string) => Promise<void>;
+  addWatchChat: (chat: string) => Promise<boolean>;
+  removeWatchChat: (chat: string) => Promise<void>;
   clearActionError: () => void;
 }
 
@@ -29,6 +32,7 @@ export function useAdvisorData(): UseAdvisorDataResult {
   const [actionError, setActionError] = useState<string | null>(null);
   const [busyCardId, setBusyCardId] = useState<string | null>(null);
   const [busyPositionId, setBusyPositionId] = useState<string | null>(null);
+  const [busyWatchChat, setBusyWatchChat] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   const fetchAdvisor = useCallback(async (isInitial: boolean) => {
@@ -131,6 +135,56 @@ export function useAdvisorData(): UseAdvisorDataResult {
     [mutatePosition],
   );
 
+  const addWatchChat = useCallback(
+    async (chat: string): Promise<boolean> => {
+      setBusyWatchChat(true);
+      setActionError(null);
+      try {
+        const res = await fetch("/api/advisor/watch-chats", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ chat }),
+        });
+        const body = (await res.json().catch(() => ({}))) as { error?: string };
+        if (!res.ok) {
+          throw new Error(body.error ?? `HTTP ${res.status}`);
+        }
+        await fetchAdvisor(false);
+        return true;
+      } catch (err) {
+        setActionError(err instanceof Error ? err.message : "Failed to add Telethon group");
+        return false;
+      } finally {
+        setBusyWatchChat(false);
+      }
+    },
+    [fetchAdvisor],
+  );
+
+  const removeWatchChat = useCallback(
+    async (chat: string) => {
+      setBusyWatchChat(true);
+      setActionError(null);
+      try {
+        const res = await fetch("/api/advisor/watch-chats", {
+          method: "DELETE",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ chat }),
+        });
+        const body = (await res.json().catch(() => ({}))) as { error?: string };
+        if (!res.ok) {
+          throw new Error(body.error ?? `HTTP ${res.status}`);
+        }
+        await fetchAdvisor(false);
+      } catch (err) {
+        setActionError(err instanceof Error ? err.message : "Failed to remove Telethon group");
+      } finally {
+        setBusyWatchChat(false);
+      }
+    },
+    [fetchAdvisor],
+  );
+
   const clearActionError = useCallback(() => {
     setActionError(null);
   }, []);
@@ -143,11 +197,14 @@ export function useAdvisorData(): UseAdvisorDataResult {
     actionError,
     busyCardId,
     busyPositionId,
+    busyWatchChat,
     nowMs,
     refresh,
     approveCard,
     addLeg,
     closePosition,
+    addWatchChat,
+    removeWatchChat,
     clearActionError,
   };
 }

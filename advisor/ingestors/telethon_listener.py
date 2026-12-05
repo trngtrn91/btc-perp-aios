@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import re
+import time
+from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
 from typing import Any, Protocol
 
@@ -130,17 +133,26 @@ class TelethonSignalProcessor:
         }
 
 
-def _parse_chat_targets(raw_chats: tuple[str, ...]) -> list[int | str]:
-    targets: list[int | str] = []
-    for item in raw_chats:
-        cleaned = item.strip()
+def is_watched_chat(
+    chat_id: str | int,
+    username: str | None,
+    watch_chats: Sequence[str],
+) -> bool:
+    """Return True if chat_id or username matches any configured watch target."""
+    if not watch_chats:
+        return False
+    cid_str = str(chat_id).strip()
+    uname_norm = str(username or "").strip().lstrip("@").lower()
+    for target in watch_chats:
+        cleaned = str(target).strip()
         if not cleaned:
             continue
-        if cleaned.lstrip("-").isdigit():
-            targets.append(int(cleaned))
-        else:
-            targets.append(cleaned)
-    return targets
+        if re.fullmatch(r"-?\d+", cleaned):
+            if cid_str == cleaned:
+                return True
+        elif uname_norm and uname_norm == cleaned.lstrip("@").lower():
+            return True
+    return False
 
 
 async def run_telethon_listener(config: AdvisorConfig, processor: TelethonSignalProcessor) -> None:
@@ -150,9 +162,6 @@ async def run_telethon_listener(config: AdvisorConfig, processor: TelethonSignal
     """
     if not config.telethon_api_id or not config.telethon_api_hash:
         raise RuntimeError("ADVISOR_TELETHON_API_ID and ADVISOR_TELETHON_API_HASH must be set")
-    targets = _parse_chat_targets(config.watch_chat_ids)
-    if not targets:
-        raise RuntimeError("ADVISOR_WATCH_CHAT_IDS must contain at least one chat ID or username")
 
     from telethon import TelegramClient, events  # type: ignore[import-not-found]
 
@@ -163,16 +172,34 @@ async def run_telethon_listener(config: AdvisorConfig, processor: TelethonSignal
         config.telethon_api_hash,
     )
 
-    @client.on(events.NewMessage(chats=targets))
+    watch_cache: dict[str, Any] = {"ts": -5.0, "chats": list(config.watch_chat_ids)}
+
+    async def _current_watch_chats() -> list[str]:
+        now_mono = time.monotonic()
+        if (now_mono - float(watch_cache["ts"])) >= 5.0:
+            watch_cache["chats"] = await asyncio.to_thread(
+                processor.db.get_watch_chats, fallback=config.watch_chat_ids
+            )
+            watch_cache["ts"] = now_mono
+        return list(watch_cache["chats"])
+
+    @client.on(events.NewMessage())
     async def _on_new_message(event: Any) -> None:
         text = str(getattr(event, "raw_text", "") or "").strip()
         if not text:
             return
+        watch_chats = await _current_watch_chats()
+        if not watch_chats:
+            return
         chat = await event.get_chat()
-        chat_title = str(getattr(chat, "title", None) or getattr(chat, "username", None) or "")
+        chat_username = getattr(chat, "username", None)
+        cid = str(getattr(event, "chat_id", ""))
+        if not is_watched_chat(cid, chat_username, watch_chats):
+            return
+        chat_title = str(getattr(chat, "title", None) or chat_username or "")
         await asyncio.to_thread(
             processor.process_message,
-            chat_id=str(getattr(event, "chat_id", "")),
+            chat_id=cid,
             chat_name=chat_title,
             message_id=str(getattr(event, "id", "")),
             text=text,

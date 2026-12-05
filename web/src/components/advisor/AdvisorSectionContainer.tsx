@@ -5,10 +5,10 @@ import { AlertTriangle, RefreshCw, Terminal, X } from "lucide-react";
 import { TechBracketBox, TechButton } from "@/components/ui/TechPrimitives";
 import { ActiveIntelList } from "./ActiveIntelList";
 import { AdvisorStatusBar } from "./AdvisorStatusBar";
-import { ClosedAdvisorTradesPanel } from "./ClosedAdvisorTradesPanel";
 import { ManualExecutionCard } from "./ManualExecutionCard";
 import { PreNycBriefDrawer } from "./PreNycBriefDrawer";
 import { SignalAuditTable } from "./SignalAuditTable";
+import { TelethonWatchlistCard } from "./TelethonWatchlistCard";
 import { type UseAdvisorDataResult } from "./useAdvisorData";
 
 interface AdvisorSectionContainerProps {
@@ -23,16 +23,23 @@ export function AdvisorSectionContainer({ advisor }: AdvisorSectionContainerProp
     error,
     actionError,
     busyCardId,
+    busyWatchChat,
     nowMs,
     refresh,
     approveCard,
+    addWatchChat,
+    removeWatchChat,
     clearActionError,
   } = advisor;
 
   const [briefOpen, setBriefOpen] = useState(false);
-  const [closedOpen, setClosedOpen] = useState(false);
+  const [intelOpen, setIntelOpen] = useState(false);
+  const [auditOpen, setAuditOpen] = useState(false);
 
   const approvedCardSet = new Set(data?.approved_card_ids ?? []);
+  const visibleCards = (data?.active_cards ?? []).filter(
+    (card) => !approvedCardSet.has(card.card_id),
+  );
 
   const isEmptyState =
     data !== null &&
@@ -122,6 +129,13 @@ export function AdvisorSectionContainer({ advisor }: AdvisorSectionContainerProp
             onRefresh={() => void refresh()}
           />
 
+          <TelethonWatchlistCard
+            watchChats={data.watch_chats ?? []}
+            isBusy={busyWatchChat}
+            onAdd={addWatchChat}
+            onRemove={removeWatchChat}
+          />
+
           {isEmptyState ? (
             <TechBracketBox className="bg-white p-6">
               <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
@@ -150,27 +164,27 @@ export function AdvisorSectionContainer({ advisor }: AdvisorSectionContainerProp
               <div className="space-y-3">
                 <div className="flex items-center justify-between">
                   <h3 className="font-mono-tech text-[11px] font-medium tracking-[0.16em] text-[#5c6370] uppercase">
-                    Active Manual Execution Cards ({data.active_cards.length})
+                    Active Manual Execution Cards ({visibleCards.length})
                   </h3>
                   <span className="font-mono-tech text-[10px] text-[#5c6370] uppercase">
-                    NON-EXPIRED PASS SETUPS ONLY
+                    UNBOOKED PASS SETUPS ONLY
                   </span>
                 </div>
 
-                {data.active_cards.length === 0 ? (
+                {visibleCards.length === 0 ? (
                   <TechBracketBox className="bg-white p-5">
                     <p className="font-mono-tech text-xs text-[#5c6370]">
-                      No active non-expired PASS Manual Execution Cards right now.
+                      No unbooked active PASS Manual Execution Cards right now.
                     </p>
                   </TechBracketBox>
                 ) : (
                   <div className="space-y-4">
-                    {data.active_cards.map((card) => (
+                    {visibleCards.map((card) => (
                       <ManualExecutionCard
                         key={card.card_id}
                         card={card}
                         nowMs={nowMs}
-                        isApproved={approvedCardSet.has(card.card_id)}
+                        isApproved={false}
                         isApproving={busyCardId === card.card_id}
                         onApprove={(cid) => void approveCard(cid)}
                       />
@@ -180,17 +194,18 @@ export function AdvisorSectionContainer({ advisor }: AdvisorSectionContainerProp
               </div>
 
               <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-                <ActiveIntelList items={data.active_intel} nowMs={nowMs} />
-                <SignalAuditTable signals={data.recent_signals} />
+                <ActiveIntelList
+                  items={data.active_intel}
+                  nowMs={nowMs}
+                  isOpen={intelOpen}
+                  onToggle={setIntelOpen}
+                />
+                <SignalAuditTable
+                  signals={data.recent_signals}
+                  isOpen={auditOpen}
+                  onToggle={setAuditOpen}
+                />
               </div>
-
-              <ClosedAdvisorTradesPanel
-                positions={data.closed_paper_positions}
-                totalRealizedPnl={data.status.advisor_realized_pnl_usdt}
-                totalClosedCount={data.status.closed_paper_count}
-                isOpen={closedOpen}
-                onToggle={setClosedOpen}
-              />
 
               <PreNycBriefDrawer
                 brief={data.latest_brief}

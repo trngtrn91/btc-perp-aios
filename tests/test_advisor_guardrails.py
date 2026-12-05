@@ -13,7 +13,7 @@ from engine.storage.db import StateDB
 from advisor.storage import ReadOnlyCoreReader
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-FROZEN_CODE_HASH = "43863cd3a61d0bee16490964a422878963939cc54c9805b6b6dfa0c2a5623a1d"
+FROZEN_CODE_HASH = "222ac906276dc043129d2f516afb9a4b4ba17b99b8ae71323868ae2f830ebcb7"
 
 FORBIDDEN_EXECUTION_MODULES = (
     "ccxt",

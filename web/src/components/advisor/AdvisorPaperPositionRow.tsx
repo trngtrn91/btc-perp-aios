@@ -3,7 +3,7 @@
 import { Plus, X } from "lucide-react";
 import { StatusBadge } from "@/components/ui/TechPrimitives";
 import { formatUsd } from "@/lib/format";
-import { formatPrice } from "./formatters";
+import { formatIsoUtcShort, formatPrice } from "./formatters";
 import type { AdvisorPaperPosition } from "./types";
 
 const SIDE_FRICTION = 0.0006;
@@ -35,6 +35,10 @@ export function AdvisorPaperPositionRow({
     const estExitFee = resolvedMark * pos.qty * SIDE_FRICTION;
     upnl = gross - pos.fees_paid_usdt - estExitFee;
   }
+  const upnlPct =
+    typeof upnl === "number" && Number.isFinite(upnl) && pos.margin_allocated_usdt > 0
+      ? (upnl / pos.margin_allocated_usdt) * 100
+      : null;
 
   return (
     <div className="font-mono-tech flex flex-col gap-3 border border-[#dde1e7] bg-white p-3.5 text-xs">
@@ -59,6 +63,7 @@ export function AdvisorPaperPositionRow({
             >
               uPnL {upnl >= 0 ? "+" : ""}
               {formatUsd(upnl)}
+              {upnlPct !== null ? ` (${upnlPct >= 0 ? "+" : ""}${upnlPct.toFixed(2)}%)` : ""}
             </span>
           ) : null}
         </div>
@@ -88,6 +93,12 @@ export function AdvisorPaperPositionRow({
       </div>
 
       <div className="flex flex-wrap gap-x-4 gap-y-1.5 text-[11px] text-[#5c6370]">
+        <span>
+          OPENED{" "}
+          <strong className="tabular-nums text-[#0b0c0f]">
+            {formatIsoUtcShort(pos.opened_at_utc)}
+          </strong>
+        </span>
         <span>
           MARGIN{" "}
           <strong className="tabular-nums text-[#0b0c0f]">
