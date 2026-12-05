@@ -486,6 +486,41 @@ class TestAdvisorOpenBookWatcher(unittest.TestCase):
             finally:
                 db.close()
 
+    def test_watcher_detects_new_entry_under_v35_cta_core_h1_account_key(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_path = root / "state.sqlite"
+            sdb = StateDB(state_path)
+            sdb.save_paper_state(_core_state_payload(), account_key="v3.5-cta-core-h1")
+            sdb.close()
+
+            db = AdvisorDB(root / "advisor.sqlite")
+            try:
+                bot = _FakeNotifier()
+                watcher = OpenBookWatcher(
+                    db=db,
+                    core_reader=ReadOnlyCoreReader(state_path),
+                    bot_client=bot,
+                    allowed_user_id="123456",
+                )
+                self.assertEqual(watcher.poll_once(), [])
+
+                sdb = StateDB(state_path)
+                sdb.save_paper_state(
+                    _core_state_payload(
+                        open_positions={"BTCUSDT": _core_pos(symbol="BTCUSDT", direction="SHORT")}
+                    ),
+                    account_key="v3.5-cta-core-h1",
+                )
+                sdb.close()
+
+                events = watcher.poll_once()
+                self.assertEqual(len(events), 1)
+                self.assertIn("OPEN BOOK | OPENED [CORE/CTA]", bot.sent[0][1])
+                self.assertIn("BTCUSDT SHORT", bot.sent[0][1])
+            finally:
+                db.close()
+
 
 if __name__ == "__main__":
     unittest.main()

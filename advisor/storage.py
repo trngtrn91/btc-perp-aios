@@ -10,6 +10,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from engine.strategy.profiles import ACTIVE_PAPER_PROFILE
+
 ADVISOR_SIDE_FRICTION = 0.0006  # 0.04% taker fee + 0.02% slippage matching core paper loop
 OPEN_BOOK_WATCHER_KV_KEY = "open_book_watcher_state_v1"
 
@@ -959,6 +961,28 @@ class ReadOnlyCoreReader:
         except Exception:
             return None
 
+    @staticmethod
+    def _resolve_account_key(conn: sqlite3.Connection, requested_key: str) -> str:
+        hit = conn.execute(
+            "SELECT account_key FROM paper_account_state WHERE account_key = ? LIMIT 1",
+            (requested_key,),
+        ).fetchone()
+        if hit is not None:
+            return str(hit["account_key"])
+        if requested_key == "default":
+            active_hit = conn.execute(
+                "SELECT account_key FROM paper_account_state WHERE account_key = ? LIMIT 1",
+                (ACTIVE_PAPER_PROFILE,),
+            ).fetchone()
+            if active_hit is not None:
+                return str(active_hit["account_key"])
+            latest_hit = conn.execute(
+                "SELECT account_key FROM paper_account_state ORDER BY updated_at_utc DESC LIMIT 1"
+            ).fetchone()
+            if latest_hit is not None:
+                return str(latest_hit["account_key"])
+        return requested_key
+
     def load_snapshot(
         self, account_key: str = "default", *, now_utc: datetime | None = None
     ) -> CoreStateSnapshot:
@@ -976,17 +1000,23 @@ class ReadOnlyCoreReader:
         if self.state_db_path.is_file():
             conn = self._connect_ro()
             try:
+                resolved_key = self._resolve_account_key(conn, account_key)
                 acc = conn.execute(
                     "SELECT * FROM paper_account_state WHERE account_key = ?",
-                    (account_key,),
+                    (resolved_key,),
                 ).fetchone()
                 pos_rows = conn.execute(
                     "SELECT pos_key, payload_json FROM paper_positions WHERE account_key = ? ORDER BY opened_at_ms ASC",
-                    (account_key,),
+                    (resolved_key,),
                 ).fetchall()
                 dr_row = conn.execute(
-                    "SELECT * FROM daily_risk_state ORDER BY date_utc DESC LIMIT 1"
+                    "SELECT * FROM daily_risk_state WHERE account_key = ? ORDER BY date_utc DESC LIMIT 1",
+                    (resolved_key,),
                 ).fetchone()
+                if dr_row is None:
+                    dr_row = conn.execute(
+                        "SELECT * FROM daily_risk_state ORDER BY date_utc DESC LIMIT 1"
+                    ).fetchone()
                 cyc_row = conn.execute(
                     "SELECT * FROM paper_cycles ORDER BY id DESC LIMIT 1"
                 ).fetchone()
@@ -1134,6 +1164,7 @@ class ReadOnlyCoreReader:
             try:
                 conn = self._connect_ro()
                 try:
+                    resolved_key = self._resolve_account_key(conn, account_key)
                     pos_rows = conn.execute(
                         """
                         SELECT pos_key, symbol, sleeve, tier, direction, leverage,
@@ -1143,7 +1174,7 @@ class ReadOnlyCoreReader:
                         WHERE account_key = ?
                         ORDER BY opened_at_ms ASC, pos_key ASC
                         """,
-                        (account_key,),
+                        (resolved_key,),
                     ).fetchall()
                     trade_rows = conn.execute(
                         """
@@ -1155,7 +1186,7 @@ class ReadOnlyCoreReader:
                         ORDER BY closed_at_ms DESC, trade_id DESC
                         LIMIT 100
                         """,
-                        (account_key,),
+                        (resolved_key,),
                     ).fetchall()
                 finally:
                     conn.close()

@@ -373,6 +373,49 @@ class TestAdvisorStorage(unittest.TestCase):
             finally:
                 db.close()
 
+    def test_read_only_core_reader_resolves_v35_account_key_when_default_absent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_db_path = Path(tmp) / "state.sqlite"
+            sdb = StateDB(state_db_path)
+            sdb.save_paper_state(
+                {
+                    "strategy_version": "v3.5-cta-core-h1",
+                    "mode": "PAPER",
+                    "equity_usdt": 10000.0,
+                    "open_positions": {
+                        "XRPUSDT": {
+                            "symbol": "XRPUSDT",
+                            "sleeve": "CTA",
+                            "tier": "CORE",
+                            "direction": "SHORT",
+                            "leverage": 7.0,
+                            "margin_allocated_usdt": 489.0,
+                            "est_liq_price": 0.89,
+                            "opened_at_ms": 1796371199999,
+                            "entry": 0.7859,
+                            "qty": 4360.0,
+                            "notional": 3426.0,
+                            "risk_usdt": 250.0,
+                            "trail_stop": 0.85,
+                            "extreme": 0.77,
+                        }
+                    },
+                },
+                account_key="v3.5-cta-core-h1",
+            )
+            sdb.close()
+
+            reader = ReadOnlyCoreReader(state_db_path)
+            snap = reader.load_snapshot()
+            self.assertEqual(snap.strategy_version, "v3.5-cta-core-h1")
+            self.assertEqual(len(snap.open_positions), 1)
+            self.assertEqual(snap.open_positions[0].symbol, "XRPUSDT")
+
+            ob = reader.load_open_book_state()
+            self.assertTrue(ob["healthy"])
+            self.assertEqual(len(ob["open_positions"]), 1)
+            self.assertEqual(ob["open_positions"][0]["symbol"], "XRPUSDT")
+
 
 if __name__ == "__main__":
     unittest.main()
