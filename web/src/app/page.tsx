@@ -963,8 +963,9 @@ export default function LivePaperDashboardPage() {
             </div>
           </div>
 
-          <TechBracketBox className="overflow-x-auto">
-            <table className="w-full border-collapse text-left text-[10.5px]">
+          <TechBracketBox className="overflow-hidden">
+            <div className="w-full overflow-x-auto">
+              <table className="w-full border-collapse text-left text-[10.5px]">
               <thead className="font-mono-tech border-b border-[#dde1e7] bg-[#f4f5f7] text-[9.5px] tracking-[0.05em] text-[#5c6370] uppercase">
                 <tr>
                   <th className="px-1.5 py-2.5">Symbol</th>
@@ -1025,6 +1026,7 @@ export default function LivePaperDashboardPage() {
                 )}
               </tbody>
             </table>
+            </div>
           </TechBracketBox>
         </section>
 
