@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from advisor.config import AdvisorConfig
-from advisor.ingestors.telethon_listener import TelethonSignalProcessor
+from advisor.ingestors.telethon_listener import TelethonSignalProcessor, is_watched_chat
 from advisor.models import CoreStateSnapshot, SymbolMarketSnapshot
 from advisor.storage import AdvisorDB
 
@@ -211,6 +211,15 @@ class TestAdvisorTelethonListener(unittest.TestCase):
                 self.assertEqual(llm.calls, 1)
             finally:
                 db.close()
+
+    def test_is_watched_chat_matches_numeric_id_and_username(self) -> None:
+        watch = ("-100111", "@Alpha_Desk")
+        self.assertTrue(is_watched_chat(-100111, None, watch))
+        self.assertTrue(is_watched_chat("-100111", None, watch))
+        self.assertTrue(is_watched_chat(999, "alpha_desk", watch))
+        self.assertTrue(is_watched_chat(999, "@Alpha_Desk", watch))
+        self.assertFalse(is_watched_chat(999, "other_group", watch))
+        self.assertFalse(is_watched_chat(999, None, ()))
 
 
 if __name__ == "__main__":

@@ -129,4 +129,5 @@ export interface AdvisorApiResponse {
   open_paper_positions: AdvisorPaperPosition[];
   closed_paper_positions: AdvisorPaperPosition[];
   approved_card_ids: string[];
+  watch_chats: string[];
 }

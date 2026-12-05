@@ -25,6 +25,14 @@ import {
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
+function defaultWatchChatsFromEnv(): string[] {
+  const raw = resolveEnvConfig("ADVISOR_WATCH_CHAT_IDS", "");
+  return raw
+    .split(",")
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+}
+
 function emptyPayload(dbDisplay: string, dailyCap: number): AdvisorApiResponse {
   return {
     available: false,
@@ -50,6 +58,7 @@ function emptyPayload(dbDisplay: string, dailyCap: number): AdvisorApiResponse {
     open_paper_positions: [],
     closed_paper_positions: [],
     approved_card_ids: [],
+    watch_chats: defaultWatchChatsFromEnv(),
   };
 }
 
@@ -255,6 +264,23 @@ export async function GET() {
       }
     }
 
+    let watchChats: string[] = defaultWatchChatsFromEnv();
+    const watchRow = db
+      .prepare(`SELECT value_json FROM advisor_kv_state WHERE key = ? LIMIT 1`)
+      .get("telethon_watch_chats_v1");
+    if (watchRow && typeof watchRow.value_json === "string") {
+      try {
+        const parsedWatch: unknown = JSON.parse(watchRow.value_json);
+        if (Array.isArray(parsedWatch)) {
+          watchChats = parsedWatch
+            .map((x) => String(x ?? "").trim())
+            .filter((x) => x.length > 0);
+        }
+      } catch {
+        // fallback to env watchChats
+      }
+    }
+
     const payload: AdvisorApiResponse = {
       available: true,
       db_path: dbDisplay,
@@ -279,6 +305,7 @@ export async function GET() {
       open_paper_positions: openPaperPositions,
       closed_paper_positions: closedPaperPositions,
       approved_card_ids: approvedCardIds,
+      watch_chats: watchChats,
     };
 
     return NextResponse.json(payload);

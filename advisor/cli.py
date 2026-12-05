@@ -212,7 +212,7 @@ async def _run_daemon_async(config: AdvisorConfig) -> None:
                 poll_interval_sec=float(config.open_book_poll_sec),
             ),
         ]
-        if config.telethon_api_id and config.telethon_api_hash and config.watch_chat_ids:
+        if config.telethon_api_id and config.telethon_api_hash:
             processor = TelethonSignalProcessor(
                 config=config,
                 db=db,

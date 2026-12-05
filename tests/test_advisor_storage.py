@@ -416,6 +416,31 @@ class TestAdvisorStorage(unittest.TestCase):
             self.assertEqual(len(ob["open_positions"]), 1)
             self.assertEqual(ob["open_positions"][0]["symbol"], "XRPUSDT")
 
+    def test_telethon_watch_chats_crud_and_dedup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = AdvisorDB(Path(tmp) / "advisor.sqlite")
+            try:
+                fallback = ("-1001", "@alpha_desk")
+                self.assertEqual(db.get_watch_chats(fallback=fallback), ["-1001", "@alpha_desk"])
+
+                added = db.add_watch_chat(" @Beta_Desk ", fallback=fallback)
+                self.assertEqual(added, ["-1001", "@alpha_desk", "@Beta_Desk"])
+                # Case-insensitive dedup for usernames
+                self.assertEqual(
+                    db.add_watch_chat("@beta_desk", fallback=fallback),
+                    ["-1001", "@alpha_desk", "@Beta_Desk"],
+                )
+                with self.assertRaises(ValueError):
+                    db.add_watch_chat("   ", fallback=fallback)
+                with self.assertRaises(ValueError):
+                    db.add_watch_chat("bad\nchat", fallback=fallback)
+
+                removed = db.remove_watch_chat("@ALPHA_DESK", fallback=fallback)
+                self.assertEqual(removed, ["-1001", "@Beta_Desk"])
+                self.assertEqual(db.get_watch_chats(fallback=fallback), ["-1001", "@Beta_Desk"])
+            finally:
+                db.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -5,7 +5,7 @@ import json
 import sqlite3
 import threading
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -14,6 +14,7 @@ from engine.strategy.profiles import ACTIVE_PAPER_PROFILE
 
 ADVISOR_SIDE_FRICTION = 0.0006  # 0.04% taker fee + 0.02% slippage matching core paper loop
 OPEN_BOOK_WATCHER_KV_KEY = "open_book_watcher_state_v1"
+TELETHON_WATCH_CHATS_KV_KEY = "telethon_watch_chats_v1"
 
 from advisor.models import (
     CorePositionSnapshot,
@@ -546,6 +547,67 @@ class AdvisorDB:
                 self.conn.rollback()
                 raise
 
+    @staticmethod
+    def _normalize_watch_chat(raw_chat: str) -> str:
+        cleaned = str(raw_chat or "").strip()
+        if not cleaned or any(ord(ch) < 32 for ch in cleaned):
+            raise ValueError("Watch chat ID or @username must be a non-empty single-line string")
+        return cleaned
+
+    @staticmethod
+    def _watch_chat_key(item: str) -> str:
+        if item.lstrip("-").isdigit():
+            return item
+        return item.lstrip("@").lower()
+
+    def get_watch_chats(self, fallback: Sequence[str] = ()) -> list[str]:
+        stored = self.get_kv(TELETHON_WATCH_CHATS_KV_KEY)
+        if isinstance(stored, list):
+            return [str(x).strip() for x in stored if str(x).strip()]
+        return [str(x).strip() for x in fallback if str(x).strip()]
+
+    def add_watch_chat(
+        self,
+        raw_chat: str,
+        *,
+        fallback: Sequence[str] = (),
+        now_utc: datetime | None = None,
+    ) -> list[str]:
+        cleaned = self._normalize_watch_chat(raw_chat)
+        target_key = self._watch_chat_key(cleaned)
+
+        def _mut(current: Any) -> list[str]:
+            base = (
+                [str(x).strip() for x in current if str(x).strip()]
+                if isinstance(current, list)
+                else [str(x).strip() for x in fallback if str(x).strip()]
+            )
+            if any(self._watch_chat_key(item) == target_key for item in base):
+                return base
+            return [*base, cleaned]
+
+        return list(self.update_kv_atomic(TELETHON_WATCH_CHATS_KV_KEY, _mut, now_utc=now_utc))
+
+    def remove_watch_chat(
+        self,
+        raw_chat: str,
+        *,
+        fallback: Sequence[str] = (),
+        now_utc: datetime | None = None,
+    ) -> list[str]:
+        cleaned = self._normalize_watch_chat(raw_chat)
+        target_key = self._watch_chat_key(cleaned)
+
+        def _mut(current: Any) -> list[str]:
+            base = (
+                [str(x).strip() for x in current if str(x).strip()]
+                if isinstance(current, list)
+                else [str(x).strip() for x in fallback if str(x).strip()]
+            )
+            return [item for item in base if self._watch_chat_key(item) != target_key]
+
+        return list(self.update_kv_atomic(TELETHON_WATCH_CHATS_KV_KEY, _mut, now_utc=now_utc))
+
     def record_notified_advisor_open(
         self,
         position: Mapping[str, Any],
@@ -601,6 +663,67 @@ class AdvisorDB:
             except Exception:
                 self.conn.rollback()
                 raise
+
+    @staticmethod
+    def _normalize_watch_chat(raw_chat: str) -> str:
+        cleaned = str(raw_chat or "").strip()
+        if not cleaned or any(ord(ch) < 32 for ch in cleaned):
+            raise ValueError("Watch chat ID or @username must be a non-empty single-line string")
+        return cleaned
+
+    @staticmethod
+    def _watch_chat_key(item: str) -> str:
+        if item.lstrip("-").isdigit():
+            return item
+        return item.lstrip("@").lower()
+
+    def get_watch_chats(self, fallback: Sequence[str] = ()) -> list[str]:
+        stored = self.get_kv(TELETHON_WATCH_CHATS_KV_KEY)
+        if isinstance(stored, list):
+            return [str(x).strip() for x in stored if str(x).strip()]
+        return [str(x).strip() for x in fallback if str(x).strip()]
+
+    def add_watch_chat(
+        self,
+        raw_chat: str,
+        *,
+        fallback: Sequence[str] = (),
+        now_utc: datetime | None = None,
+    ) -> list[str]:
+        cleaned = self._normalize_watch_chat(raw_chat)
+        target_key = self._watch_chat_key(cleaned)
+
+        def _mut(current: Any) -> list[str]:
+            base = (
+                [str(x).strip() for x in current if str(x).strip()]
+                if isinstance(current, list)
+                else [str(x).strip() for x in fallback if str(x).strip()]
+            )
+            if any(self._watch_chat_key(item) == target_key for item in base):
+                return base
+            return [*base, cleaned]
+
+        return list(self.update_kv_atomic(TELETHON_WATCH_CHATS_KV_KEY, _mut, now_utc=now_utc))
+
+    def remove_watch_chat(
+        self,
+        raw_chat: str,
+        *,
+        fallback: Sequence[str] = (),
+        now_utc: datetime | None = None,
+    ) -> list[str]:
+        cleaned = self._normalize_watch_chat(raw_chat)
+        target_key = self._watch_chat_key(cleaned)
+
+        def _mut(current: Any) -> list[str]:
+            base = (
+                [str(x).strip() for x in current if str(x).strip()]
+                if isinstance(current, list)
+                else [str(x).strip() for x in fallback if str(x).strip()]
+            )
+            return [item for item in base if self._watch_chat_key(item) != target_key]
+
+        return list(self.update_kv_atomic(TELETHON_WATCH_CHATS_KV_KEY, _mut, now_utc=now_utc))
 
     def get_daily_llm_count(self, date_utc: str) -> int:
         with self._lock:
@@ -766,6 +889,67 @@ class AdvisorDB:
             except Exception:
                 self.conn.rollback()
                 raise
+
+    @staticmethod
+    def _normalize_watch_chat(raw_chat: str) -> str:
+        cleaned = str(raw_chat or "").strip()
+        if not cleaned or any(ord(ch) < 32 for ch in cleaned):
+            raise ValueError("Watch chat ID or @username must be a non-empty single-line string")
+        return cleaned
+
+    @staticmethod
+    def _watch_chat_key(item: str) -> str:
+        if item.lstrip("-").isdigit():
+            return item
+        return item.lstrip("@").lower()
+
+    def get_watch_chats(self, fallback: Sequence[str] = ()) -> list[str]:
+        stored = self.get_kv(TELETHON_WATCH_CHATS_KV_KEY)
+        if isinstance(stored, list):
+            return [str(x).strip() for x in stored if str(x).strip()]
+        return [str(x).strip() for x in fallback if str(x).strip()]
+
+    def add_watch_chat(
+        self,
+        raw_chat: str,
+        *,
+        fallback: Sequence[str] = (),
+        now_utc: datetime | None = None,
+    ) -> list[str]:
+        cleaned = self._normalize_watch_chat(raw_chat)
+        target_key = self._watch_chat_key(cleaned)
+
+        def _mut(current: Any) -> list[str]:
+            base = (
+                [str(x).strip() for x in current if str(x).strip()]
+                if isinstance(current, list)
+                else [str(x).strip() for x in fallback if str(x).strip()]
+            )
+            if any(self._watch_chat_key(item) == target_key for item in base):
+                return base
+            return [*base, cleaned]
+
+        return list(self.update_kv_atomic(TELETHON_WATCH_CHATS_KV_KEY, _mut, now_utc=now_utc))
+
+    def remove_watch_chat(
+        self,
+        raw_chat: str,
+        *,
+        fallback: Sequence[str] = (),
+        now_utc: datetime | None = None,
+    ) -> list[str]:
+        cleaned = self._normalize_watch_chat(raw_chat)
+        target_key = self._watch_chat_key(cleaned)
+
+        def _mut(current: Any) -> list[str]:
+            base = (
+                [str(x).strip() for x in current if str(x).strip()]
+                if isinstance(current, list)
+                else [str(x).strip() for x in fallback if str(x).strip()]
+            )
+            return [item for item in base if self._watch_chat_key(item) != target_key]
+
+        return list(self.update_kv_atomic(TELETHON_WATCH_CHATS_KV_KEY, _mut, now_utc=now_utc))
 
     def list_open_paper_positions(self) -> list[dict[str, Any]]:
         with self._lock:
