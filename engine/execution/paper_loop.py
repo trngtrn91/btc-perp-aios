@@ -61,6 +61,7 @@ FEE_RT = 0.0010
 SLIP_ONE_WAY = 0.00015
 MAX_WICK_SLOTS = 2
 WICK_RISK_PCT = 0.50
+DEFAULT_MAX_ENTRY_BAR_AGE_SEC = 900.0
 
 PAPER_CANONICAL_CONFIG: dict[str, Any] = {
     "strategy_version": FROZEN_STRATEGY_VERSION,
@@ -454,6 +455,7 @@ def process_paper_bar_cycle(
     now_utc: datetime,
     live_tickers: dict[str, dict[str, float]] | None = None,
     book_tickers: dict[str, dict[str, float]] | None = None,
+    max_entry_bar_age_sec: float | None = None,
 ) -> dict[str, Any]:
     """
     Pure two-phase bar cycle shared by live `run_paper_cycle` and `parity_replay.py`:
@@ -615,8 +617,10 @@ def process_paper_bar_cycle(
         if fr is None:
             continue
         b = fr["bar"]
+        bar_age_sec = (now_utc.timestamp() * 1000.0 - float(b.close_time_ms)) / 1000.0
+        bar_stale = max_entry_bar_age_sec is not None and bar_age_sec > float(max_entry_bar_age_sec)
         cb_locked, cb_reason = cb.is_locked(b.close_time_ms, state["equity_usdt"])
-        if sym in state["open_positions"] or cb_locked or macro["regime"] == "HALT" or fr["atr"] <= 0:
+        if sym in state["open_positions"] or cb_locked or macro["regime"] == "HALT" or fr["atr"] <= 0 or bar_stale:
             continue
 
         is_priority = sym in profile.priority_majors
@@ -745,6 +749,8 @@ def process_paper_bar_cycle(
             if fr is None:
                 continue
             b = fr["bar"]
+            bar_age_sec = (now_utc.timestamp() * 1000.0 - float(b.close_time_ms)) / 1000.0
+            bar_stale = max_entry_bar_age_sec is not None and bar_age_sec > float(max_entry_bar_age_sec)
             cb_locked, cb_reason = cb.is_locked(b.close_time_ms, state["equity_usdt"])
             w_key = f"{sym}:WICK"
             open_wick = sum(1 for p in state["open_positions"].values() if p.get("sleeve") == "WICK")
@@ -757,6 +763,7 @@ def process_paper_bar_cycle(
                 or macro["regime"] == "HALT"
                 or atr <= 0
                 or rng < 0.9 * atr
+                or bar_stale
             ):
                 continue
 
@@ -905,12 +912,16 @@ def process_paper_bar_cycle(
 
         w_key = f"{sym}:WICK"
         active_pos = state["open_positions"].get(sym) or state["open_positions"].get(w_key)
+        bar_age_sec = (now_utc.timestamp() * 1000.0 - float(b.close_time_ms)) / 1000.0
+        bar_stale = max_entry_bar_age_sec is not None and bar_age_sec > float(max_entry_bar_age_sec)
         if active_pos:
             block_msg = f"OPEN {active_pos.get('sleeve', 'CTA')} {active_pos['direction']}"
         elif macro["regime"] == "HALT":
             block_msg = "MACRO HALT"
         elif cb_locked:
             block_msg = "KILL-SWITCH LOCKED"
+        elif bar_stale:
+            block_msg = f"STALE_BAR_MISSED_CLOSE ({int(bar_age_sec // 60)}m old)"
         elif stoch_pinned:
             block_msg = f"StochRSI pinned ({stoch_k_now:.0f})"
         elif macro_bias_d == "BULL" and b.close <= hi_d:
@@ -1036,6 +1047,7 @@ def run_paper_cycle(
     repo_root: Path | None = None,
     profile_name: str | None = None,
     lock_timeout_sec: float = 5.0,
+    max_entry_bar_age_sec: float | None = DEFAULT_MAX_ENTRY_BAR_AGE_SEC,
 ) -> dict[str, Any]:
     """
     Stateful hands-off 4H PAPER cycle:
@@ -1138,6 +1150,7 @@ def run_paper_cycle(
                 now_utc=now_utc,
                 live_tickers=live_tickers,
                 book_tickers=book_tickers,
+                max_entry_bar_age_sec=max_entry_bar_age_sec,
             )
 
             # SQLite is authoritative; JSON is derived atomic snapshot

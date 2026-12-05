@@ -545,7 +545,12 @@ class TestSession3Hardening(unittest.TestCase):
                 patch.object(paper_loop, "fetch_klines", side_effect=fake_klines),
                 patch.object(paper_loop, "fetch_funding_history", side_effect=fake_funding),
             ):
-                summary = paper_loop.run_paper_cycle(allow_dirty=True, repo_root=repo_root, profile_name="v3.2-cta-core")
+                summary = paper_loop.run_paper_cycle(
+                    allow_dirty=True,
+                    repo_root=repo_root,
+                    profile_name="v3.2-cta-core",
+                    max_entry_bar_age_sec=None,
+                )
 
             # Verify non-invasive: entry still uses close_t * (1 + SLIP_ONE_WAY), NOT bookTicker ask
             self.assertEqual(len(summary["new_entries"]), 1)
@@ -683,6 +688,62 @@ class TestSession3Hardening(unittest.TestCase):
         res = simulate_portfolio(datasets, btc_perp[160].close_time_ms, btc_perp[-1].close_time_ms)
         self.assertEqual(res["trades_count"], 285)
         self.assertEqual(res["ending_equity"], 14144.48)
+
+    def test_process_paper_bar_cycle_skips_new_entries_when_bar_is_stale(self) -> None:
+        btc_perp, btc_spot, btc_fr = _make_breakout_series(total_bars=181, breakout_idx=180, stop_out_idx=None)
+        flat_perp, flat_spot, flat_fr = _make_flat_series(total_bars=181)
+        datasets = {
+            "BTCUSDT": {"perp": btc_perp, "spot": btc_spot, "spot_map": {c.open_time_ms: c for c in btc_spot}, "funding": btc_fr},
+            "ETHUSDT": {"perp": flat_perp, "spot": flat_spot, "spot_map": {c.open_time_ms: c for c in flat_spot}, "funding": flat_fr},
+        }
+        profile = get_strategy_profile("v3.2-cta-core")
+        bar_close_sec = btc_perp[-1].close_time_ms / 1000.0
+        macro = {"regime": "ALLOW", "size_multiplier": 1.0, "rationale": "OK", "next_event": None}
+        ver = {"strategy_version": profile.strategy_version, "git_sha": "test", "code_hash": "c" * 64, "config_hash": "d" * 12}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = StateDB(Path(tmp) / "state.sqlite")
+            try:
+                cb = CircuitBreaker(db, daily_dd_limit_pct=3.0, max_consecutive_losses=3, account_key=profile.name)
+                rep = SheetsReporter(db)
+
+                # 1) Stale bar (2 hours after close_time_ms, > 900s) -> 0 entries, STALE_BAR_MISSED_CLOSE, last_bar_ms updated
+                stale_state = paper_loop._default_paper_state(profile.strategy_version, active_risk_pct=profile.risk_pct)
+                stale_now = datetime.fromtimestamp(bar_close_sec + 7200.0, tz=timezone.utc)
+                stale_res = paper_loop.process_paper_bar_cycle(
+                    state=stale_state,
+                    cb=cb,
+                    reporter=rep,
+                    profile=profile,
+                    symbol_datasets=datasets,
+                    macro=macro,
+                    version_identity=ver,
+                    now_utc=stale_now,
+                    max_entry_bar_age_sec=900.0,
+                )
+                self.assertEqual(stale_res["new_entries"], [])
+                self.assertEqual(stale_state["open_positions"], {})
+                self.assertEqual(stale_state["last_bar_ms_by_symbol"]["BTCUSDT"], btc_perp[-1].close_time_ms)
+                self.assertIn("STALE_BAR_MISSED_CLOSE", stale_res["diagnostics"]["BTCUSDT"]["blocking_reason"])
+
+                # 2) Fresh bar (5 minutes after close_time_ms, <= 900s) -> opens BTCUSDT entry normally
+                fresh_state = paper_loop._default_paper_state(profile.strategy_version, active_risk_pct=profile.risk_pct)
+                fresh_now = datetime.fromtimestamp(bar_close_sec + 300.0, tz=timezone.utc)
+                fresh_res = paper_loop.process_paper_bar_cycle(
+                    state=fresh_state,
+                    cb=cb,
+                    reporter=rep,
+                    profile=profile,
+                    symbol_datasets=datasets,
+                    macro=macro,
+                    version_identity=ver,
+                    now_utc=fresh_now,
+                    max_entry_bar_age_sec=900.0,
+                )
+                self.assertEqual(len(fresh_res["new_entries"]), 1)
+                self.assertEqual(fresh_res["new_entries"][0]["symbol"], "BTCUSDT")
+            finally:
+                db.close()
 
 
 if __name__ == "__main__":
