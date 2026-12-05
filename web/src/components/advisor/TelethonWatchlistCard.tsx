@@ -11,6 +11,40 @@ interface TelethonWatchlistCardProps {
   onRemove: (chat: string) => Promise<void>;
 }
 
+const GENERIC_CHAT_ERROR =
+  "Enter a numeric Telegram chat ID (e.g. -1001234567890) or valid @username (5-32 chars)";
+const PRIVATE_LINK_ERROR =
+  "Private Telegram links cannot be watched by URL — enter the numeric chat ID (e.g. -1001234567890) instead";
+
+function validateWatchChatInput(raw: string): { value?: string; error?: string } {
+  const cleaned = raw.trim();
+  if (!cleaned || cleaned.length > 128 || /[\r\n\x00-\x1f\s]/.test(cleaned)) {
+    return { error: GENERIC_CHAT_ERROR };
+  }
+  if (/^-?\d{4,20}$/.test(cleaned)) {
+    return { value: cleaned };
+  }
+  const tmeMatch = cleaned.match(
+    /^(?:https?:\/\/)?(?:www\.)?(?:t\.me|telegram\.me)\/([^/?#]+)\/?$/i,
+  );
+  if (tmeMatch) {
+    const slug = tmeMatch[1] ?? "";
+    const lowerSlug = slug.toLowerCase();
+    if (slug.startsWith("+") || lowerSlug === "joinchat" || lowerSlug === "c") {
+      return { error: PRIVATE_LINK_ERROR };
+    }
+    if (/^[A-Za-z][A-Za-z0-9_]{4,31}$/.test(slug)) {
+      return { value: `@${slug}` };
+    }
+    return { error: GENERIC_CHAT_ERROR };
+  }
+  const userMatch = cleaned.match(/^@([A-Za-z][A-Za-z0-9_]{4,31})$/);
+  if (userMatch) {
+    return { value: `@${userMatch[1]}` };
+  }
+  return { error: GENERIC_CHAT_ERROR };
+}
+
 export function TelethonWatchlistCard({
   watchChats,
   isBusy,
@@ -18,12 +52,19 @@ export function TelethonWatchlistCard({
   onRemove,
 }: TelethonWatchlistCardProps) {
   const [input, setInput] = useState("");
+  const [validationError, setValidationError] = useState<string | null>(null);
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
     const trimmed = input.trim();
     if (!trimmed || isBusy) return;
-    const ok = await onAdd(trimmed);
+    const check = validateWatchChatInput(trimmed);
+    if (!check.value) {
+      setValidationError(check.error ?? GENERIC_CHAT_ERROR);
+      return;
+    }
+    setValidationError(null);
+    const ok = await onAdd(check.value);
     if (ok) {
       setInput("");
     }
@@ -52,9 +93,12 @@ export function TelethonWatchlistCard({
             id="telethon-watch-chat-input"
             type="text"
             value={input}
-            onChange={(e) => setInput(e.target.value)}
+            onChange={(e) => {
+              setInput(e.target.value);
+              if (validationError) setValidationError(null);
+            }}
             disabled={isBusy}
-            placeholder="-1001234567890 or @group_name"
+            placeholder="-1001234567890, @group_name, or t.me/group_name"
             className="font-mono-tech w-60 border border-[#dde1e7] bg-[#f8fafc] px-2.5 py-1.5 text-xs text-[#0b0c0f] placeholder:text-[#5c6370] focus:border-[#0b0c0f] focus:outline-none disabled:opacity-50"
           />
           <button
@@ -67,6 +111,15 @@ export function TelethonWatchlistCard({
           </button>
         </form>
       </div>
+
+      {validationError ? (
+        <div
+          role="alert"
+          className="font-mono-tech mt-2 border border-rose-300 bg-rose-50 px-2.5 py-1.5 text-xs text-rose-800"
+        >
+          {validationError}
+        </div>
+      ) : null}
 
       <div className="mt-3 flex flex-wrap gap-2 border-t border-[#dde1e7] pt-3">
         {watchChats.length === 0 ? (

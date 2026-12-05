@@ -21,12 +21,38 @@ function fallbackWatchChats(): string[] {
     .filter((s) => s.length > 0);
 }
 
-function normalizeChatInput(raw: unknown): string {
-  const s = typeof raw === "string" ? raw.trim() : "";
-  if (!s || s.length > 128 || /[\r\n\x00-\x1f\s]/.test(s)) {
-    return "";
+const GENERIC_CHAT_ERROR =
+  "Enter a numeric Telegram chat ID (e.g. -1001234567890) or valid @username (5-32 chars)";
+const PRIVATE_LINK_ERROR =
+  "Private Telegram links cannot be watched by URL — enter the numeric chat ID (e.g. -1001234567890) instead";
+
+function validateAndNormalizeWatchChat(raw: unknown): { value?: string; error?: string } {
+  const cleaned = typeof raw === "string" ? raw.trim() : "";
+  if (!cleaned || cleaned.length > 128 || /[\r\n\x00-\x1f\s]/.test(cleaned)) {
+    return { error: GENERIC_CHAT_ERROR };
   }
-  return s;
+  if (/^-?\d{4,20}$/.test(cleaned)) {
+    return { value: cleaned };
+  }
+  const tmeMatch = cleaned.match(
+    /^(?:https?:\/\/)?(?:www\.)?(?:t\.me|telegram\.me)\/([^/?#]+)\/?$/i,
+  );
+  if (tmeMatch) {
+    const slug = tmeMatch[1] ?? "";
+    const lowerSlug = slug.toLowerCase();
+    if (slug.startsWith("+") || lowerSlug === "joinchat" || lowerSlug === "c") {
+      return { error: PRIVATE_LINK_ERROR };
+    }
+    if (/^[A-Za-z][A-Za-z0-9_]{4,31}$/.test(slug)) {
+      return { value: `@${slug}` };
+    }
+    return { error: GENERIC_CHAT_ERROR };
+  }
+  const userMatch = cleaned.match(/^@([A-Za-z][A-Za-z0-9_]{4,31})$/);
+  if (userMatch) {
+    return { value: `@${userMatch[1]}` };
+  }
+  return { error: GENERIC_CHAT_ERROR };
 }
 
 function watchChatKey(item: string): string {
@@ -47,13 +73,18 @@ async function handleWatchChatMutation(request: Request, mode: "ADD" | "REMOVE")
     return NextResponse.json({ error: "Invalid JSON payload" }, { status: 400 });
   }
 
-  const chat = normalizeChatInput(body.chat);
-  if (!chat) {
+  const rawChat = typeof body.chat === "string" ? body.chat.trim() : "";
+  if (!rawChat || rawChat.length > 128 || /[\r\n\x00-\x1f\s]/.test(rawChat)) {
+    return NextResponse.json({ error: GENERIC_CHAT_ERROR }, { status: 400 });
+  }
+  const normalized = validateAndNormalizeWatchChat(rawChat);
+  if (mode === "ADD" && !normalized.value) {
     return NextResponse.json(
-      { error: "Enter a valid Telegram group ID or @username" },
+      { error: normalized.error ?? GENERIC_CHAT_ERROR },
       { status: 400 },
     );
   }
+  const chat = normalized.value ?? rawChat;
 
   const { absolute: dbPath } = resolveDbPath();
   fs.mkdirSync(path.dirname(dbPath), { recursive: true });

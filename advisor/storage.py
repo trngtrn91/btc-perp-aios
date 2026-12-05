@@ -557,9 +557,32 @@ class AdvisorDB:
             or any(ord(ch) < 32 or ch.isspace() for ch in cleaned)
         ):
             raise ValueError(
-                "Watch chat ID or @username must be a non-empty single-token string (<=128 chars)"
+                "Enter a numeric Telegram chat ID (e.g. -1001234567890) or valid @username (5-32 chars)"
             )
-        return cleaned
+        if re.fullmatch(r"-?\d{4,20}", cleaned):
+            return cleaned
+        tme_match = re.fullmatch(
+            r"(?:https?://)?(?:www\.)?(?:t\.me|telegram\.me)/([^/?#]+)/?",
+            cleaned,
+            re.IGNORECASE,
+        )
+        if tme_match:
+            slug = tme_match.group(1)
+            if slug.startswith("+") or slug.lower() in {"joinchat", "c"}:
+                raise ValueError(
+                    "Private Telegram links cannot be watched by URL — enter the numeric chat ID (e.g. -1001234567890) instead"
+                )
+            if re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{4,31}", slug):
+                return f"@{slug}"
+            raise ValueError(
+                "Enter a numeric Telegram chat ID (e.g. -1001234567890) or valid @username (5-32 chars)"
+            )
+        user_match = re.fullmatch(r"@([A-Za-z][A-Za-z0-9_]{4,31})", cleaned)
+        if user_match:
+            return f"@{user_match.group(1)}"
+        raise ValueError(
+            "Enter a numeric Telegram chat ID (e.g. -1001234567890) or valid @username (5-32 chars)"
+        )
 
     @staticmethod
     def _watch_chat_key(item: str) -> str:
@@ -602,7 +625,15 @@ class AdvisorDB:
         fallback: Sequence[str] = (),
         now_utc: datetime | None = None,
     ) -> list[str]:
-        cleaned = self._normalize_watch_chat(raw_chat)
+        raw_str = str(raw_chat or "").strip()
+        if not raw_str or any(ord(ch) < 32 or ch.isspace() for ch in raw_str):
+            raise ValueError(
+                "Enter a numeric Telegram chat ID (e.g. -1001234567890) or valid @username (5-32 chars)"
+            )
+        try:
+            cleaned = self._normalize_watch_chat(raw_str)
+        except ValueError:
+            cleaned = raw_str
         target_key = self._watch_chat_key(cleaned)
 
         def _mut(current: Any) -> list[str]:
@@ -845,9 +876,32 @@ class AdvisorDB:
             or any(ord(ch) < 32 or ch.isspace() for ch in cleaned)
         ):
             raise ValueError(
-                "Watch chat ID or @username must be a non-empty single-token string (<=128 chars)"
+                "Enter a numeric Telegram chat ID (e.g. -1001234567890) or valid @username (5-32 chars)"
             )
-        return cleaned
+        if re.fullmatch(r"-?\d{4,20}", cleaned):
+            return cleaned
+        tme_match = re.fullmatch(
+            r"(?:https?://)?(?:www\.)?(?:t\.me|telegram\.me)/([^/?#]+)/?",
+            cleaned,
+            re.IGNORECASE,
+        )
+        if tme_match:
+            slug = tme_match.group(1)
+            if slug.startswith("+") or slug.lower() in {"joinchat", "c"}:
+                raise ValueError(
+                    "Private Telegram links cannot be watched by URL — enter the numeric chat ID (e.g. -1001234567890) instead"
+                )
+            if re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{4,31}", slug):
+                return f"@{slug}"
+            raise ValueError(
+                "Enter a numeric Telegram chat ID (e.g. -1001234567890) or valid @username (5-32 chars)"
+            )
+        user_match = re.fullmatch(r"@([A-Za-z][A-Za-z0-9_]{4,31})", cleaned)
+        if user_match:
+            return f"@{user_match.group(1)}"
+        raise ValueError(
+            "Enter a numeric Telegram chat ID (e.g. -1001234567890) or valid @username (5-32 chars)"
+        )
 
     @staticmethod
     def _watch_chat_key(item: str) -> str:
@@ -890,7 +944,15 @@ class AdvisorDB:
         fallback: Sequence[str] = (),
         now_utc: datetime | None = None,
     ) -> list[str]:
-        cleaned = self._normalize_watch_chat(raw_chat)
+        raw_str = str(raw_chat or "").strip()
+        if not raw_str or any(ord(ch) < 32 or ch.isspace() for ch in raw_str):
+            raise ValueError(
+                "Enter a numeric Telegram chat ID (e.g. -1001234567890) or valid @username (5-32 chars)"
+            )
+        try:
+            cleaned = self._normalize_watch_chat(raw_str)
+        except ValueError:
+            cleaned = raw_str
         target_key = self._watch_chat_key(cleaned)
 
         def _mut(current: Any) -> list[str]:

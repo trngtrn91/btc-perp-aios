@@ -430,14 +430,30 @@ class TestAdvisorStorage(unittest.TestCase):
                     db.add_watch_chat("@beta_desk", fallback=fallback),
                     ["-1001", "@alpha_desk", "@Beta_Desk"],
                 )
-                with self.assertRaises(ValueError):
-                    db.add_watch_chat("   ", fallback=fallback)
-                with self.assertRaises(ValueError):
-                    db.add_watch_chat("bad\nchat", fallback=fallback)
+                # t.me URL normalization
+                added_url = db.add_watch_chat("https://t.me/Gamma_Signals/", fallback=fallback)
+                self.assertEqual(
+                    added_url,
+                    ["-1001", "@alpha_desk", "@Beta_Desk", "@Gamma_Signals"],
+                )
+                for bad in (
+                    "   ",
+                    "bad\nchat",
+                    "hello",
+                    "@ab",
+                    "123abc",
+                    "https://t.me/+abcdef",
+                    "https://t.me/joinchat/abc",
+                ):
+                    with self.assertRaises(ValueError):
+                        db.add_watch_chat(bad, fallback=fallback)
 
                 removed = db.remove_watch_chat("@ALPHA_DESK", fallback=fallback)
-                self.assertEqual(removed, ["-1001", "@Beta_Desk"])
-                self.assertEqual(db.get_watch_chats(fallback=fallback), ["-1001", "@Beta_Desk"])
+                self.assertEqual(removed, ["-1001", "@Beta_Desk", "@Gamma_Signals"])
+                self.assertEqual(
+                    db.get_watch_chats(fallback=fallback),
+                    ["-1001", "@Beta_Desk", "@Gamma_Signals"],
+                )
             finally:
                 db.close()
 
