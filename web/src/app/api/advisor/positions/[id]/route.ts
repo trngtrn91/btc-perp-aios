@@ -4,11 +4,11 @@ import {
   SIDE_FRICTION,
   computeRealizedClose,
   computeWeightedAvgEntry,
-  fetchLiveMarkPrices,
   mapPaperPositionRow,
   openAdvisorDbReadWrite,
   parsePyramidLegs,
   resolveDbPath,
+  resolveLiveOrExplicitPrice,
   selectPaperPositionById,
   validateLocalMutationRequest,
   type NodeSqliteDatabase,
@@ -32,9 +32,14 @@ export async function PATCH(
     return NextResponse.json({ error: "position id is required" }, { status: 400 });
   }
 
-  let body: { action?: unknown; exit_price?: unknown };
+  let body: { action?: unknown; expected_leg?: unknown; fill_price?: unknown; exit_price?: unknown };
   try {
-    body = (await request.json()) as { action?: unknown; exit_price?: unknown };
+    body = (await request.json()) as {
+      action?: unknown;
+      expected_leg?: unknown;
+      fill_price?: unknown;
+      exit_price?: unknown;
+    };
   } catch {
     return NextResponse.json({ error: "Invalid JSON payload" }, { status: 400 });
   }
@@ -71,6 +76,17 @@ export async function PATCH(
 
     if (action === "ADD_LEG") {
       const legsFilled = Number(existing.legs_filled ?? 1);
+      if (body.expected_leg !== undefined && body.expected_leg !== null) {
+        const expectedLeg = Number(body.expected_leg);
+        if (!Number.isInteger(expectedLeg) || expectedLeg !== legsFilled + 1) {
+          return NextResponse.json(
+            {
+              error: `Expected Leg ${String(body.expected_leg)} but position is currently on Leg ${legsFilled}; please refresh`,
+            },
+            { status: 409 },
+          );
+        }
+      }
       if (legsFilled >= 3) {
         return NextResponse.json(
           { error: "All 3 pyramid legs are already filled" },
@@ -89,13 +105,11 @@ export async function PATCH(
         );
       }
 
-      const livePrices = await fetchLiveMarkPrices([symbol]);
-      const liveMark = livePrices[symbol];
-      const fillPrice =
-        typeof liveMark === "number" && liveMark > 0 ? liveMark : nextLeg.price;
-      if (!Number.isFinite(fillPrice) || fillPrice <= 0) {
-        return NextResponse.json({ error: "Unable to resolve leg fill price" }, { status: 400 });
+      const resolved = await resolveLiveOrExplicitPrice(symbol, body.fill_price);
+      if (!resolved.ok) {
+        return NextResponse.json({ error: resolved.error }, { status: 503 });
       }
+      const fillPrice = resolved.price;
 
       const addNotional = nextLeg.notional_usdt;
       const addQty = addNotional / fillPrice;
@@ -156,20 +170,11 @@ export async function PATCH(
     }
 
     // action === "CLOSE"
-    const requestedExit = Number(body.exit_price ?? NaN);
-    let exitPrice =
-      Number.isFinite(requestedExit) && requestedExit > 0 ? requestedExit : NaN;
-    if (!Number.isFinite(exitPrice)) {
-      const livePrices = await fetchLiveMarkPrices([symbol]);
-      if (typeof livePrices[symbol] === "number" && livePrices[symbol] > 0) {
-        exitPrice = livePrices[symbol];
-      } else {
-        exitPrice = Number(existing.entry_price ?? 0);
-      }
+    const resolvedClose = await resolveLiveOrExplicitPrice(symbol, body.exit_price);
+    if (!resolvedClose.ok) {
+      return NextResponse.json({ error: resolvedClose.error }, { status: 503 });
     }
-    if (!Number.isFinite(exitPrice) || exitPrice <= 0) {
-      return NextResponse.json({ error: "Unable to resolve valid exit price" }, { status: 400 });
-    }
+    const exitPrice = resolvedClose.price;
 
     const qty = Number(existing.qty ?? 0);
     const entryPrice = Number(existing.entry_price ?? 0);

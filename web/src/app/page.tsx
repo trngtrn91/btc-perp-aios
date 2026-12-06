@@ -683,7 +683,7 @@ export default function LivePaperDashboardPage() {
                     pos={advPos}
                     fallbackMarkPrice={scanPrice}
                     isBusy={advisor.busyPositionId === advPos.position_id}
-                    onAddLeg={(pid) => void advisor.addLeg(pid)}
+                    onAddLeg={(pid, expectedLeg) => void advisor.addLeg(pid, expectedLeg)}
                     onClose={(pid) => void advisor.closePosition(pid)}
                   />
                 );
