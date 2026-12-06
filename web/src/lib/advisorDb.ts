@@ -135,17 +135,29 @@ export function resolveEnvConfig(key: string, fallback: string): string {
 }
 
 export function resolveDbPath(): { absolute: string; display: string } {
-  const configured = resolveEnvConfig("ADVISOR_DB_PATH", DEFAULT_DB_REL);
+  const configuredEnv = process.env.ADVISOR_DB_PATH?.trim() || readDotEnvValue("ADVISOR_DB_PATH")?.trim();
+  const configured = configuredEnv || DEFAULT_DB_REL;
   const absolute = path.isAbsolute(configured)
     ? configured
     : path.resolve(PROJECT_ROOT, configured);
+  if (!configuredEnv && !fs.existsSync(absolute)) {
+    const sibling = path.resolve(PROJECT_ROOT, "..", "btc-perp-aios", "data", "advisor.sqlite");
+    if (fs.existsSync(sibling)) {
+      return {
+        absolute: sibling,
+        display: "../btc-perp-aios/data/advisor.sqlite",
+      };
+    }
+  }
   const display = path.relative(PROJECT_ROOT, absolute) || configured;
   return { absolute, display: display.replace(/\\/g, "/") };
 }
 
 export async function openAdvisorDbReadOnly(dbPath: string): Promise<NodeSqliteDatabase> {
   const { DatabaseSync } = await loadNodeSqlite();
-  return new DatabaseSync(dbPath, { readOnly: true, timeout: 5000 });
+  const db = new DatabaseSync(dbPath, { readOnly: true, timeout: 5000 });
+  db.exec("PRAGMA query_only = ON;");
+  return db;
 }
 
 export async function openAdvisorDbReadWrite(dbPath: string): Promise<NodeSqliteDatabase> {
