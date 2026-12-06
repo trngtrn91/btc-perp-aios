@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import subprocess
+import threading
 import time
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
@@ -251,6 +252,7 @@ async def _run_daemon_async(config: AdvisorConfig) -> None:
     if not config.bot_token or not config.allowed_user_id:
         raise RuntimeError("ADVISOR_BOT_TOKEN and ADVISOR_ALLOWED_TELEGRAM_USER_ID must be set")
     db = AdvisorDB(config.advisor_db_path)
+    bot_stop_event = threading.Event()
     try:
         _log_daemon_banner(config, db)
         core_reader, market_provider, llm_client, brief_builder = _build_services(config, db)
@@ -272,7 +274,10 @@ async def _run_daemon_async(config: AdvisorConfig) -> None:
         )
         monitor = AdvisorPositionMonitor(db=db)
         tasks = [
-            supervise_async_task("dropbox_bot", lambda: asyncio.to_thread(svc.run_forever)),
+            supervise_async_task(
+                "dropbox_bot",
+                lambda: asyncio.to_thread(svc.run_forever, stop_event=bot_stop_event),
+            ),
             supervise_async_task(
                 "brief_scheduler",
                 lambda: brief_scheduler_loop(
@@ -315,6 +320,7 @@ async def _run_daemon_async(config: AdvisorConfig) -> None:
             )
         await asyncio.gather(*tasks)
     finally:
+        bot_stop_event.set()
         db.close()
 
 

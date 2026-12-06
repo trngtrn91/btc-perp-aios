@@ -80,7 +80,7 @@ export async function POST(request: Request) {
 
     const resolved = await resolveLiveOrExplicitPrice(symbol, body.fill_price);
     if (!resolved.ok) {
-      return NextResponse.json({ error: resolved.error }, { status: 503 });
+      return NextResponse.json({ error: resolved.error }, { status: resolved.status });
     }
     const fillPrice = resolved.price;
 

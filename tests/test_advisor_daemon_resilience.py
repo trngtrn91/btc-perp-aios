@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -53,6 +55,52 @@ class TestAdvisorDaemonResilience(unittest.TestCase):
             # Released cleanly on context exit
             with advisor_daemon_lock(lock_dir, "advisor_daemon", command="daemon"):
                 pass
+
+    def test_advisor_daemon_lock_blocks_across_os_processes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lock_dir = Path(tmp) / "locks"
+            repo_root = Path(__file__).resolve().parent.parent
+            child_script = "\n".join(
+                [
+                    "import sys",
+                    "from pathlib import Path",
+                    "from advisor.daemon_lock import advisor_daemon_lock",
+                    f"d = Path({repr(str(lock_dir))})",
+                    "with advisor_daemon_lock(d, 'advisor_daemon', command='child'):",
+                    "    sys.stdout.write('LOCKED\\n')",
+                    "    sys.stdout.flush()",
+                    "    sys.stdin.readline()",
+                ]
+            )
+            proc = subprocess.Popen(
+                [sys.executable, "-c", child_script],
+                cwd=str(repo_root),
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                assert proc.stdout is not None and proc.stdin is not None
+                ready = proc.stdout.readline().strip()
+                err_out = proc.stderr.read() if ready != "LOCKED" and proc.stderr else ""
+                self.assertEqual(ready, "LOCKED", msg=f"Child stderr: {err_out}")
+                with self.assertRaises(AdvisorDaemonLockError):
+                    with advisor_daemon_lock(lock_dir, "advisor_daemon", command="parent"):
+                        pass
+                proc.stdin.write("release\n")
+                proc.stdin.flush()
+                rc = proc.wait(timeout=5)
+                self.assertEqual(rc, 0)
+                with advisor_daemon_lock(lock_dir, "advisor_daemon", command="parent"):
+                    pass
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                    if pipe is not None:
+                        pipe.close()
 
     def test_supervise_async_task_restarts_failed_worker_and_preserves_sibling(self) -> None:
         async def _scenario() -> tuple[int, int, list[float]]:

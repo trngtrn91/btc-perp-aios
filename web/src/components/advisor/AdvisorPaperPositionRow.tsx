@@ -120,7 +120,7 @@ export function AdvisorPaperPositionRow({
         <span>
           SL{" "}
           <strong className="tabular-nums text-rose-700">
-            {formatPrice(pos.initial_stop)}
+            {formatPrice(pos.trail_stop > 0 ? pos.trail_stop : pos.initial_stop)}
           </strong>
         </span>
         <span>

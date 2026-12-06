@@ -120,6 +120,15 @@ test("resolveProjectRoot resolves root from both repo root and web subdirectory"
 test("resolveLiveOrExplicitPrice fails closed when live price is unavailable and accepts explicit positive prices", async () => {
   const unavailable = await resolveLiveOrExplicitPrice("BTCUSDT", undefined, async () => ({}));
   assert.equal(unavailable.ok, false);
+  if (!unavailable.ok) assert.equal(unavailable.status, 503);
+
+  const invalidNeg = await resolveLiveOrExplicitPrice("BTCUSDT", -100, async () => ({ BTCUSDT: 61250.5 }));
+  assert.equal(invalidNeg.ok, false);
+  if (!invalidNeg.ok) assert.equal(invalidNeg.status, 400);
+
+  const invalidStr = await resolveLiveOrExplicitPrice("BTCUSDT", "abc", async () => ({ BTCUSDT: 61250.5 }));
+  assert.equal(invalidStr.ok, false);
+  if (!invalidStr.ok) assert.equal(invalidStr.status, 400);
 
   const live = await resolveLiveOrExplicitPrice("BTCUSDT", undefined, async () => ({ BTCUSDT: 61250.5 }));
   assert.deepEqual(live, { ok: true, price: 61250.5 });

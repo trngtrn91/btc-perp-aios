@@ -11,7 +11,9 @@ from pathlib import Path
 from engine.storage.db import StateDB
 
 from advisor.config import ict_tz, load_config, load_dotenv
+from advisor.market_context import MarketContextProvider
 from advisor.models import (
+    CoreStateSnapshot,
     ManualExecutionCard,
     ParsedSignal,
     PyramidLeg,
@@ -605,6 +607,30 @@ class TestAdvisorStorage(unittest.TestCase):
                 self.assertIsNone(AdvisorDB._extract_take_profit("{broken json"))
             finally:
                 db.close()
+
+    def test_load_snapshot_malformed_paper_json_and_live_mark_failclosed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            data_dir.mkdir(parents=True, exist_ok=True)
+            (data_dir / "paper_state.json").write_text("{corrupt json", encoding="utf-8")
+
+            reader = ReadOnlyCoreReader(data_dir / "state.sqlite", core_data_dir=data_dir)
+            snap = reader.load_snapshot()
+            self.assertIsInstance(snap, CoreStateSnapshot)
+            self.assertEqual(snap.source, "paper_state_json_error")
+            self.assertIsNone(snap.macro_sentinel_override)
+
+            prov_err = MarketContextProvider(
+                root / "macro_calendar.json",
+                tickers_fetcher=lambda syms: (_ for _ in ()).throw(RuntimeError("timeout")),
+            )
+            self.assertIsNone(prov_err.get_live_mark_price("BTCUSDT"))
+            prov_ok = MarketContextProvider(
+                root / "macro_calendar.json",
+                tickers_fetcher=lambda syms: {"BTCUSDT": {"last_price": 62500.5}},
+            )
+            self.assertEqual(prov_ok.get_live_mark_price("BTCUSDT"), 62500.5)
 
 
 if __name__ == "__main__":

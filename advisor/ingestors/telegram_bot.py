@@ -168,14 +168,17 @@ class DropBoxBotService:
         chat_id: str,
         now: datetime,
     ) -> None:
-        if live_price is None or isinstance(live_price, bool):
+        resolved_live: float | None = live_price
+        if hasattr(self.market_provider, "get_live_mark_price"):
+            resolved_live = self.market_provider.get_live_mark_price(card.symbol)
+        if resolved_live is None or isinstance(resolved_live, bool):
             self.bot_client.send_message(
                 chat_id,
                 f"AUTO-BOOK SKIPPED | {card.symbol} ({card.card_id}): Live mark price unavailable",
             )
             return
         try:
-            fill_price = float(live_price)
+            fill_price = float(resolved_live)
         except (TypeError, ValueError):
             fill_price = 0.0
         if not math.isfinite(fill_price) or fill_price <= 0.0:
@@ -480,10 +483,14 @@ class DropBoxBotService:
             self.handle_update(upd)
         return len(updates)
 
-    def run_forever(self) -> None:
-        while True:
+    def run_forever(self, *, stop_event: threading.Event | None = None) -> None:
+        while not (stop_event is not None and stop_event.is_set()):
             try:
                 self.poll_once()
             except Exception as exc:
                 print(f"[advisor.bot] poll error: {exc}", flush=True)
-                time.sleep(3.0)
+                if stop_event is not None:
+                    if stop_event.wait(3.0):
+                        break
+                else:
+                    time.sleep(3.0)

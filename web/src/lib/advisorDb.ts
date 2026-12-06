@@ -17,7 +17,7 @@ export function resolveProjectRoot(cwd: string = process.cwd()): string {
   ) {
     return parent;
   }
-  return parent;
+  return normalized;
 }
 
 export const PROJECT_ROOT = resolveProjectRoot();
@@ -255,16 +255,21 @@ export async function resolveLiveOrExplicitPrice(
   symbol: string,
   explicitRaw: unknown,
   fetcher: (syms: string[]) => Promise<Record<string, number>> = fetchLiveMarkPrices,
-): Promise<{ ok: true; price: number } | { ok: false; error: string }> {
-  if (explicitRaw !== undefined && explicitRaw !== null && typeof explicitRaw !== "boolean") {
+): Promise<{ ok: true; price: number } | { ok: false; status: 400 | 503; error: string }> {
+  if (explicitRaw !== undefined && explicitRaw !== null) {
     const requested =
       typeof explicitRaw === "number" ||
       (typeof explicitRaw === "string" && explicitRaw.trim() !== "")
         ? Number(explicitRaw)
         : NaN;
-    if (Number.isFinite(requested) && requested > 0) {
-      return { ok: true, price: requested };
+    if (!Number.isFinite(requested) || requested <= 0) {
+      return {
+        ok: false,
+        status: 400,
+        error: "Explicit price must be a finite positive number",
+      };
     }
+    return { ok: true, price: requested };
   }
   const livePrices = await fetcher([symbol]);
   const liveMark = livePrices[symbol];
@@ -273,6 +278,7 @@ export async function resolveLiveOrExplicitPrice(
   }
   return {
     ok: false,
+    status: 503,
     error: `Live mark price unavailable for ${symbol}; retry once network recovers`,
   };
 }

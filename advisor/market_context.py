@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -49,6 +50,27 @@ class MarketContextProvider:
 
         self._tickers_cache: tuple[float, dict[str, dict[str, float]]] | None = None
         self._symbol_cache: dict[str, tuple[float, SymbolMarketSnapshot]] = {}
+
+    def get_live_mark_price(self, symbol: str) -> float | None:
+        """Fetch current live Binance perp ticker price for symbol (never falls back to 4H close)."""
+        sym = symbol.upper().strip()
+        if not sym:
+            return None
+        try:
+            tickers = self._fetch_tickers([sym])
+        except Exception:
+            return None
+        info = tickers.get(sym)
+        if not isinstance(info, dict):
+            return None
+        raw = info.get("last_price")
+        if raw is None or isinstance(raw, bool):
+            return None
+        try:
+            px = float(raw)
+        except (TypeError, ValueError):
+            return None
+        return px if math.isfinite(px) and px > 0.0 else None
 
     def get_tickers(self, symbols: list[str] | None = None) -> dict[str, dict[str, float]]:
         now_m = self._time_fn()

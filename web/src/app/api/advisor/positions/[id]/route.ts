@@ -27,7 +27,12 @@ export async function PATCH(
   }
 
   const { id } = await context.params;
-  const positionId = decodeURIComponent(id || "").trim();
+  let positionId = "";
+  try {
+    positionId = decodeURIComponent(id || "").trim();
+  } catch {
+    return NextResponse.json({ error: "Invalid position id encoding" }, { status: 400 });
+  }
   if (!positionId) {
     return NextResponse.json({ error: "position id is required" }, { status: 400 });
   }
@@ -72,7 +77,6 @@ export async function PATCH(
     }
 
     const symbol = String(existing.symbol ?? "");
-    const direction = String(existing.direction ?? "LONG").toUpperCase() === "SHORT" ? "SHORT" : "LONG";
 
     if (action === "ADD_LEG") {
       const legsFilled = Number(existing.legs_filled ?? 1);
@@ -107,7 +111,7 @@ export async function PATCH(
 
       const resolved = await resolveLiveOrExplicitPrice(symbol, body.fill_price);
       if (!resolved.ok) {
-        return NextResponse.json({ error: resolved.error }, { status: 503 });
+        return NextResponse.json({ error: resolved.error }, { status: resolved.status });
       }
       const fillPrice = resolved.price;
 
@@ -172,26 +176,39 @@ export async function PATCH(
     // action === "CLOSE"
     const resolvedClose = await resolveLiveOrExplicitPrice(symbol, body.exit_price);
     if (!resolvedClose.ok) {
-      return NextResponse.json({ error: resolvedClose.error }, { status: 503 });
+      return NextResponse.json({ error: resolvedClose.error }, { status: resolvedClose.status });
     }
     const exitPrice = resolvedClose.price;
-
-    const qty = Number(existing.qty ?? 0);
-    const entryPrice = Number(existing.entry_price ?? 0);
-    const feesPaid = Number(existing.fees_paid_usdt ?? 0);
-    const riskUsdt = Number(existing.risk_usdt ?? 0);
-    const { totalFees, realizedPnl, realizedR } = computeRealizedClose(
-      direction,
-      entryPrice,
-      exitPrice,
-      qty,
-      feesPaid,
-      riskUsdt,
-    );
     const closedAtUtc = new Date().toISOString();
 
     db.exec("BEGIN IMMEDIATE");
     try {
+      const lockedRow = db
+        .prepare(`SELECT * FROM advisor_paper_positions WHERE position_id = ? LIMIT 1`)
+        .get(positionId);
+      if (!lockedRow || String(lockedRow.status ?? "") !== "OPEN") {
+        db.exec("ROLLBACK");
+        return NextResponse.json(
+          { error: "Position is already closed" },
+          { status: 409 },
+        );
+      }
+
+      const lockedDirection =
+        String(lockedRow.direction ?? "LONG").toUpperCase() === "SHORT" ? "SHORT" : "LONG";
+      const qty = Number(lockedRow.qty ?? 0);
+      const entryPrice = Number(lockedRow.entry_price ?? 0);
+      const feesPaid = Number(lockedRow.fees_paid_usdt ?? 0);
+      const riskUsdt = Number(lockedRow.risk_usdt ?? 0);
+      const { totalFees, realizedPnl, realizedR } = computeRealizedClose(
+        lockedDirection,
+        entryPrice,
+        exitPrice,
+        qty,
+        feesPaid,
+        riskUsdt,
+      );
+
       const res = db
         .prepare(
           `UPDATE advisor_paper_positions
