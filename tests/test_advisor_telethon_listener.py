@@ -5,8 +5,15 @@ import unittest
 from datetime import datetime, timezone
 from pathlib import Path
 
+from types import SimpleNamespace
+
 from advisor.config import AdvisorConfig
-from advisor.ingestors.telethon_listener import TelethonSignalProcessor, is_watched_chat
+from advisor.ingestors.telethon_listener import (
+    TelethonSignalProcessor,
+    extract_chat_usernames,
+    find_unmatched_watch_chats,
+    is_watched_chat,
+)
 from advisor.models import CoreStateSnapshot, SymbolMarketSnapshot
 from advisor.storage import AdvisorDB
 
@@ -218,8 +225,39 @@ class TestAdvisorTelethonListener(unittest.TestCase):
         self.assertTrue(is_watched_chat("-100111", None, watch))
         self.assertTrue(is_watched_chat(999, "alpha_desk", watch))
         self.assertTrue(is_watched_chat(999, "@Alpha_Desk", watch))
+        self.assertTrue(is_watched_chat(999, ["other_handle", "alpha_desk"], watch))
         self.assertFalse(is_watched_chat(999, "other_group", watch))
         self.assertFalse(is_watched_chat(999, None, ()))
+
+    def test_extract_chat_usernames_and_find_unmatched_dialogs(self) -> None:
+        chat = SimpleNamespace(
+            username="PrimaryHandle",
+            usernames=[
+                SimpleNamespace(username="primaryhandle"),
+                SimpleNamespace(username="cryptozipsy"),
+                SimpleNamespace(username=None),
+            ],
+        )
+        self.assertEqual(extract_chat_usernames(chat), ["PrimaryHandle", "cryptozipsy"])
+
+        dialogs = [
+            SimpleNamespace(id=-100111, entity=SimpleNamespace(username="Alpha_Desk", usernames=[])),
+            SimpleNamespace(
+                id=-100222,
+                entity=SimpleNamespace(
+                    username=None,
+                    usernames=[SimpleNamespace(username="cryptozipsy")],
+                ),
+            ),
+        ]
+        self.assertEqual(
+            find_unmatched_watch_chats(dialogs, ("-100111", "@cryptozipsy", "@missing_chan")),
+            ["@missing_chan"],
+        )
+        self.assertEqual(
+            find_unmatched_watch_chats(dialogs, ("@alpha_desk", "@CryptoZipsy")),
+            [],
+        )
 
 
 if __name__ == "__main__":
