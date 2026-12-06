@@ -841,6 +841,89 @@ class TestAdvisorMultiPlaybookAndTelegram(unittest.TestCase):
                 db.close()
 
 
+class TestSamplePlaybooksSeeder(unittest.TestCase):
+    def test_safety_guard_refuses_primary_repo_data_dir(self) -> None:
+        from scripts.sample_playbooks_data import validate_worktree_target
+
+        with self.assertRaises(ValueError):
+            validate_worktree_target(Path(r"C:\Users\Admin\AIOS\btc-perp-aios\data\state.sqlite"))
+
+    def test_seed_and_clear_lifecycle_inside_isolated_dir(self) -> None:
+        import json
+        import sqlite3
+        from scripts.sample_playbooks_data import clear_sample_data, seed_sample_data
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / "data"
+            summary = seed_sample_data(data_dir, allow_temp_dir=True)
+            self.assertEqual(summary["bars_per_playbook"], 84)
+            state_db = data_dir / "state.sqlite"
+            self.assertTrue(state_db.is_file())
+            self.assertTrue((data_dir / "paper_state_cta-s2-500.json").is_file())
+            self.assertTrue((data_dir / "paper_state_v3.5-cta-core-h1.json").is_file())
+
+            conn = sqlite3.connect(str(state_db))
+            conn.row_factory = sqlite3.Row
+            try:
+                h1_snaps = conn.execute(
+                    "SELECT COUNT(*) AS n FROM paper_equity_snapshots WHERE account_key='v3.5-cta-core-h1' AND is_sample=1"
+                ).fetchone()["n"]
+                s2_snaps = conn.execute(
+                    "SELECT COUNT(*) AS n FROM paper_equity_snapshots WHERE account_key='cta-s2-500' AND is_sample=1"
+                ).fetchone()["n"]
+                self.assertEqual(h1_snaps, 84)
+                self.assertEqual(s2_snaps, 84)
+
+                h1_latest = conn.execute(
+                    "SELECT mtm_equity_usdt, mtm_dd_pct FROM paper_equity_snapshots WHERE account_key='v3.5-cta-core-h1' ORDER BY bar_close_ms DESC LIMIT 1"
+                ).fetchone()
+                self.assertAlmostEqual(float(h1_latest["mtm_equity_usdt"]), 10485.20, places=2)
+                self.assertAlmostEqual(float(h1_latest["mtm_dd_pct"]), 3.10, places=2)
+
+                h1_trades = conn.execute(
+                    "SELECT COUNT(*) AS n FROM paper_trades WHERE account_key='v3.5-cta-core-h1'"
+                ).fetchone()["n"]
+                h1_pos = conn.execute(
+                    "SELECT * FROM paper_positions WHERE account_key='v3.5-cta-core-h1'"
+                ).fetchall()
+                self.assertEqual(h1_trades, 8)
+                self.assertEqual(len(h1_pos), 1)
+                self.assertEqual(h1_pos[0]["symbol"], "XRPUSDT")
+                self.assertEqual(h1_pos[0]["direction"], "SHORT")
+                self.assertAlmostEqual(float(h1_pos[0]["entry"]), 0.7859, places=4)
+                self.assertAlmostEqual(float(h1_pos[0]["trail_stop"]), 0.7611, places=4)
+
+                s2_latest = conn.execute(
+                    "SELECT mtm_equity_usdt, mtm_dd_pct FROM paper_equity_snapshots WHERE account_key='cta-s2-500' ORDER BY bar_close_ms DESC LIMIT 1"
+                ).fetchone()
+                self.assertAlmostEqual(float(s2_latest["mtm_equity_usdt"]), 542.60, places=2)
+                self.assertAlmostEqual(float(s2_latest["mtm_dd_pct"]), 4.20, places=2)
+
+                s2_trades = conn.execute(
+                    "SELECT COUNT(*) AS n FROM paper_trades WHERE account_key='cta-s2-500'"
+                ).fetchone()["n"]
+                s2_pos = conn.execute(
+                    "SELECT symbol, direction, legs_filled FROM paper_positions WHERE account_key='cta-s2-500' ORDER BY symbol"
+                ).fetchall()
+                s2_audit = conn.execute(
+                    "SELECT liquidations_count, filter_skips_json FROM paper_bar_audits WHERE account_key='cta-s2-500' ORDER BY bar_close_ms DESC LIMIT 1"
+                ).fetchone()
+                self.assertEqual(s2_trades, 6)
+                self.assertEqual(len(s2_pos), 2)
+                self.assertEqual(s2_pos[0]["symbol"], "ETHUSDT")
+                self.assertEqual(int(s2_pos[0]["legs_filled"]), 2)
+                self.assertEqual(s2_pos[1]["symbol"], "SOLUSDT")
+                self.assertEqual(int(s2_pos[1]["legs_filled"]), 1)
+                self.assertEqual(int(s2_audit["liquidations_count"]), 0)
+                self.assertEqual(json.loads(s2_audit["filter_skips_json"]).get("BTCUSDT"), 1)
+            finally:
+                conn.close()
+
+            cleared = clear_sample_data(data_dir, allow_temp_dir=True)
+            self.assertEqual(cleared["remaining_sample_rows"], 0)
+            self.assertFalse((data_dir / "paper_state_cta-s2-500.json").exists())
+            self.assertFalse((data_dir / "paper_state_v3.5-cta-core-h1.json").exists())
+
 
 if __name__ == "__main__":
     unittest.main()
