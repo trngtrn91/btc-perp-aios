@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Literal, Protocol
+
+from engine.strategy.playbooks import PlaybookConfig, default_primary_playbook, load_enabled_playbooks
 
 from advisor.models import parse_iso_utc
 from advisor.storage import AdvisorDB, OPEN_BOOK_WATCHER_KV_KEY, ReadOnlyCoreReader
@@ -23,7 +27,7 @@ class OpenBookSender(Protocol):
 
 @dataclass(frozen=True)
 class OpenBookEvent:
-    """Single lifecycle transition detected across Core or Advisor Open Book."""
+    """Single lifecycle transition detected across Core playbooks or Advisor Open Book."""
 
     source: BookSource
     event_type: BookEventType
@@ -31,6 +35,7 @@ class OpenBookEvent:
     direction: Literal["LONG", "SHORT"]
     state_key: str
     message_text: str
+    account_key: str = "v3.5-cta-core-h1"
 
 
 def _fmt_price(px: float) -> str:
@@ -72,7 +77,13 @@ def _format_tp_suffix(source: BookSource, pos: Mapping[str, Any]) -> str:
     return f" | TP: {_fmt_price(tp)}" if tp is not None else ""
 
 
-def format_open_book_opened(source: BookSource, pos: Mapping[str, Any]) -> str:
+def format_open_book_opened(
+    source: BookSource,
+    pos: Mapping[str, Any],
+    *,
+    playbook_label: str | None = None,
+    max_legs: int = 3,
+) -> str:
     symbol = str(pos.get("symbol", "UNKNOWN")).upper()
     direction = str(pos.get("direction", "LONG")).upper()
     leverage = int(round(float(pos.get("leverage", 5.0) or 5.0)))
@@ -88,10 +99,11 @@ def format_open_book_opened(source: BookSource, pos: Mapping[str, Any]) -> str:
     risk = float(pos.get("risk_usdt", 0.0) or 0.0)
     tag = _source_tag(source, str(pos.get("sleeve", "CTA")))
     tp_suffix = _format_tp_suffix(source, pos)
+    prefix = f"[{playbook_label}] " if (source == "CORE" and playbook_label) else ""
 
     lines = [
-        f"OPEN BOOK | OPENED {tag}",
-        f"{symbol} {direction} | {leverage}x ISOLATED | LEG {legs_filled}/3",
+        f"{prefix}OPEN BOOK | OPENED {tag}",
+        f"{symbol} {direction} | {leverage}x ISOLATED | LEG {legs_filled}/{max_legs}",
         f"Entry: {_fmt_price(entry)} | Stop: {_fmt_price(stop)}{tp_suffix}",
         f"Notional: ${notional:,.2f} | Margin: ${margin:,.2f} | Risk: ${risk:,.2f}",
     ]
@@ -100,7 +112,13 @@ def format_open_book_opened(source: BookSource, pos: Mapping[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def format_open_book_leg_added(source: BookSource, pos: Mapping[str, Any]) -> str:
+def format_open_book_leg_added(
+    source: BookSource,
+    pos: Mapping[str, Any],
+    *,
+    playbook_label: str | None = None,
+    max_legs: int = 3,
+) -> str:
     symbol = str(pos.get("symbol", "UNKNOWN")).upper()
     direction = str(pos.get("direction", "LONG")).upper()
     leverage = int(round(float(pos.get("leverage", 5.0) or 5.0)))
@@ -116,11 +134,12 @@ def format_open_book_leg_added(source: BookSource, pos: Mapping[str, Any]) -> st
     risk = float(pos.get("risk_usdt", 0.0) or 0.0)
     tag = _source_tag(source, str(pos.get("sleeve", "CTA")))
     tp_suffix = _format_tp_suffix(source, pos)
+    prefix = f"[{playbook_label}] " if (source == "CORE" and playbook_label) else ""
 
     return "\n".join(
         [
-            f"OPEN BOOK | LEG {legs_filled}/3 ADDED {tag}",
-            f"{symbol} {direction} | {leverage}x ISOLATED | LEG {legs_filled}/3",
+            f"{prefix}OPEN BOOK | LEG {legs_filled}/{max_legs} ADDED {tag}",
+            f"{symbol} {direction} | {leverage}x ISOLATED | LEG {legs_filled}/{max_legs}",
             f"Avg Entry: {_fmt_price(entry)} | Stop: {_fmt_price(stop)}{tp_suffix}",
             f"Notional: ${notional:,.2f} | Margin: ${margin:,.2f} | Risk: ${risk:,.2f}",
         ]
@@ -132,6 +151,8 @@ def format_open_book_closed(
     record: Mapping[str, Any],
     *,
     reason: str | None = None,
+    playbook_label: str | None = None,
+    max_legs: int = 3,
 ) -> str:
     symbol = str(record.get("symbol", "UNKNOWN")).upper()
     direction = str(record.get("direction", "LONG")).upper()
@@ -144,14 +165,15 @@ def format_open_book_closed(
         or record.get("status")
         or "CLOSED"
     ).upper()
+    prefix = f"[{playbook_label}] " if (source == "CORE" and playbook_label) else ""
 
     entry = float(record.get("entry_price" if source == "ADVISOR" else "entry", 0.0) or 0.0)
     exit_px_raw = record.get("exit_price" if source == "ADVISOR" else "exit")
     if exit_px_raw is None:
         return "\n".join(
             [
-                f"OPEN BOOK | CLOSED {tag} | {exit_reason}",
-                f"{symbol} {direction} | {leverage}x ISOLATED | LEGS {legs_filled}/3",
+                f"{prefix}OPEN BOOK | CLOSED {tag} | {exit_reason}",
+                f"{symbol} {direction} | {leverage}x ISOLATED | LEGS {legs_filled}/{max_legs}",
                 f"Last Entry: {_fmt_price(entry)} | Exit pending trade log sync",
             ]
         )
@@ -165,15 +187,15 @@ def format_open_book_closed(
     )
     return "\n".join(
         [
-            f"OPEN BOOK | CLOSED {tag} | {exit_reason}",
-            f"{symbol} {direction} | {leverage}x ISOLATED | LEGS {legs_filled}/3",
+            f"{prefix}OPEN BOOK | CLOSED {tag} | {exit_reason}",
+            f"{symbol} {direction} | {leverage}x ISOLATED | LEGS {legs_filled}/{max_legs}",
             f"Entry: {_fmt_price(entry)} -> Exit: {_fmt_price(exit_px)}",
             f"Net PnL: {_fmt_signed_usd(net_pnl)} ({_fmt_signed_r(net_r)})",
         ]
     )
 
 
-def format_stale_bar_skipped(item: Mapping[str, Any]) -> str:
+def format_stale_bar_skipped(item: Mapping[str, Any], *, playbook_label: str | None = None) -> str:
     symbol = str(item.get("symbol", "UNKNOWN")).upper()
     reason = str(item.get("blocking_reason", "STALE_BAR_MISSED_CLOSE"))
     bar_close_ms = int(item.get("bar_close_ms", 0) or 0)
@@ -182,9 +204,10 @@ def format_stale_bar_skipped(item: Mapping[str, Any]) -> str:
         if bar_close_ms > 0
         else "unknown"
     )
+    prefix = f"[{playbook_label}] " if playbook_label else ""
     return "\n".join(
         [
-            "CORE SCAN | STALE BAR SKIPPED",
+            f"{prefix}CORE SCAN | STALE BAR SKIPPED",
             f"{symbol} | {reason}",
             f"Bar Close: {bar_dt} (laptop sleep / late wake — entry skipped safely)",
         ]
@@ -193,6 +216,10 @@ def format_stale_bar_skipped(item: Mapping[str, Any]) -> str:
 
 def _core_state_key(pos: Mapping[str, Any]) -> str:
     return f"{pos['pos_key']}:{int(pos.get('opened_at_ms', 0) or 0)}"
+
+
+def _playbook_pos_key(account_key: str, pos: Mapping[str, Any]) -> str:
+    return f"{account_key}:{str(pos['symbol']).upper()}:{str(pos['direction']).upper()}"
 
 
 def _normalize_core_open(pos: Mapping[str, Any]) -> dict[str, Any]:
@@ -237,7 +264,7 @@ def _cap_closed_ids(items: list[str], *, limit: int = MAX_TRACKED_CLOSED_IDS) ->
 
 
 class OpenBookWatcher:
-    """Polls Core (RO) and Advisor Open Books and emits Telegram alerts on lifecycle transitions."""
+    """Polls configured Core Playbooks (RO) and Advisor Open Book, emitting labeled Telegram transitions."""
 
     def __init__(
         self,
@@ -246,55 +273,49 @@ class OpenBookWatcher:
         core_reader: ReadOnlyCoreReader,
         bot_client: OpenBookSender | None,
         allowed_user_id: str,
+        repo_root: Path | None = None,
+        playbooks: tuple[PlaybookConfig, ...] | None = None,
     ) -> None:
         self.db = db
         self.core_reader = core_reader
         self.bot_client = bot_client
         self.allowed_user_id = allowed_user_id.strip()
+        self.repo_root = repo_root
+        self._explicit_playbooks = playbooks
+        self._supports_account_key = "account_key" in inspect.signature(core_reader.load_open_book_state).parameters
+
+    def _active_playbooks(self) -> tuple[PlaybookConfig, ...]:
+        if self._explicit_playbooks is not None:
+            return self._explicit_playbooks
+        if not self._supports_account_key:
+            return (default_primary_playbook(),)
+        return load_enabled_playbooks(self.repo_root)
 
     @staticmethod
     def _empty_state() -> dict[str, Any]:
         return {
             "initialized": True,
+            "seeded_account_keys": [],
             "core_open": {},
             "core_closed_ids": [],
+            "playbooks": {},
             "advisor_open": {},
             "advisor_closed_ids": [],
             "stale_bar_alerted_keys": [],
         }
 
-    def _baseline_state(
-        self,
-        core_state: Mapping[str, Any],
-        advisor_open: list[dict[str, Any]],
-        advisor_closed: list[dict[str, Any]],
-        stale_skips: list[dict[str, Any]] | None = None,
-    ) -> dict[str, Any]:
-        core_open_map = {
-            _core_state_key(pos): _normalize_core_open(pos)
-            for pos in core_state.get("open_positions", [])
-        }
-        core_closed_ids = _cap_closed_ids(
-            [str(t["trade_id"]) for t in core_state.get("recent_trades", []) if t.get("trade_id")]
-        )
-        advisor_open_map = {
-            str(pos["position_id"]): _normalize_advisor_open(pos) for pos in advisor_open
-        }
-        advisor_closed_ids = _cap_closed_ids(
-            [str(pos["position_id"]) for pos in advisor_closed if pos.get("position_id")]
-        )
-        stale_keys = _cap_closed_ids(
-            [f"{s['symbol']}:{int(s['bar_close_ms'])}" for s in (stale_skips or [])],
-            limit=MAX_TRACKED_STALE_BAR_KEYS,
-        )
-        return {
-            "initialized": True,
-            "core_open": core_open_map,
-            "core_closed_ids": core_closed_ids,
-            "advisor_open": advisor_open_map,
-            "advisor_closed_ids": advisor_closed_ids,
-            "stale_bar_alerted_keys": stale_keys,
-        }
+    def _load_book_for_playbook(self, account_key: str) -> dict[str, Any]:
+        if self._supports_account_key:
+            return self.core_reader.load_open_book_state(account_key=account_key)
+        return self.core_reader.load_open_book_state()
+
+    def _load_skips_for_playbook(self, account_key: str) -> list[dict[str, Any]]:
+        if not hasattr(self.core_reader, "load_stale_bar_skips"):
+            return []
+        fn = self.core_reader.load_stale_bar_skips
+        if "account_key" in inspect.signature(fn).parameters:
+            return fn(account_key=account_key)
+        return fn()
 
     def _deliver_and_commit_stale_skip(
         self,
@@ -324,22 +345,41 @@ class OpenBookWatcher:
         *,
         payload: dict[str, Any] | None,
         closed_id: str | None,
+        is_primary: bool,
+        legacy_core_key: str | None,
         now_utc: datetime,
     ) -> None:
         def _mut(current: Any) -> dict[str, Any]:
             state = dict(current) if isinstance(current, dict) else self._empty_state()
             state["initialized"] = True
             if event.source == "CORE":
-                core_open = dict(state.get("core_open") or {})
-                core_closed = list(state.get("core_closed_ids") or [])
+                playbooks_map = dict(state.get("playbooks") or {})
+                pb_state = dict(playbooks_map.get(event.account_key) or {"open": {}, "closed_ids": []})
+                pb_open = dict(pb_state.get("open") or {})
+                pb_closed = list(pb_state.get("closed_ids") or [])
                 if event.event_type == "CLOSED":
-                    core_open.pop(event.state_key, None)
+                    pb_open.pop(event.state_key, None)
                     if closed_id:
-                        core_closed = _cap_closed_ids([*core_closed, closed_id])
+                        pb_closed = _cap_closed_ids([*pb_closed, closed_id])
                 elif payload is not None:
-                    core_open[event.state_key] = payload
-                state["core_open"] = core_open
-                state["core_closed_ids"] = core_closed
+                    pb_open[event.state_key] = payload
+                pb_state["open"] = pb_open
+                pb_state["closed_ids"] = pb_closed
+                playbooks_map[event.account_key] = pb_state
+                state["playbooks"] = playbooks_map
+
+                if is_primary:
+                    core_open = dict(state.get("core_open") or {})
+                    core_closed = list(state.get("core_closed_ids") or [])
+                    ck = legacy_core_key or event.state_key
+                    if event.event_type == "CLOSED":
+                        core_open.pop(ck, None)
+                        if closed_id:
+                            core_closed = _cap_closed_ids([*core_closed, closed_id])
+                    elif payload is not None:
+                        core_open[ck] = payload
+                    state["core_open"] = core_open
+                    state["core_closed_ids"] = core_closed
             else:
                 adv_open = dict(state.get("advisor_open") or {})
                 adv_closed = list(state.get("advisor_closed_ids") or [])
@@ -361,51 +401,146 @@ class OpenBookWatcher:
         *,
         payload: dict[str, Any] | None,
         closed_id: str | None,
+        is_primary: bool = True,
+        legacy_core_key: str | None = None,
         now_utc: datetime,
     ) -> None:
         if self.bot_client is not None and self.allowed_user_id:
             self.bot_client.send_message(self.allowed_user_id, event.message_text)
-        self._commit_event(event, payload=payload, closed_id=closed_id, now_utc=now_utc)
+        self._commit_event(
+            event,
+            payload=payload,
+            closed_id=closed_id,
+            is_primary=is_primary,
+            legacy_core_key=legacy_core_key,
+            now_utc=now_utc,
+        )
 
     def poll_once(self, *, now_utc: datetime | None = None) -> list[OpenBookEvent]:
         now = (now_utc or datetime.now(tz=timezone.utc)).astimezone(timezone.utc)
-        core_snapshot = self.core_reader.load_open_book_state()
-        stale_skips = (
-            self.core_reader.load_stale_bar_skips()
-            if hasattr(self.core_reader, "load_stale_bar_skips")
-            else []
-        )
+        playbooks = self._active_playbooks()
         advisor_open_list = self.db.list_open_paper_positions()
         advisor_closed_list = self.db.list_closed_paper_positions(limit=100)
 
         prev = self.db.get_kv(OPEN_BOOK_WATCHER_KV_KEY)
-        if not isinstance(prev, dict) or not prev.get("initialized"):
-            if not core_snapshot.get("healthy", True):
+        is_first_init = not isinstance(prev, dict) or not prev.get("initialized")
+        if is_first_init:
+            primary_pb = next((p for p in playbooks if p.is_primary), playbooks[0])
+            primary_snap = self._load_book_for_playbook(primary_pb.account_key)
+            if not primary_snap.get("healthy", True):
                 return []
-            baseline = self._baseline_state(
-                core_snapshot,
-                advisor_open_list,
-                advisor_closed_list,
-                stale_skips=stale_skips,
-            )
+
+            playbooks_kv: dict[str, dict[str, Any]] = {}
+            seeded_keys: list[str] = []
+            primary_core_open: dict[str, dict[str, Any]] = {}
+            primary_closed_ids: list[str] = []
+            stale_keys: list[str] = []
+
+            for pb in playbooks:
+                snap = primary_snap if pb.account_key == primary_pb.account_key else self._load_book_for_playbook(pb.account_key)
+                if not snap.get("healthy", True):
+                    continue
+                open_map = {
+                    _playbook_pos_key(pb.account_key, pos): _normalize_core_open(pos)
+                    for pos in snap.get("open_positions", [])
+                }
+                closed_ids = _cap_closed_ids(
+                    [str(t["trade_id"]) for t in snap.get("recent_trades", []) if t.get("trade_id")]
+                )
+                playbooks_kv[pb.account_key] = {"open": open_map, "closed_ids": closed_ids}
+                seeded_keys.append(pb.account_key)
+                if pb.account_key == primary_pb.account_key:
+                    primary_core_open = {
+                        _core_state_key(pos): _normalize_core_open(pos)
+                        for pos in snap.get("open_positions", [])
+                    }
+                    primary_closed_ids = closed_ids
+                for sk in self._load_skips_for_playbook(pb.account_key):
+                    stale_keys.append(f"{pb.account_key}:{sk['symbol']}:{int(sk['bar_close_ms'])}")
+
+            baseline = {
+                "initialized": True,
+                "seeded_account_keys": seeded_keys,
+                "core_open": primary_core_open,
+                "core_closed_ids": primary_closed_ids,
+                "playbooks": playbooks_kv,
+                "advisor_open": {
+                    str(pos["position_id"]): _normalize_advisor_open(pos) for pos in advisor_open_list
+                },
+                "advisor_closed_ids": _cap_closed_ids(
+                    [str(pos["position_id"]) for pos in advisor_closed_list if pos.get("position_id")]
+                ),
+                "stale_bar_alerted_keys": _cap_closed_ids(stale_keys, limit=MAX_TRACKED_STALE_BAR_KEYS),
+            }
             self.db.set_kv(OPEN_BOOK_WATCHER_KV_KEY, baseline, now)
             return []
 
         emitted: list[OpenBookEvent] = []
+        assert isinstance(prev, dict)
+        seeded_set = set(prev.get("seeded_account_keys") or [])
+        playbooks_kv = dict(prev.get("playbooks") or {})
+        alerted_stale_keys = set(prev.get("stale_bar_alerted_keys") or [])
 
-        # 1. Core Open Book transitions (skip if state.sqlite read was unhealthy)
-        if core_snapshot.get("healthy", True):
-            prev_core_open: dict[str, dict[str, Any]] = dict(prev.get("core_open") or {})
-            prev_core_closed = set(prev.get("core_closed_ids") or [])
-            cur_core_open = {
-                _core_state_key(pos): _normalize_core_open(pos)
-                for pos in core_snapshot.get("open_positions", [])
+        # Backward compat: if KV existed prior to seeded_account_keys field, treat primary as seeded
+        primary_pb = next((p for p in playbooks if p.is_primary), playbooks[0])
+        if not seeded_set and "core_open" in prev:
+            seeded_set.add(primary_pb.account_key)
+            if primary_pb.account_key not in playbooks_kv:
+                migrated_open = {
+                    _playbook_pos_key(primary_pb.account_key, v): v
+                    for v in dict(prev.get("core_open") or {}).values()
+                }
+                playbooks_kv[primary_pb.account_key] = {
+                    "open": migrated_open,
+                    "closed_ids": list(prev.get("core_closed_ids") or []),
+                }
+
+        # 1. Per-Playbook Core Open Book transitions (silent seed for any newly added account_key)
+        for pb in playbooks:
+            snap = self._load_book_for_playbook(pb.account_key)
+            if not snap.get("healthy", True):
+                continue
+            max_legs = max(1, len(pb.pyramid_weights))
+            is_primary = pb.account_key == primary_pb.account_key
+
+            cur_open = {
+                _playbook_pos_key(pb.account_key, pos): _normalize_core_open(pos)
+                for pos in snap.get("open_positions", [])
             }
-            recent_trades = list(core_snapshot.get("recent_trades") or [])
+            recent_trades = list(snap.get("recent_trades") or [])
 
-            # Closes first
-            for skey, old_pos in prev_core_open.items():
-                if skey in cur_core_open:
+            if pb.account_key not in seeded_set:
+                closed_ids = _cap_closed_ids(
+                    [str(t["trade_id"]) for t in recent_trades if t.get("trade_id")]
+                )
+                def _seed_pb_mut(current: Any, *, ak: str = pb.account_key, omap: dict[str, Any] = cur_open, cids: list[str] = closed_ids, prim: bool = is_primary, snap_ref: Mapping[str, Any] = snap) -> dict[str, Any]:
+                    st = dict(current) if isinstance(current, dict) else self._empty_state()
+                    pbm = dict(st.get("playbooks") or {})
+                    pbm[ak] = {"open": omap, "closed_ids": cids}
+                    st["playbooks"] = pbm
+                    sk = list(dict.fromkeys([*(st.get("seeded_account_keys") or []), ak]))
+                    st["seeded_account_keys"] = sk
+                    if prim:
+                        st["core_open"] = {_core_state_key(p): _normalize_core_open(p) for p in snap_ref.get("open_positions", [])}
+                        st["core_closed_ids"] = cids
+                    return st
+
+                self.db.update_kv_atomic(OPEN_BOOK_WATCHER_KV_KEY, _seed_pb_mut, now_utc=now)
+                seeded_set.add(pb.account_key)
+                continue
+
+            pb_prev = dict(playbooks_kv.get(pb.account_key) or {"open": {}, "closed_ids": []})
+            prev_open: dict[str, dict[str, Any]] = dict(pb_prev.get("open") or {})
+            prev_closed = set(pb_prev.get("closed_ids") or [])
+
+            # Check closes or immediate close+reopen (different opened_at_ms on same <account_key>:<sym>:<dir>)
+            for skey, old_pos in prev_open.items():
+                cur_same_slot = cur_open.get(skey)
+                reopened = (
+                    cur_same_slot is not None
+                    and int(cur_same_slot.get("opened_at_ms", 0) or 0) != int(old_pos.get("opened_at_ms", 0) or 0)
+                )
+                if cur_same_slot is not None and not reopened:
                     continue
                 matched_trade = next(
                     (
@@ -414,15 +549,17 @@ class OpenBookWatcher:
                         if str(t.get("symbol")) == str(old_pos.get("symbol"))
                         and str(t.get("sleeve", "CTA")) == str(old_pos.get("sleeve", "CTA"))
                         and int(t.get("opened_at_ms", 0) or 0) == int(old_pos.get("opened_at_ms", 0) or 0)
-                        and str(t.get("trade_id", "")) not in prev_core_closed
+                        and str(t.get("trade_id", "")) not in prev_closed
                     ),
                     None,
                 )
                 if matched_trade is not None:
-                    msg = format_open_book_closed("CORE", matched_trade)
+                    msg = format_open_book_closed("CORE", matched_trade, playbook_label=pb.label, max_legs=max_legs)
                     closed_id = str(matched_trade["trade_id"])
                 else:
-                    msg = format_open_book_closed("CORE", old_pos, reason="EXIT_RECORD_PENDING")
+                    msg = format_open_book_closed(
+                        "CORE", old_pos, reason="EXIT_RECORD_PENDING", playbook_label=pb.label, max_legs=max_legs
+                    )
                     closed_id = None
                 ev = OpenBookEvent(
                     source="CORE",
@@ -431,26 +568,48 @@ class OpenBookWatcher:
                     direction="SHORT" if str(old_pos["direction"]).upper() == "SHORT" else "LONG",
                     state_key=skey,
                     message_text=msg,
+                    account_key=pb.account_key,
                 )
-                self._deliver_and_commit(ev, payload=None, closed_id=closed_id, now_utc=now)
+                self._deliver_and_commit(
+                    ev,
+                    payload=None,
+                    closed_id=closed_id,
+                    is_primary=is_primary,
+                    legacy_core_key=_core_state_key(old_pos),
+                    now_utc=now,
+                )
                 emitted.append(ev)
 
-            # Opens & pyramid leg adds
-            for skey, cur_pos in cur_core_open.items():
-                old_pos = prev_core_open.get(skey)
+            # Opens & leg adds
+            for skey, cur_pos in cur_open.items():
+                old_pos = prev_open.get(skey)
+                reopened = (
+                    old_pos is not None
+                    and int(cur_pos.get("opened_at_ms", 0) or 0) != int(old_pos.get("opened_at_ms", 0) or 0)
+                )
                 direction: Literal["LONG", "SHORT"] = (
                     "SHORT" if str(cur_pos["direction"]).upper() == "SHORT" else "LONG"
                 )
-                if old_pos is None:
+                if old_pos is None or reopened:
                     ev = OpenBookEvent(
                         source="CORE",
                         event_type="OPENED",
                         symbol=str(cur_pos["symbol"]),
                         direction=direction,
                         state_key=skey,
-                        message_text=format_open_book_opened("CORE", cur_pos),
+                        message_text=format_open_book_opened(
+                            "CORE", cur_pos, playbook_label=pb.label, max_legs=max_legs
+                        ),
+                        account_key=pb.account_key,
                     )
-                    self._deliver_and_commit(ev, payload=cur_pos, closed_id=None, now_utc=now)
+                    self._deliver_and_commit(
+                        ev,
+                        payload=cur_pos,
+                        closed_id=None,
+                        is_primary=is_primary,
+                        legacy_core_key=_core_state_key(cur_pos),
+                        now_utc=now,
+                    )
                     emitted.append(ev)
                 elif int(cur_pos.get("legs_filled", 1)) > int(old_pos.get("legs_filled", 1)):
                     ev = OpenBookEvent(
@@ -459,12 +618,35 @@ class OpenBookWatcher:
                         symbol=str(cur_pos["symbol"]),
                         direction=direction,
                         state_key=skey,
-                        message_text=format_open_book_leg_added("CORE", cur_pos),
+                        message_text=format_open_book_leg_added(
+                            "CORE", cur_pos, playbook_label=pb.label, max_legs=max_legs
+                        ),
+                        account_key=pb.account_key,
                     )
-                    self._deliver_and_commit(ev, payload=cur_pos, closed_id=None, now_utc=now)
+                    self._deliver_and_commit(
+                        ev,
+                        payload=cur_pos,
+                        closed_id=None,
+                        is_primary=is_primary,
+                        legacy_core_key=_core_state_key(cur_pos),
+                        now_utc=now,
+                    )
                     emitted.append(ev)
 
-        # 2. Advisor Open Book transitions
+            # Stale bar skip alerts scoped by playbook
+            for skip in self._load_skips_for_playbook(pb.account_key):
+                s_id = f"{pb.account_key}:{skip['symbol']}:{int(skip['bar_close_ms'])}"
+                legacy_s_id = f"{skip['symbol']}:{int(skip['bar_close_ms'])}"
+                if s_id in alerted_stale_keys or (is_primary and legacy_s_id in alerted_stale_keys):
+                    continue
+                self._deliver_and_commit_stale_skip(
+                    skip_key=s_id,
+                    message_text=format_stale_bar_skipped(skip, playbook_label=pb.label),
+                    now_utc=now,
+                )
+                alerted_stale_keys.add(s_id)
+
+        # 2. Advisor Open Book transitions (strictly independent `[ADVISOR]` book)
         prev_adv_open: dict[str, dict[str, Any]] = dict(prev.get("advisor_open") or {})
         prev_adv_closed = set(prev.get("advisor_closed_ids") or [])
         raw_adv_by_id = {str(pos["position_id"]): pos for pos in advisor_open_list}
@@ -494,8 +676,9 @@ class OpenBookWatcher:
                 direction="SHORT" if str(old_pos["direction"]).upper() == "SHORT" else "LONG",
                 state_key=pid,
                 message_text=msg,
+                account_key="advisor",
             )
-            self._deliver_and_commit(ev, payload=None, closed_id=pid, now_utc=now)
+            self._deliver_and_commit(ev, payload=None, closed_id=pid, is_primary=False, now_utc=now)
             emitted.append(ev)
 
         for pid, cur_pos in cur_adv_open.items():
@@ -517,8 +700,9 @@ class OpenBookWatcher:
                     direction=direction,
                     state_key=pid,
                     message_text=format_open_book_opened("ADVISOR", cur_pos),
+                    account_key="advisor",
                 )
-                self._deliver_and_commit(ev, payload=cur_pos, closed_id=None, now_utc=now)
+                self._deliver_and_commit(ev, payload=cur_pos, closed_id=None, is_primary=False, now_utc=now)
                 emitted.append(ev)
             elif int(cur_pos.get("legs_filled", 1)) > int(old_pos.get("legs_filled", 1)):
                 ev = OpenBookEvent(
@@ -528,22 +712,10 @@ class OpenBookWatcher:
                     direction=direction,
                     state_key=pid,
                     message_text=format_open_book_leg_added("ADVISOR", cur_pos),
+                    account_key="advisor",
                 )
-                self._deliver_and_commit(ev, payload=cur_pos, closed_id=None, now_utc=now)
+                self._deliver_and_commit(ev, payload=cur_pos, closed_id=None, is_primary=False, now_utc=now)
                 emitted.append(ev)
-
-        # 3. Alert once per newly observed STALE_BAR_MISSED_CLOSE skip
-        alerted_stale_keys = set(prev.get("stale_bar_alerted_keys") or [])
-        for skip in stale_skips:
-            skey = f"{skip['symbol']}:{int(skip['bar_close_ms'])}"
-            if skey in alerted_stale_keys:
-                continue
-            self._deliver_and_commit_stale_skip(
-                skip_key=skey,
-                message_text=format_stale_bar_skipped(skip),
-                now_utc=now,
-            )
-            alerted_stale_keys.add(skey)
 
         return emitted
 

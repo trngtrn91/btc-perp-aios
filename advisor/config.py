@@ -55,6 +55,18 @@ def _resolve_path(raw: str, base_dir: Path) -> Path:
     return p if p.is_absolute() else (base_dir / p).resolve()
 
 
+def _resolve_ro_state_db(base: Path, raw_override: str) -> Path:
+    if raw_override:
+        return _resolve_path(raw_override, base)
+    local = base / "data" / "state.sqlite"
+    if local.is_file():
+        return local.resolve()
+    sibling_main = base.parent / "btc-perp-aios" / "data" / "state.sqlite"
+    if sibling_main.is_file():
+        return sibling_main.resolve()
+    return local.resolve()
+
+
 @dataclass(frozen=True)
 class AdvisorConfig:
     """Immutable runtime configuration for the Advisor sidecar."""
@@ -93,12 +105,12 @@ def load_config(
         merged.update({k: str(v) for k, v in env.items()})
 
     advisor_db_raw = merged.get("ADVISOR_DB_PATH", "").strip() or "data/advisor.sqlite"
-    state_db_raw = merged.get("ADVISOR_STATE_DB_PATH", "").strip() or "data/state.sqlite"
+    state_db_raw = merged.get("STATE_DB_PATH", "").strip() or merged.get("ADVISOR_STATE_DB_PATH", "").strip()
     telethon_sess_raw = (
         merged.get("ADVISOR_TELETHON_SESSION", "").strip() or "data/advisor_telethon.session"
     )
 
-    state_db_path = _resolve_path(state_db_raw, base)
+    state_db_path = _resolve_ro_state_db(base, state_db_raw)
     core_data_dir = state_db_path.parent
 
     api_id_raw = merged.get("ADVISOR_TELETHON_API_ID", "").strip()

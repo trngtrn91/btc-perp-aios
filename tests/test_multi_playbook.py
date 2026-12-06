@@ -470,6 +470,377 @@ class TestS2PlaybookEngineAndSingleFetchRunner(unittest.TestCase):
         self.assertTrue(rep["parity_passed"], rep["mismatches"])
 
 
+class TestAdvisorMultiPlaybookAndTelegram(unittest.TestCase):
+    def test_readonly_core_reader_strictly_isolates_500_from_primary(self) -> None:
+        from advisor.storage import ReadOnlyCoreReader
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / "data"
+            data_dir.mkdir(parents=True, exist_ok=True)
+            state_path = data_dir / "state.sqlite"
+            sdb = StateDB(state_path)
+            sdb.save_paper_state(
+                {
+                    "strategy_version": "v3.5-cta-core-h1",
+                    "mode": "PAPER",
+                    "initial_equity_usdt": 10000.0,
+                    "equity_usdt": 10200.0,
+                    "open_positions": {},
+                    "closed_trades": [],
+                },
+                account_key="v3.5-cta-core-h1",
+            )
+            sdb.get_or_init_daily_state("2026-12-06", 10200.0, account_key="v3.5-cta-core-h1")
+            sdb.update_daily_state("2026-12-06", -400.0, 3, True, "H1_DAILY_LOCK", account_key="v3.5-cta-core-h1")
+            sdb.close()
+
+            reader = ReadOnlyCoreReader(state_path, core_data_dir=data_dir)
+            snap_500 = reader.load_snapshot(account_key="cta-s2-500", default_equity=500.0)
+            self.assertEqual(snap_500.equity_usdt, 500.0)
+            self.assertFalse(snap_500.cb_locked)
+            self.assertEqual(len(snap_500.open_positions), 0)
+
+            book_500 = reader.load_open_book_state(account_key="cta-s2-500")
+            self.assertTrue(book_500["healthy"])
+            self.assertEqual(book_500["open_positions"], [])
+
+    def test_open_book_watcher_silent_seed_and_playbook_prefixes(self) -> None:
+        from engine.strategy.playbooks import load_enabled_playbooks
+        from advisor.open_book_watcher import OpenBookWatcher
+        from advisor.storage import AdvisorDB, OPEN_BOOK_WATCHER_KV_KEY, ReadOnlyCoreReader
+
+        playbooks = load_enabled_playbooks(Path(__file__).resolve().parent.parent)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_path = root / "state.sqlite"
+            sdb = StateDB(state_path)
+            try:
+                sdb.save_paper_state(
+                    {
+                        "strategy_version": "v3.5-cta-core-h1",
+                        "mode": "PAPER",
+                        "initial_equity_usdt": 10000.0,
+                        "equity_usdt": 10000.0,
+                        "open_positions": {},
+                        "closed_trades": [],
+                    },
+                    account_key="v3.5-cta-core-h1",
+                )
+                # Pre-seed cta-s2-500 with an already-open SOLUSDT position BEFORE watcher first sees cta-s2-500
+                sdb.save_paper_state(
+                    {
+                        "strategy_version": "cta-s2-500",
+                        "mode": "PAPER",
+                        "initial_equity_usdt": 500.0,
+                        "equity_usdt": 500.0,
+                        "open_positions": {
+                            "SOLUSDT": {
+                                "symbol": "SOLUSDT",
+                                "sleeve": "CTA",
+                                "tier": "CORE",
+                                "direction": "LONG",
+                                "leverage": 7.0,
+                                "margin_allocated_usdt": 30.0,
+                                "opened_at_ms": 1_796_100_000_000,
+                                "entry": 200.0,
+                                "extreme": 202.0,
+                                "qty": 1.0,
+                                "notional": 200.0,
+                                "risk_usdt": 7.5,
+                                "trail_stop": 192.5,
+                                "legs_filled": 1,
+                            }
+                        },
+                        "closed_trades": [],
+                    },
+                    account_key="cta-s2-500",
+                )
+            finally:
+                sdb.close()
+
+            db = AdvisorDB(root / "advisor.sqlite")
+            try:
+                sent: list[tuple[str, str]] = []
+
+                class _Bot:
+                    def send_message(self, cid: str, txt: str) -> str:
+                        sent.append((cid, txt))
+                        return f"m-{len(sent)}"
+
+                # Pre-existing initialized KV state from before cta-s2-500 existed!
+                from datetime import datetime, timezone
+                db.set_kv(
+                    OPEN_BOOK_WATCHER_KV_KEY,
+                    {
+                        "initialized": True,
+                        "seeded_account_keys": ["v3.5-cta-core-h1"],
+                        "core_open": {},
+                        "core_closed_ids": [],
+                        "advisor_open": {},
+                        "advisor_closed_ids": [],
+                        "playbooks": {"v3.5-cta-core-h1": {"open": {}, "closed_ids": []}},
+                    },
+                    datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc),
+                )
+
+                watcher = OpenBookWatcher(
+                    db=db,
+                    core_reader=ReadOnlyCoreReader(state_path),
+                    bot_client=_Bot(),
+                    allowed_user_id="123456",
+                    playbooks=playbooks,
+                )
+                # Poll 1: cta-s2-500 joins -> silent first-run seed! Zero backlog DMs!
+                ev_seed = watcher.poll_once()
+                self.assertEqual(ev_seed, [])
+                self.assertEqual(sent, [])
+
+                # Poll 2: Open new ETHUSDT on cta-s2-500 and XRPUSDT on v3.5-cta-core-h1
+                sdb = StateDB(state_path)
+                try:
+                    sdb.save_paper_state(
+                        {
+                            "strategy_version": "cta-s2-500",
+                            "mode": "PAPER",
+                            "initial_equity_usdt": 500.0,
+                            "equity_usdt": 500.0,
+                            "open_positions": {
+                                "SOLUSDT": {
+                                    "symbol": "SOLUSDT",
+                                    "sleeve": "CTA",
+                                    "tier": "CORE",
+                                    "direction": "LONG",
+                                    "leverage": 7.0,
+                                    "margin_allocated_usdt": 30.0,
+                                    "opened_at_ms": 1_796_100_000_000,
+                                    "entry": 200.0,
+                                    "extreme": 202.0,
+                                    "qty": 1.0,
+                                    "notional": 200.0,
+                                    "risk_usdt": 7.5,
+                                    "trail_stop": 192.5,
+                                    "legs_filled": 1,
+                                },
+                                "ETHUSDT": {
+                                    "symbol": "ETHUSDT",
+                                    "sleeve": "CTA",
+                                    "tier": "CORE",
+                                    "direction": "LONG",
+                                    "leverage": 8.0,
+                                    "margin_allocated_usdt": 25.0,
+                                    "opened_at_ms": 1_796_200_000_000,
+                                    "entry": 3500.0,
+                                    "extreme": 3520.0,
+                                    "qty": 0.05,
+                                    "notional": 175.0,
+                                    "risk_usdt": 7.5,
+                                    "trail_stop": 3350.0,
+                                    "legs_filled": 1,
+                                },
+                            },
+                            "closed_trades": [],
+                        },
+                        account_key="cta-s2-500",
+                    )
+                    sdb.save_paper_state(
+                        {
+                            "strategy_version": "v3.5-cta-core-h1",
+                            "mode": "PAPER",
+                            "initial_equity_usdt": 10000.0,
+                            "equity_usdt": 10000.0,
+                            "open_positions": {
+                                "XRPUSDT": {
+                                    "symbol": "XRPUSDT",
+                                    "sleeve": "CTA",
+                                    "tier": "CORE",
+                                    "direction": "SHORT",
+                                    "leverage": 7.0,
+                                    "margin_allocated_usdt": 150.0,
+                                    "opened_at_ms": 1_796_200_000_000,
+                                    "entry": 0.7859,
+                                    "extreme": 0.7500,
+                                    "qty": 1400.0,
+                                    "notional": 1100.26,
+                                    "risk_usdt": 150.0,
+                                    "trail_stop": 0.7611,
+                                    "legs_filled": 1,
+                                }
+                            },
+                            "closed_trades": [],
+                        },
+                        account_key="v3.5-cta-core-h1",
+                    )
+                finally:
+                    sdb.close()
+
+                ev_new = watcher.poll_once()
+                self.assertEqual(len(ev_new), 2)
+                texts = [m for _, m in sent]
+                self.assertTrue(any("[Core H1 · $10k]" in t and "XRPUSDT" in t for t in texts))
+                self.assertTrue(any("[CTA S2 · $500]" in t and "ETHUSDT" in t for t in texts))
+            finally:
+                db.close()
+
+    def test_brief_builder_and_report_filter_commands(self) -> None:
+        from datetime import datetime, timezone
+        from advisor.brief_builder import PreNycBriefBuilder
+        from advisor.config import AdvisorConfig
+        from advisor.ingestors.telegram_bot import DropBoxBotService
+        from advisor.models import SymbolMarketSnapshot
+        from advisor.storage import AdvisorDB, ReadOnlyCoreReader
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_path = root / "state.sqlite"
+            sdb = StateDB(state_path)
+            try:
+                sdb.save_paper_state(
+                    {
+                        "strategy_version": "v3.5-cta-core-h1",
+                        "mode": "PAPER",
+                        "initial_equity_usdt": 10000.0,
+                        "equity_usdt": 10485.2,
+                        "open_positions": {
+                            "XRPUSDT": {
+                                "symbol": "XRPUSDT",
+                                "sleeve": "CTA",
+                                "direction": "SHORT",
+                                "leverage": 7.0,
+                                "margin_allocated_usdt": 150.0,
+                                "opened_at_ms": 1_796_200_000_000,
+                                "entry": 0.7859,
+                                "extreme": 0.7500,
+                                "qty": 1400.0,
+                                "notional": 1100.26,
+                                "risk_usdt": 150.0,
+                                "trail_stop": 0.7611,
+                                "legs_filled": 1,
+                            }
+                        },
+                        "closed_trades": [],
+                    },
+                    account_key="v3.5-cta-core-h1",
+                )
+                sdb.save_paper_state(
+                    {
+                        "strategy_version": "cta-s2-500",
+                        "mode": "PAPER",
+                        "initial_equity_usdt": 500.0,
+                        "equity_usdt": 542.6,
+                        "open_positions": {
+                            "ETHUSDT": {
+                                "symbol": "ETHUSDT",
+                                "sleeve": "CTA",
+                                "direction": "LONG",
+                                "leverage": 8.0,
+                                "margin_allocated_usdt": 30.0,
+                                "opened_at_ms": 1_796_200_000_000,
+                                "entry": 3400.0,
+                                "extreme": 3450.0,
+                                "qty": 0.06,
+                                "notional": 204.0,
+                                "risk_usdt": 7.5,
+                                "trail_stop": 3320.0,
+                                "legs_filled": 2,
+                            }
+                        },
+                        "closed_trades": [],
+                    },
+                    account_key="cta-s2-500",
+                )
+            finally:
+                sdb.close()
+
+            class _FakeMarket:
+                def get_macro_evaluation(self, **kwargs):
+                    return {"regime": "ALLOW", "size_multiplier": 1.0, "next_event": None}
+
+                def get_symbol_context(self, sym: str, **kwargs):
+                    return SymbolMarketSnapshot(
+                        symbol=sym,
+                        live_price=100.0,
+                        change_24h_pct=1.0,
+                        ema50_4h=99.0,
+                        ema150_4h=95.0,
+                        trend_4h="BULL",
+                        atr14_4h_pct=2.0,
+                        ema20_1h=99.5,
+                        ema50_1h=98.0,
+                        rsi14_1h=55.0,
+                        trend_1h="BULL",
+                        funding_rate_8h=0.0001,
+                        fr_z=0.1,
+                        oi_change_24h_pct=2.0,
+                        as_of_utc="2026-12-06T12:00:00+00:00",
+                    )
+
+            db = AdvisorDB(root / "advisor.sqlite")
+            try:
+                repo_root = Path(__file__).resolve().parent.parent
+                builder = PreNycBriefBuilder(
+                    db=db,
+                    core_reader=ReadOnlyCoreReader(state_path, core_data_dir=root),
+                    market_provider=_FakeMarket(),
+                    repo_root=repo_root,
+                )
+                full_text = builder.build(now_utc=datetime(2026, 12, 6, 12, 15, tzinfo=timezone.utc)).rendered_text
+                self.assertIn("[Core H1 · $10k]", full_text)
+                self.assertIn("[CTA S2 · $500]", full_text)
+                self.assertIn("XRPUSDT SHORT", full_text)
+                self.assertIn("ETHUSDT LONG", full_text)
+
+                only_500 = builder.build(
+                    now_utc=datetime(2026, 12, 6, 12, 15, tzinfo=timezone.utc),
+                    playbook_filter="500",
+                ).rendered_text
+                self.assertIn("[CTA S2 · $500]", only_500)
+                self.assertNotIn("[Core H1 · $10k]", only_500)
+                self.assertNotIn("XRPUSDT SHORT", only_500)
+
+                sent: list[tuple[str, str]] = []
+
+                class _Bot:
+                    def send_message(self, cid: str, txt: str) -> str:
+                        sent.append((cid, txt))
+                        return "m1"
+
+                cfg = AdvisorConfig(
+                    repo_root=repo_root,
+                    advisor_db_path=root / "advisor.sqlite",
+                    state_db_path=state_path,
+                    core_data_dir=root,
+                    calendar_path=repo_root / "config" / "macro_calendar.json",
+                    bot_token="fake",
+                    allowed_user_id="123456",
+                    gemini_api_key="",
+                    llm_model="gemini-3.5-flash-lite",
+                    llm_daily_cap=60,
+                    chat_hourly_cap=10,
+                    telethon_api_id=None,
+                    telethon_api_hash="",
+                    telethon_session_path=root / "t.session",
+                    watch_chat_ids=(),
+                    brief_time_ict="19:15",
+                )
+                svc = DropBoxBotService(
+                    config=cfg,
+                    db=db,
+                    bot_client=_Bot(),
+                    core_reader=ReadOnlyCoreReader(state_path, core_data_dir=root),
+                    market_provider=_FakeMarket(),
+                    brief_runner=lambda flt=None: builder.build(playbook_filter=flt).rendered_text,
+                )
+                svc.handle_update({"update_id": 1, "message": {"message_id": 1, "from": {"id": 123456}, "chat": {"id": 123456}, "text": "report s2"}})
+                svc.handle_update({"update_id": 2, "message": {"message_id": 2, "from": {"id": 123456}, "chat": {"id": 123456}, "text": "/report h1"}})
+                self.assertEqual(len(sent), 2)
+                self.assertIn("[CTA S2 · $500]", sent[0][1])
+                self.assertNotIn("[Core H1 · $10k]", sent[0][1])
+                self.assertIn("[Core H1 · $10k]", sent[1][1])
+                self.assertNotIn("[CTA S2 · $500]", sent[1][1])
+            finally:
+                db.close()
+
+
 
 if __name__ == "__main__":
     unittest.main()

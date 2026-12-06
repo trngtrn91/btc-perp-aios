@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 import json
 import math
 import threading
@@ -8,6 +9,8 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Protocol
+
+from engine.strategy.profiles import ACTIVE_PAPER_PROFILE
 
 from advisor.card_formatter import format_manual_card, format_reject_summary
 from advisor.config import AdvisorConfig, SIGNAL_TTL_HOURS
@@ -140,7 +143,7 @@ class DropBoxBotService:
         llm_client: LLMClient | None = None,
         http_get_text: Callable[[str], str] = default_http_get_text,
         transcript_fetcher: Callable[[str], str] = default_youtube_transcript_fetcher,
-        brief_runner: Callable[[], str] | None = None,
+        brief_runner: Callable[..., str] | None = None,
     ) -> None:
         self.config = config
         self.db = db
@@ -228,6 +231,19 @@ class DropBoxBotService:
                 now=now,
             )
 
+    def _load_primary_core_snapshot(self, now: datetime):
+        fn = self.core_reader.load_snapshot
+        if "account_key" in inspect.signature(fn).parameters:
+            return fn(account_key=ACTIVE_PAPER_PROFILE, now_utc=now)
+        return fn()
+
+    def _invoke_brief_runner(self, filter_token: str | None = None) -> str:
+        assert self.brief_runner is not None
+        params = list(inspect.signature(self.brief_runner).parameters.values())
+        if params:
+            return self.brief_runner(filter_token)
+        return self.brief_runner()
+
     def _grade_and_format(
         self, raw_text: str, msg_id: str, chat_id: str, now: datetime
     ) -> tuple[str, ManualExecutionCard | None, float | None]:
@@ -240,7 +256,7 @@ class DropBoxBotService:
             except Exception:
                 market = None
 
-        core_state = self.core_reader.load_snapshot()
+        core_state = self._load_primary_core_snapshot(now)
         advisor_open = self.db.list_open_paper_positions()
         macro_eval = self.market_provider.get_macro_evaluation(
             now_utc=now, sentinel_override=core_state.macro_sentinel_override
@@ -305,7 +321,7 @@ class DropBoxBotService:
             except Exception:
                 market = None
 
-        core_state = self.core_reader.load_snapshot()
+        core_state = self._load_primary_core_snapshot(now)
         advisor_open = self.db.list_open_paper_positions()
         macro_eval = self.market_provider.get_macro_evaluation(
             now_utc=now, sentinel_override=core_state.macro_sentinel_override
@@ -361,16 +377,16 @@ class DropBoxBotService:
         if text.startswith("/start") or text.startswith("/help"):
             self.bot_client.send_message(
                 chat_id,
-                "Advisor Drop-Box (Read-Only v3.2-cta-core)\n"
+                "Advisor Drop-Box (Read-Only Core + Multi-Playbook)\n"
                 "- Send any X/Twitter or YouTube URL to distill into active intel\n"
-                "- /grade <signal text> -> grade setup & build Manual Execution Card\n"
-                "- /status -> RO core paper desk & advisor stats\n"
-                "- /brief -> render Pre-NYC Session Brief preview",
+                "- /grade <signal text> -> grade setup against Core H1 ($10k) Shared Pool\n"
+                "- /status -> RO primary core desk & advisor stats\n"
+                "- /brief or report [h1|500|s2] -> multi-playbook session brief",
             )
             return
 
         if text.startswith("/status"):
-            snap = self.core_reader.load_snapshot()
+            snap = self._load_primary_core_snapshot(now)
             active_intel = self.db.list_active_intel(now)
             latest_brief = self.db.get_latest_brief()
             brief_status = (
@@ -380,14 +396,27 @@ class DropBoxBotService:
             )
             self.bot_client.send_message(
                 chat_id,
-                f"STATUS | v3.2-cta-core ({snap.source})\n"
+                f"STATUS | {snap.strategy_version} ({snap.source})\n"
                 f"Equity: ${snap.equity_usdt:,.2f} | Open: {len(snap.open_positions)} | CB Locked: {snap.cb_locked}\n"
                 f"Active Intel: {len(active_intel)} | Latest Brief: {brief_status}",
             )
             return
 
-        if text.startswith("/brief") and self.brief_runner is not None:
-            self.bot_client.send_message(chat_id, self.brief_runner())
+        lower_text = text.lower()
+        if lower_text.startswith("/brief") and self.brief_runner is not None:
+            arg = text[len("/brief") :].strip() or None
+            self.bot_client.send_message(chat_id, self._invoke_brief_runner(arg))
+            return
+
+        if (
+            lower_text == "report"
+            or lower_text.startswith("report ")
+            or lower_text == "/report"
+            or lower_text.startswith("/report ")
+        ) and self.brief_runner is not None:
+            parts = text.split(None, 1)
+            arg = parts[1].strip() if len(parts) > 1 and parts[1].strip() else None
+            self.bot_client.send_message(chat_id, self._invoke_brief_runner(arg))
             return
 
         if text.startswith("/grade"):
