@@ -180,13 +180,15 @@ function loadPlaybookFromDb(
     }
     if (tableExists(db, "paper_bar_audits")) {
       auditRow = db
-        .prepare("SELECT * FROM paper_bar_audits WHERE account_key = ? ORDER BY id DESC LIMIT 1")
+        .prepare(
+          "SELECT * FROM paper_bar_audits WHERE account_key = ? ORDER BY bar_close_ms DESC, scanned_at_utc DESC LIMIT 1",
+        )
         .get(accountKey);
     }
     if (tableExists(db, "paper_equity_snapshots")) {
       snapshotRows = db
         .prepare(
-          "SELECT * FROM paper_equity_snapshots WHERE account_key = ? ORDER BY bar_close_ms ASC, id ASC",
+          "SELECT * FROM paper_equity_snapshots WHERE account_key = ? ORDER BY bar_close_ms ASC, scanned_at_utc ASC",
         )
         .all(accountKey);
     }
