@@ -17,7 +17,7 @@ import {
   openAdvisorDbReadOnly,
   parseJsonStringArray,
   parsePyramidLegs,
-  resolveDbPath,
+  resolveAdvisorDbReadOnlyPath,
   resolveEnvConfig,
   tableExists,
   type NodeSqliteDatabase,
@@ -64,7 +64,7 @@ function emptyPayload(dbDisplay: string, dailyCap: number): AdvisorApiResponse {
 }
 
 export async function GET() {
-  const { absolute: dbPath, display: dbDisplay } = resolveDbPath();
+  const { absolute: dbPath, display: dbDisplay } = resolveAdvisorDbReadOnlyPath();
   const capRaw = Number(resolveEnvConfig("ADVISOR_LLM_DAILY_CAP", String(DEFAULT_LLM_DAILY_CAP)));
   const llmDailyCap =
     Number.isFinite(capRaw) && capRaw > 0 ? Math.floor(capRaw) : DEFAULT_LLM_DAILY_CAP;

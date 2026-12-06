@@ -1,17 +1,25 @@
 from __future__ import annotations
 
+import inspect
 import json
 from collections import Counter
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 
+from engine.strategy.playbooks import (
+    PlaybookConfig,
+    default_primary_playbook,
+    load_enabled_playbooks,
+    match_playbook_filter,
+)
 from engine.strategy.profiles import V32_CTA_CORE_PROFILE
 
 from advisor.config import ict_tz
 from advisor.ingestors.telegram_bot import split_telegram_text
 from advisor.market_context import MarketContextProvider
-from advisor.models import BriefPayload, parse_iso_utc
+from advisor.models import BriefPayload, CoreStateSnapshot, parse_iso_utc
 from advisor.storage import AdvisorDB, ReadOnlyCoreReader
 
 
@@ -29,7 +37,7 @@ def _fmt_px(px: float) -> str:
 
 
 class PreNycBriefBuilder:
-    """Aggregates 19:15 ICT / 12:15 UTC Pre-NYC Session Brief from RO core state + market + 24h intel."""
+    """Aggregates 19:15 ICT / 12:15 UTC Pre-NYC Session Brief across configured Playbooks."""
 
     def __init__(
         self,
@@ -37,19 +45,47 @@ class PreNycBriefBuilder:
         db: AdvisorDB,
         core_reader: ReadOnlyCoreReader,
         market_provider: MarketContextProvider,
+        repo_root: Path | None = None,
     ) -> None:
         self.db = db
         self.core_reader = core_reader
         self.market_provider = market_provider
+        self.repo_root = repo_root
 
-    def build(self, *, now_utc: datetime | None = None) -> BriefPayload:
+    def _load_snapshot_for(self, pb: PlaybookConfig, *, now_utc: datetime) -> CoreStateSnapshot:
+        fn = self.core_reader.load_snapshot
+        params = inspect.signature(fn).parameters
+        if "account_key" in params:
+            if "default_equity" in params:
+                return fn(account_key=pb.account_key, now_utc=now_utc, default_equity=pb.initial_equity)
+            return fn(account_key=pb.account_key, now_utc=now_utc)
+        return fn()
+
+    def _load_metrics_for(self, pb: PlaybookConfig) -> dict[str, Any]:
+        if hasattr(self.core_reader, "load_playbook_telemetry"):
+            return self.core_reader.load_playbook_telemetry(pb.account_key, initial_equity=pb.initial_equity)
+        return {}
+
+    def build(
+        self,
+        *,
+        now_utc: datetime | None = None,
+        playbook_filter: str | None = None,
+    ) -> BriefPayload:
         now = (now_utc or datetime.now(tz=timezone.utc)).astimezone(timezone.utc)
         now_ict = now.astimezone(ict_tz())
         brief_date_ict = now_ict.strftime("%Y-%m-%d")
 
-        core = self.core_reader.load_snapshot()
+        supports_multi = "account_key" in inspect.signature(self.core_reader.load_snapshot).parameters
+        all_playbooks = load_enabled_playbooks(self.repo_root) if supports_multi else (default_primary_playbook(),)
+        primary_pb = next((p for p in all_playbooks if p.is_primary), all_playbooks[0])
+        primary_snap = self._load_snapshot_for(primary_pb, now_utc=now)
+
+        selected_playbooks = match_playbook_filter(all_playbooks, playbook_filter)
+        filter_tag = f" [FILTER: {playbook_filter.strip().upper()}]" if playbook_filter and playbook_filter.strip() else ""
+
         macro = self.market_provider.get_macro_evaluation(
-            now_utc=now, sentinel_override=core.macro_sentinel_override
+            now_utc=now, sentinel_override=primary_snap.macro_sentinel_override
         )
 
         # 1. Header & Macro Gate
@@ -60,47 +96,14 @@ class PreNycBriefBuilder:
             next_ev_str = "None scheduled"
 
         lines: list[str] = [
-            f"PRE-NYC SESSION BRIEF | {now_ict.strftime('%Y-%m-%d %H:%M ICT')} ({now.strftime('%H:%M UTC')})",
+            f"PRE-NYC SESSION BRIEF{filter_tag} | {now_ict.strftime('%Y-%m-%d %H:%M ICT')} ({now.strftime('%H:%M UTC')})",
             "============================================",
             f"1) MACRO GATE: {macro.get('regime', 'ALLOW')} ({float(macro.get('size_multiplier', 1.0)):.1f}x) | Next Tier-1: {next_ev_str}",
             "",
         ]
 
-        # 2. Core Engine (v3.2-cta-core) Paper Desk Snapshot (RO)
-        open_core = sum(
-            1
-            for p in core.open_positions
-            if p.sleeve == "CTA" and p.symbol in V32_CTA_CORE_PROFILE.core_symbols
-        )
-        long_heat = (
-            sum(p.risk_usdt for p in core.open_positions if p.direction == "LONG") / core.equity_usdt * 100.0
-            if core.equity_usdt > 0
-            else 0.0
-        )
-        short_heat = (
-            sum(p.risk_usdt for p in core.open_positions if p.direction == "SHORT") / core.equity_usdt * 100.0
-            if core.equity_usdt > 0
-            else 0.0
-        )
-        lines.extend(
-            [
-                f"2) CORE ENGINE ({core.strategy_version} | {core.mode} | {core.source}):",
-                f"   Equity: ${core.equity_usdt:,.2f} | Core Slots: {open_core}/{V32_CTA_CORE_PROFILE.max_concurrent} (+{V32_CTA_CORE_PROFILE.priority_burst_slots} BTC/ETH burst)",
-                f"   Same-Dir Heat: LONG {long_heat:.2f}% / SHORT {short_heat:.2f}% (cap {V32_CTA_CORE_PROFILE.max_same_dir_heat_pct:.2f}%) | CB Locked: {core.cb_locked}",
-            ]
-        )
-        if core.open_positions:
-            for p in core.open_positions:
-                upnl_txt = f" | uPnL ${p.unrealized_pnl_usdt:+.2f}" if p.unrealized_pnl_usdt is not None else ""
-                lines.append(
-                    f"   - {p.symbol} {p.direction} {int(p.leverage)}x | Entry {_fmt_px(p.entry)} | Trail {_fmt_px(p.trail_stop)}{upnl_txt}"
-                )
-        else:
-            lines.append("   - Open Positions: None")
-        lines.append("")
-
-        # 3. Core-6 Market Structure (4H + 1H + Funding/OI)
-        lines.append("3) CORE-6 STRUCTURE (4H / 1H / Funding / 24h OI):")
+        # 2. Core-6 Market Structure (4H + 1H + Funding/OI)
+        lines.append("2) CORE-6 STRUCTURE (4H / 1H / Funding / 24h OI):")
         market_snapshots: dict[str, Any] = {}
         for sym in V32_CTA_CORE_PROFILE.core_symbols:
             try:
@@ -116,7 +119,7 @@ class PreNycBriefBuilder:
                 market_snapshots[sym] = {"error": str(exc)}
                 lines.append(f"   - {sym}: unavailable ({exc})")
 
-        pos = core.positioning or {}
+        pos = primary_snap.positioning or {}
         if pos:
             oi_usd = pos.get("total_open_interest_usd")
             basis = pos.get("perp_spot_basis_bps")
@@ -127,7 +130,69 @@ class PreNycBriefBuilder:
             )
         lines.append("")
 
-        # 4. Graded Telegram Signals (Last 24h)
+        # 3 & 4. Per-Playbook Capacity / Heat Budgets & Open Book Positions (Filtered by `playbook_filter`)
+        lines.append("3) PLAYBOOK DESK & HEAT BUDGETS:")
+        pb_snapshots: list[tuple[PlaybookConfig, CoreStateSnapshot, dict[str, Any]]] = []
+        if not selected_playbooks:
+            lines.append(f"   - No enabled playbook matched '{playbook_filter}'. Available: {', '.join(p.account_key for p in all_playbooks)}")
+        else:
+            for pb in selected_playbooks:
+                snap = primary_snap if pb.account_key == primary_pb.account_key else self._load_snapshot_for(pb, now_utc=now)
+                metrics = self._load_metrics_for(pb)
+                pb_snapshots.append((pb, snap, metrics))
+
+                eq = float(metrics.get("equity_usdt", snap.equity_usdt) or pb.initial_equity)
+                mtm_eq = (
+                    float(metrics["mtm_equity_usdt"])
+                    if metrics.get("mtm_equity_usdt") is not None
+                    else eq
+                )
+                net_pct = float(
+                    metrics.get(
+                        "net_return_pct",
+                        ((mtm_eq - pb.initial_equity) / pb.initial_equity) * 100.0
+                        if pb.initial_equity > 0
+                        else 0.0,
+                    )
+                )
+                dd_pct = float(metrics.get("mtm_dd_pct", 0.0))
+                soak = str(metrics.get("soak_status", "PASS"))
+                open_cnt = len(snap.open_positions)
+                long_heat = (
+                    sum(p.risk_usdt for p in snap.open_positions if p.direction == "LONG") / eq * 100.0
+                    if eq > 0
+                    else 0.0
+                )
+                short_heat = (
+                    sum(p.risk_usdt for p in snap.open_positions if p.direction == "SHORT") / eq * 100.0
+                    if eq > 0
+                    else 0.0
+                )
+                slot_cap = "3 (+1 BTC/ETH burst)" if pb.strategy_module == "cta_h1_profile" else "3 (1.5% risk · 8x max)"
+                pool_tag = "Shared Advisor Pool" if pb.shared_advisor_pool else "Pure Automated"
+                lines.append(
+                    f"   [{pb.label}] ({pb.account_key} | {pool_tag} | {snap.source})"
+                )
+                lines.append(
+                    f"     Equity: ${mtm_eq:,.2f} ({net_pct:+.2f}%) | MTM DD: {dd_pct:.2f}% | Soak: {soak} | CB Locked: {snap.cb_locked}"
+                )
+                lines.append(
+                    f"     Slots: {open_cnt}/{slot_cap} | Heat: LONG {long_heat:.2f}% / SHORT {short_heat:.2f}% (cap {pb.max_same_dir_heat_pct:.2f}%)"
+                )
+        lines.append("")
+
+        lines.append("4) PLAYBOOK OPEN POSITIONS & SIGNALS (24h):")
+        for pb, snap, _ in pb_snapshots:
+            lines.append(f"   [{pb.label}] Open Positions ({len(snap.open_positions)}):")
+            if snap.open_positions:
+                for p in snap.open_positions:
+                    upnl_txt = f" | uPnL ${p.unrealized_pnl_usdt:+.2f}" if p.unrealized_pnl_usdt is not None else ""
+                    lines.append(
+                        f"   - [{pb.label}] {p.symbol} {p.direction} {int(p.leverage)}x | Entry {_fmt_px(p.entry)} | Trail {_fmt_px(p.trail_stop)}{upnl_txt}"
+                    )
+            else:
+                lines.append("   - None")
+
         since_24h = now - timedelta(hours=24)
         recent_sigs = self.db.list_recent_signals(since_24h, now)
         active_cards = self.db.list_active_cards(now)
@@ -139,7 +204,7 @@ class PreNycBriefBuilder:
                     reject_reason_counts[str(reason)] += 1
 
         lines.append(
-            f"4) SIGNALS (24h): PASS={grade_counts['PASS']} | REJECT={grade_counts['REJECT']} | IGNORED={grade_counts['IGNORED']}"
+            f"   SIGNALS (24h): PASS={grade_counts['PASS']} | REJECT={grade_counts['REJECT']} | IGNORED={grade_counts['IGNORED']}"
         )
         if active_cards:
             for c in active_cards[:5]:
@@ -172,11 +237,20 @@ class PreNycBriefBuilder:
         rendered = "\n".join(lines)
         chunks = tuple(split_telegram_message(rendered, max_len=3900))
         engine_snapshot = {
-            "source": core.source,
-            "strategy_version": core.strategy_version,
-            "equity_usdt": core.equity_usdt,
-            "open_positions": [asdict(p) for p in core.open_positions],
-            "cb_locked": core.cb_locked,
+            "source": primary_snap.source,
+            "strategy_version": primary_snap.strategy_version,
+            "equity_usdt": primary_snap.equity_usdt,
+            "open_positions": [asdict(p) for p in primary_snap.open_positions],
+            "cb_locked": primary_snap.cb_locked,
+            "playbooks": [
+                {
+                    "account_key": pb.account_key,
+                    "label": pb.label,
+                    "equity_usdt": float(m.get("equity_usdt", s.equity_usdt) or pb.initial_equity),
+                    "open_positions_count": len(s.open_positions),
+                }
+                for pb, s, m in pb_snapshots
+            ],
             "macro": macro,
         }
         return BriefPayload(

@@ -13,6 +13,15 @@ FAPI_BASE = "https://fapi.binance.com"
 SPOT_BASE = "https://api.binance.com"
 USER_AGENT = "btc-perp-aios/0.1"
 
+DEFAULT_EXCHANGE_FILTERS: dict[str, dict[str, Any]] = {
+    "BTCUSDT": {"stepSize": "0.001", "minQty": "0.001", "minNotional": 50.0},
+    "ETHUSDT": {"stepSize": "0.001", "minQty": "0.001", "minNotional": 20.0},
+    "LINKUSDT": {"stepSize": "0.01", "minQty": "0.01", "minNotional": 20.0},
+    "SOLUSDT": {"stepSize": "0.01", "minQty": "0.01", "minNotional": 5.0},
+    "BNBUSDT": {"stepSize": "0.01", "minQty": "0.01", "minNotional": 5.0},
+    "XRPUSDT": {"stepSize": "0.1", "minQty": "0.1", "minNotional": 5.0},
+}
+
 INTERVAL_MS = {
     "15m": 15 * 60 * 1000,
     "1h": 60 * 60 * 1000,
@@ -197,6 +206,59 @@ def fetch_perp_book_tickers(symbols: list[str] | None = None) -> dict[str, dict[
             "book_time_ms": float(r.get("time", 0) or 0),
         }
     return out
+
+
+def fetch_exchange_filters(
+    symbols: list[str] | tuple[str, ...] | None = None,
+    *,
+    cache_path: Path | None = None,
+    ttl_sec: float = 86_400.0,
+) -> dict[str, dict[str, Any]]:
+    """
+    Fetch Binance USDⓈ-M Futures `/fapi/v1/exchangeInfo` LOT_SIZE & MIN_NOTIONAL filters
+    with local 24h cache and Binance 2026 conservative floors.
+    """
+    wanted = {str(s).upper() for s in symbols} if symbols else set(DEFAULT_EXCHANGE_FILTERS.keys())
+    now_s = time.time()
+    if cache_path is not None and cache_path.is_file():
+        try:
+            cached = json.loads(cache_path.read_text(encoding="utf-8"))
+            fetched_at = float(cached.get("fetched_at_epoch_sec", 0.0) or 0.0)
+            filters_map = cached.get("filters") or {}
+            if (now_s - fetched_at) < ttl_sec and all(sym in filters_map for sym in wanted):
+                return {sym: dict(filters_map[sym]) for sym in wanted}
+        except Exception:
+            pass
+
+    parsed: dict[str, dict[str, Any]] = {
+        sym: dict(DEFAULT_EXCHANGE_FILTERS.get(sym, {"stepSize": "0.001", "minQty": "0.001", "minNotional": 5.0}))
+        for sym in wanted
+    }
+    try:
+        info = _http_get_json(f"{FAPI_BASE}/fapi/v1/exchangeInfo", timeout=15, retries=2)
+        for sym_row in info.get("symbols") or []:
+            sym = str(sym_row.get("symbol", "")).upper()
+            if sym not in wanted:
+                continue
+            cur = dict(parsed[sym])
+            for flt in sym_row.get("filters") or []:
+                ftype = str(flt.get("filterType", ""))
+                if ftype == "LOT_SIZE":
+                    cur["stepSize"] = str(flt.get("stepSize") or cur["stepSize"])
+                    cur["minQty"] = str(flt.get("minQty") or cur["minQty"])
+                elif ftype == "MIN_NOTIONAL":
+                    ex_notional = float(flt.get("notional") or 0.0)
+                    cur["minNotional"] = max(float(cur["minNotional"]), ex_notional)
+            parsed[sym] = cur
+        if cache_path is not None:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            cache_path.write_text(
+                json.dumps({"fetched_at_epoch_sec": now_s, "filters": parsed}, indent=2),
+                encoding="utf-8",
+            )
+    except Exception:
+        pass
+    return parsed
 
 
 def load_or_download_dataset(

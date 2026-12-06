@@ -46,6 +46,7 @@ def _build_services(config: AdvisorConfig, db: AdvisorDB) -> tuple[
         db=db,
         core_reader=core_reader,
         market_provider=market_provider,
+        repo_root=config.repo_root,
     )
     return core_reader, market_provider, llm_client, brief_builder
 
@@ -131,7 +132,7 @@ def cmd_bot(config: AdvisorConfig) -> int:
             core_reader=core_reader,
             market_provider=market_provider,
             llm_client=llm_client,
-            brief_runner=lambda: brief_builder.build().rendered_text,
+            brief_runner=lambda flt=None: brief_builder.build(playbook_filter=flt).rendered_text,
         )
         print("[advisor.bot] Listening for private Drop-Box messages...", flush=True)
         svc.run_forever()
@@ -164,6 +165,11 @@ def cmd_brief(args: argparse.Namespace, config: AdvisorConfig) -> int:
     db = AdvisorDB(config.advisor_db_path)
     try:
         _, _, _, brief_builder = _build_services(config, db)
+        playbook_filter = getattr(args, "playbook", None)
+        if playbook_filter:
+            payload = brief_builder.build(playbook_filter=str(playbook_filter))
+            print(payload.rendered_text)
+            return 0
         send = bool(args.send and not args.dry_run)
         bot_client = TelegramBotClient(config.bot_token) if send and config.bot_token else None
         res = run_brief_once(
@@ -264,13 +270,14 @@ async def _run_daemon_async(config: AdvisorConfig) -> None:
             core_reader=core_reader,
             market_provider=market_provider,
             llm_client=llm_client,
-            brief_runner=lambda: brief_builder.build().rendered_text,
+            brief_runner=lambda flt=None: brief_builder.build(playbook_filter=flt).rendered_text,
         )
         watcher = OpenBookWatcher(
             db=db,
             core_reader=core_reader,
             bot_client=bot_client,
             allowed_user_id=config.allowed_user_id,
+            repo_root=config.repo_root,
         )
         monitor = AdvisorPositionMonitor(db=db)
         tasks = [
@@ -373,6 +380,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_brief.add_argument("--dry-run", action="store_true", help="Print brief and record DRY_RUN")
     p_brief.add_argument("--send", action="store_true", help="Send brief via @BotFather DM")
     p_brief.add_argument("--force", action="store_true", help="Force send even if SENT today")
+    p_brief.add_argument("--playbook", type=str, default=None, help="Optional playbook filter (h1, 500, s2)")
 
     p_alert = sub.add_parser("alert", help="Send an operational alert via @BotFather DM")
     p_alert.add_argument("--text", required=True, help="Alert message text")

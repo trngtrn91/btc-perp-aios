@@ -1102,6 +1102,25 @@ class ReadOnlyCoreReader:
             return None
 
     @staticmethod
+    def _table_has_column(conn: sqlite3.Connection, table_name: str, col_name: str) -> bool:
+        try:
+            cols = {row["name"] for row in conn.execute(f"PRAGMA table_info({table_name})").fetchall()}
+            return col_name in cols
+        except Exception:
+            return False
+
+    @staticmethod
+    def _table_exists(conn: sqlite3.Connection, table_name: str) -> bool:
+        try:
+            row = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1",
+                (table_name,),
+            ).fetchone()
+            return row is not None
+        except Exception:
+            return False
+
+    @staticmethod
     def _resolve_account_key(conn: sqlite3.Connection, requested_key: str) -> str:
         hit = conn.execute(
             "SELECT account_key FROM paper_account_state WHERE account_key = ? LIMIT 1",
@@ -1116,15 +1135,25 @@ class ReadOnlyCoreReader:
             ).fetchone()
             if active_hit is not None:
                 return str(active_hit["account_key"])
-            latest_hit = conn.execute(
-                "SELECT account_key FROM paper_account_state ORDER BY updated_at_utc DESC LIMIT 1"
+            legacy_hit = conn.execute(
+                "SELECT account_key FROM paper_account_state WHERE account_key IN ('v3.2-cta-core', 'default') ORDER BY updated_at_utc DESC LIMIT 1"
             ).fetchone()
-            if latest_hit is not None:
-                return str(latest_hit["account_key"])
+            if legacy_hit is not None:
+                return str(legacy_hit["account_key"])
+        elif requested_key == ACTIVE_PAPER_PROFILE:
+            default_hit = conn.execute(
+                "SELECT account_key FROM paper_account_state WHERE account_key = 'default' LIMIT 1"
+            ).fetchone()
+            if default_hit is not None:
+                return "default"
         return requested_key
 
     def load_snapshot(
-        self, account_key: str = "default", *, now_utc: datetime | None = None
+        self,
+        account_key: str = "default",
+        *,
+        now_utc: datetime | None = None,
+        default_equity: float = 10000.0,
     ) -> CoreStateSnapshot:
         today_utc = (
             (now_utc or datetime.now(tz=timezone.utc))
@@ -1132,7 +1161,12 @@ class ReadOnlyCoreReader:
             .strftime("%Y-%m-%d")
         )
         cache_dir = self.core_data_dir / "cache"
-        scan_latest = self._read_json_optional(cache_dir / "paper_scan_latest.json") or {}
+        is_primary_req = account_key in ("default", ACTIVE_PAPER_PROFILE)
+        scan_latest = (
+            self._read_json_optional(cache_dir / f"paper_scan_{account_key}.json")
+            or (self._read_json_optional(cache_dir / "paper_scan_latest.json") if is_primary_req else None)
+            or {}
+        )
         positioning = self._read_json_optional(cache_dir / "positioning_state.json") or {}
         macro_override = self._read_json_optional(cache_dir / "macro_regime.json")
         diag = scan_latest.get("diagnostics") or {}
@@ -1153,13 +1187,17 @@ class ReadOnlyCoreReader:
                     "SELECT * FROM daily_risk_state WHERE account_key = ? ORDER BY date_utc DESC LIMIT 1",
                     (resolved_key,),
                 ).fetchone()
-                if dr_row is None:
-                    dr_row = conn.execute(
-                        "SELECT * FROM daily_risk_state ORDER BY date_utc DESC LIMIT 1"
+                if self._table_has_column(conn, "paper_cycles", "account_key"):
+                    cyc_row = conn.execute(
+                        "SELECT * FROM paper_cycles WHERE account_key = ? ORDER BY id DESC LIMIT 1",
+                        (resolved_key,),
                     ).fetchone()
-                cyc_row = conn.execute(
-                    "SELECT * FROM paper_cycles ORDER BY id DESC LIMIT 1"
-                ).fetchone()
+                else:
+                    cyc_row = (
+                        conn.execute("SELECT * FROM paper_cycles ORDER BY id DESC LIMIT 1").fetchone()
+                        if is_primary_req
+                        else None
+                    )
 
                 positions: list[CorePositionSnapshot] = []
                 for row in pos_rows:
@@ -1183,9 +1221,11 @@ class ReadOnlyCoreReader:
                         )
                     )
 
-                equity = float(acc["equity_usdt"]) if acc is not None else 10000.0
+                equity = float(acc["equity_usdt"]) if acc is not None else float(default_equity)
                 strategy_version = (
-                    str(acc["strategy_version"]) if acc is not None else "v3.2-cta-core"
+                    str(acc["strategy_version"])
+                    if acc is not None
+                    else (ACTIVE_PAPER_PROFILE if is_primary_req else account_key)
                 )
                 mode = str(acc["mode"]) if acc is not None else "PAPER"
                 week_counts_raw = json.loads(acc["week_counts_json"]) if acc is not None else {}
@@ -1233,15 +1273,18 @@ class ReadOnlyCoreReader:
             finally:
                 conn.close()
 
-        paper_json_path = self.core_data_dir / "paper_state.json"
+        per_key_json = self.core_data_dir / f"paper_state_{account_key}.json"
+        paper_json_path = per_key_json if per_key_json.is_file() else (
+            self.core_data_dir / "paper_state.json" if is_primary_req else per_key_json
+        )
         if paper_json_path.is_file():
             paper_json = self._read_json_optional(paper_json_path)
             if paper_json is None:
                 return CoreStateSnapshot(
                     source="paper_state_json_error",
-                    strategy_version="v3.2-cta-core",
+                    strategy_version=ACTIVE_PAPER_PROFILE if is_primary_req else account_key,
                     mode="PAPER",
-                    equity_usdt=10000.0,
+                    equity_usdt=float(default_equity),
                     open_positions=(),
                     week_counts={},
                     cb_locked=False,
@@ -1276,9 +1319,9 @@ class ReadOnlyCoreReader:
                 )
             return CoreStateSnapshot(
                 source="paper_state_json",
-                strategy_version=str(paper_json.get("strategy_version", "v3.2-cta-core")),
+                strategy_version=str(paper_json.get("strategy_version", account_key)),
                 mode=str(paper_json.get("mode", "PAPER")),
-                equity_usdt=float(paper_json.get("equity_usdt", 10000.0)),
+                equity_usdt=float(paper_json.get("equity_usdt", default_equity)),
                 open_positions=tuple(positions_list),
                 week_counts={
                     str(k): int(v) for k, v in (paper_json.get("week_counts") or {}).items()
@@ -1293,9 +1336,9 @@ class ReadOnlyCoreReader:
 
         return CoreStateSnapshot(
             source="default_fallback",
-            strategy_version="v3.2-cta-core",
+            strategy_version=ACTIVE_PAPER_PROFILE if is_primary_req else account_key,
             mode="PAPER",
-            equity_usdt=10000.0,
+            equity_usdt=float(default_equity),
             open_positions=(),
             week_counts={},
             cb_locked=False,
@@ -1305,6 +1348,76 @@ class ReadOnlyCoreReader:
             positioning=positioning,
             macro_sentinel_override=macro_override,
         )
+
+    def load_playbook_telemetry(
+        self,
+        account_key: str,
+        *,
+        initial_equity: float = 10000.0,
+    ) -> dict[str, Any]:
+        """Read-only summary metrics (`mtm_dd_pct`, `soak_status`, `trades_count`, etc.) for one playbook."""
+        out: dict[str, Any] = {
+            "account_key": account_key,
+            "start_equity_usdt": float(initial_equity),
+            "equity_usdt": float(initial_equity),
+            "mtm_equity_usdt": float(initial_equity),
+            "net_return_pct": 0.0,
+            "mtm_dd_pct": 0.0,
+            "soak_status": "PASS",
+            "trades_count": 0,
+            "cb_locked": False,
+        }
+        if not self.state_db_path.is_file():
+            return out
+        conn = self._connect_ro()
+        try:
+            resolved_key = self._resolve_account_key(conn, account_key)
+            acc = conn.execute(
+                "SELECT * FROM paper_account_state WHERE account_key = ?",
+                (resolved_key,),
+            ).fetchone()
+            if acc is not None:
+                start_eq = float(acc["initial_equity_usdt"] or initial_equity)
+                eq = float(acc["equity_usdt"] or start_eq)
+                mtm_eq = eq
+                dd_pct = float(acc["mtm_dd_pct"] or 0.0) if "mtm_dd_pct" in acc.keys() else 0.0
+                if self._table_exists(conn, "paper_equity_snapshots"):
+                    snap_row = conn.execute(
+                        "SELECT * FROM paper_equity_snapshots WHERE account_key = ? ORDER BY bar_close_ms DESC, scanned_at_utc DESC LIMIT 1",
+                        (resolved_key,),
+                    ).fetchone()
+                    if snap_row is not None:
+                        mtm_eq = (
+                            float(snap_row["mtm_equity_usdt"])
+                            if snap_row["mtm_equity_usdt"] is not None
+                            else eq
+                        )
+                        dd_pct = (
+                            float(snap_row["mtm_dd_pct"])
+                            if snap_row["mtm_dd_pct"] is not None
+                            else dd_pct
+                        )
+                out.update(
+                    {
+                        "start_equity_usdt": start_eq,
+                        "equity_usdt": eq,
+                        "mtm_equity_usdt": mtm_eq,
+                        "net_return_pct": round(((mtm_eq - start_eq) / start_eq) * 100.0, 2) if start_eq > 0 else 0.0,
+                        "mtm_dd_pct": dd_pct,
+                        "trades_count": int(acc["closed_count"] or 0),
+                    }
+                )
+            if self._table_exists(conn, "paper_bar_audits"):
+                aud = conn.execute(
+                    "SELECT soak_status, cb_locked FROM paper_bar_audits WHERE account_key = ? ORDER BY scanned_at_utc DESC LIMIT 1",
+                    (resolved_key,),
+                ).fetchone()
+                if aud is not None:
+                    out["soak_status"] = str(aud["soak_status"] or "PASS")
+                    out["cb_locked"] = bool(aud["cb_locked"])
+        finally:
+            conn.close()
+        return out
 
     def load_open_book_state(self, account_key: str = "default") -> dict[str, Any]:
         """Strictly read-only Core open positions + recent closed trades for lifecycle diffing."""
@@ -1396,24 +1509,20 @@ class ReadOnlyCoreReader:
                     "recent_trades": [],
                 }
 
-        paper_json_path = self.core_data_dir / "paper_state.json"
+        is_primary_req = account_key in ("default", ACTIVE_PAPER_PROFILE)
+        per_key_json = self.core_data_dir / f"paper_state_{account_key}.json"
+        paper_json_path = per_key_json if per_key_json.is_file() else (
+            self.core_data_dir / "paper_state.json" if is_primary_req else per_key_json
+        )
         if paper_json_path.is_file():
             paper_json = self._read_json_optional(paper_json_path)
             if paper_json is None:
-                return CoreStateSnapshot(
-                    source="paper_state_json_error",
-                    strategy_version="v3.2-cta-core",
-                    mode="PAPER",
-                    equity_usdt=10000.0,
-                    open_positions=(),
-                    week_counts={},
-                    cb_locked=False,
-                    cb_reason=None,
-                    last_scan_utc=None,
-                    macro_regime="ALLOW",
-                    positioning=positioning,
-                    macro_sentinel_override=macro_override,
-                )
+                return {
+                    "healthy": False,
+                    "source": "paper_state_json_error",
+                    "open_positions": [],
+                    "recent_trades": [],
+                }
         else:
             paper_json = None
         if paper_json is not None:
@@ -1469,16 +1578,60 @@ class ReadOnlyCoreReader:
             "recent_trades": [],
         }
 
-    def load_stale_bar_skips(self) -> list[dict[str, Any]]:
-        """Read-only inspection of latest Core scan cache for STALE_BAR_MISSED_CLOSE blocks."""
-        scan_latest = self._read_json_optional(self.core_data_dir / "cache" / "paper_scan_latest.json")
+    def load_stale_bar_skips(self, account_key: str | None = None) -> list[dict[str, Any]]:
+        """Read-only inspection of bar audits or latest Core scan cache for STALE_BAR_MISSED_CLOSE blocks."""
+        if account_key and self.state_db_path.is_file():
+            try:
+                conn = self._connect_ro()
+                try:
+                    if self._table_exists(conn, "paper_bar_audits"):
+                        resolved_key = self._resolve_account_key(conn, account_key)
+                        aud = conn.execute(
+                            "SELECT scanned_at_utc, diagnostics_json FROM paper_bar_audits WHERE account_key = ? ORDER BY scanned_at_utc DESC LIMIT 1",
+                            (resolved_key,),
+                        ).fetchone()
+                        if aud is not None:
+                            diags = json.loads(aud["diagnostics_json"] or "{}")
+                            skips: list[dict[str, Any]] = []
+                            for sym, diag in sorted(diags.items()):
+                                if not isinstance(diag, dict):
+                                    continue
+                                reason = str(diag.get("blocking_reason") or "")
+                                if not reason.startswith("STALE_BAR_MISSED_CLOSE"):
+                                    continue
+                                bar_close_ms = int(diag.get("bar_close_ms") or 0)
+                                if bar_close_ms <= 0:
+                                    continue
+                                skips.append(
+                                    {
+                                        "account_key": account_key,
+                                        "symbol": str(sym).upper().strip(),
+                                        "bar_close_ms": bar_close_ms,
+                                        "blocking_reason": reason,
+                                        "scanned_at_utc": str(aud["scanned_at_utc"] or ""),
+                                    }
+                                )
+                            return skips
+                finally:
+                    conn.close()
+            except Exception:
+                pass
+
+        scan_path = (
+            self.core_data_dir / "cache" / f"paper_scan_{account_key}.json"
+            if account_key
+            else self.core_data_dir / "cache" / "paper_scan_latest.json"
+        )
+        if not scan_path.is_file() and account_key in (None, "default", ACTIVE_PAPER_PROFILE):
+            scan_path = self.core_data_dir / "cache" / "paper_scan_latest.json"
+        scan_latest = self._read_json_optional(scan_path)
         if not isinstance(scan_latest, dict):
             return []
         diagnostics = scan_latest.get("diagnostics")
         if not isinstance(diagnostics, dict):
             return []
         scanned_at = str(scan_latest.get("scanned_at_utc") or "")
-        skips: list[dict[str, Any]] = []
+        skips = []
         for sym, diag in sorted(diagnostics.items()):
             if not isinstance(diag, dict):
                 continue
@@ -1493,6 +1646,7 @@ class ReadOnlyCoreReader:
                 continue
             skips.append(
                 {
+                    "account_key": account_key or ACTIVE_PAPER_PROFILE,
                     "symbol": str(sym).upper().strip(),
                     "bar_close_ms": bar_close_ms,
                     "blocking_reason": reason,
