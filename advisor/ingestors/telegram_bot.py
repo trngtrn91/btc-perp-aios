@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import threading
 import time
 import urllib.error
@@ -167,9 +168,25 @@ class DropBoxBotService:
         chat_id: str,
         now: datetime,
     ) -> None:
-        fill_price = (
-            float(live_price) if (live_price is not None and float(live_price) > 0.0) else card.entry_ref
-        )
+        resolved_live: float | None = live_price
+        if hasattr(self.market_provider, "get_live_mark_price"):
+            resolved_live = self.market_provider.get_live_mark_price(card.symbol)
+        if resolved_live is None or isinstance(resolved_live, bool):
+            self.bot_client.send_message(
+                chat_id,
+                f"AUTO-BOOK SKIPPED | {card.symbol} ({card.card_id}): Live mark price unavailable",
+            )
+            return
+        try:
+            fill_price = float(resolved_live)
+        except (TypeError, ValueError):
+            fill_price = 0.0
+        if not math.isfinite(fill_price) or fill_price <= 0.0:
+            self.bot_client.send_message(
+                chat_id,
+                f"AUTO-BOOK SKIPPED | {card.symbol} ({card.card_id}): Live mark price unavailable",
+            )
+            return
         try:
             position = self.db.approve_card_to_paper(
                 card.card_id,
@@ -466,10 +483,14 @@ class DropBoxBotService:
             self.handle_update(upd)
         return len(updates)
 
-    def run_forever(self) -> None:
-        while True:
+    def run_forever(self, *, stop_event: threading.Event | None = None) -> None:
+        while not (stop_event is not None and stop_event.is_set()):
             try:
                 self.poll_once()
             except Exception as exc:
                 print(f"[advisor.bot] poll error: {exc}", flush=True)
-                time.sleep(3.0)
+                if stop_event is not None:
+                    if stop_event.wait(3.0):
+                        break
+                else:
+                    time.sleep(3.0)

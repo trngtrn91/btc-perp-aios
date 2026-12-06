@@ -2,11 +2,17 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import subprocess
+import threading
+import time
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
+from typing import Any
 
 from advisor.brief_builder import PreNycBriefBuilder
 from advisor.card_formatter import format_manual_card, format_reject_summary
 from advisor.config import AdvisorConfig, SIGNAL_TTL_HOURS, load_config
+from advisor.daemon_lock import AdvisorDaemonLockError, advisor_daemon_lock
 from advisor.grader import grade_signal, normalize_symbol
 from advisor.ingestors.signal_extractor import extract_trade_signal
 from advisor.ingestors.telegram_bot import DropBoxBotService, TelegramBotClient
@@ -14,6 +20,7 @@ from advisor.ingestors.telethon_listener import TelethonSignalProcessor, run_tel
 from advisor.llm_client import GeminiRESTClient
 from advisor.market_context import MarketContextProvider
 from advisor.open_book_watcher import OpenBookWatcher, open_book_watcher_loop
+from advisor.position_monitor import AdvisorPositionMonitor, advisor_position_monitor_loop
 from advisor.scheduler import brief_scheduler_loop, run_brief_once
 from advisor.storage import AdvisorDB, ReadOnlyCoreReader
 
@@ -176,11 +183,78 @@ def cmd_brief(args: argparse.Namespace, config: AdvisorConfig) -> int:
         db.close()
 
 
+async def supervise_async_task(
+    name: str,
+    coro_factory: Callable[[], Awaitable[Any]],
+    *,
+    initial_delay_sec: float = 2.0,
+    max_delay_sec: float = 60.0,
+    healthy_reset_sec: float = 60.0,
+    sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
+) -> None:
+    """Supervise a long-running subsystem with exponential backoff so one crash never kills siblings."""
+    delay = max(0.1, float(initial_delay_sec))
+    cap = max(delay, float(max_delay_sec))
+    while True:
+        started = time.monotonic()
+        try:
+            await coro_factory()
+            elapsed = time.monotonic() - started
+            if elapsed >= healthy_reset_sec:
+                delay = max(0.1, float(initial_delay_sec))
+            print(
+                f"[advisor.supervisor] {name} exited cleanly; restarting in {delay:.1f}s...",
+                flush=True,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            elapsed = time.monotonic() - started
+            if elapsed >= healthy_reset_sec:
+                delay = max(0.1, float(initial_delay_sec))
+            print(
+                f"[advisor.supervisor] {name} crashed ({exc}); restarting in {delay:.1f}s...",
+                flush=True,
+            )
+        await sleep_fn(delay)
+        delay = min(cap, delay * 2.0)
+
+
+def _short_git_sha(config: AdvisorConfig) -> str:
+    try:
+        out = subprocess.check_output(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=str(config.repo_root),
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=3,
+        )
+        return out.strip() or "unknown"
+    except Exception:
+        return "unknown"
+
+
+def _log_daemon_banner(config: AdvisorConfig, db: AdvisorDB) -> None:
+    stored = db.get_kv("telethon_watch_chats_v1")
+    source = "SQLite KV" if isinstance(stored, list) else ".env fallback"
+    chats = db.get_watch_chats(fallback=config.watch_chat_ids)
+    sha = _short_git_sha(config)
+    print(
+        f"[advisor.daemon] Startup | git={sha} | "
+        f"advisor_db={config.advisor_db_path.resolve()} | "
+        f"state_db={config.state_db_path.resolve()} | "
+        f"watchlist({source})={', '.join(chats) if chats else 'NONE'}",
+        flush=True,
+    )
+
+
 async def _run_daemon_async(config: AdvisorConfig) -> None:
     if not config.bot_token or not config.allowed_user_id:
         raise RuntimeError("ADVISOR_BOT_TOKEN and ADVISOR_ALLOWED_TELEGRAM_USER_ID must be set")
     db = AdvisorDB(config.advisor_db_path)
+    bot_stop_event = threading.Event()
     try:
+        _log_daemon_banner(config, db)
         core_reader, market_provider, llm_client, brief_builder = _build_services(config, db)
         bot_client = TelegramBotClient(config.bot_token)
         svc = DropBoxBotService(
@@ -198,18 +272,35 @@ async def _run_daemon_async(config: AdvisorConfig) -> None:
             bot_client=bot_client,
             allowed_user_id=config.allowed_user_id,
         )
+        monitor = AdvisorPositionMonitor(db=db)
         tasks = [
-            asyncio.to_thread(svc.run_forever),
-            brief_scheduler_loop(
-                brief_builder,
-                db,
-                bot_client,
-                allowed_user_id=config.allowed_user_id,
-                brief_time_ict=config.brief_time_ict,
+            supervise_async_task(
+                "dropbox_bot",
+                lambda: asyncio.to_thread(svc.run_forever, stop_event=bot_stop_event),
             ),
-            open_book_watcher_loop(
-                watcher,
-                poll_interval_sec=float(config.open_book_poll_sec),
+            supervise_async_task(
+                "brief_scheduler",
+                lambda: brief_scheduler_loop(
+                    brief_builder,
+                    db,
+                    bot_client,
+                    allowed_user_id=config.allowed_user_id,
+                    brief_time_ict=config.brief_time_ict,
+                ),
+            ),
+            supervise_async_task(
+                "open_book_watcher",
+                lambda: open_book_watcher_loop(
+                    watcher,
+                    poll_interval_sec=float(config.open_book_poll_sec),
+                ),
+            ),
+            supervise_async_task(
+                "position_monitor",
+                lambda: advisor_position_monitor_loop(
+                    monitor,
+                    poll_interval_sec=30.0,
+                ),
             ),
         ]
         if config.telethon_api_id and config.telethon_api_hash:
@@ -221,19 +312,50 @@ async def _run_daemon_async(config: AdvisorConfig) -> None:
                 market_provider=market_provider,
                 llm_client=llm_client,
             )
-            tasks.append(run_telethon_listener(config, processor))
+            tasks.append(
+                supervise_async_task(
+                    "telethon_listener",
+                    lambda: run_telethon_listener(config, processor),
+                )
+            )
         await asyncio.gather(*tasks)
     finally:
+        bot_stop_event.set()
         db.close()
 
 
+def cmd_alert(args: argparse.Namespace, config: AdvisorConfig) -> int:
+    text = str(getattr(args, "text", "") or "").strip()
+    if not text:
+        print("[advisor.alert] Missing alert text", flush=True)
+        return 1
+    if not config.bot_token or not config.allowed_user_id:
+        print(
+            "[advisor.alert] ADVISOR_BOT_TOKEN and ADVISOR_ALLOWED_TELEGRAM_USER_ID must be set",
+            flush=True,
+        )
+        return 1
+    try:
+        TelegramBotClient(config.bot_token).dispatch_dm(config.allowed_user_id, text)
+        return 0
+    except Exception as exc:
+        print(f"[advisor.alert] Failed to send Telegram alert: {exc}", flush=True)
+        return 1
+
+
 def cmd_daemon(config: AdvisorConfig) -> int:
-    print(
-        "[advisor.daemon] Starting Advisor Sidecar daemon (Bot + Open Book Watcher + 19:15 ICT Brief)...",
-        flush=True,
-    )
-    asyncio.run(_run_daemon_async(config))
-    return 0
+    lock_dir = config.advisor_db_path.parent / "locks"
+    try:
+        with advisor_daemon_lock(lock_dir, "advisor_daemon", command="daemon"):
+            print(
+                "[advisor.daemon] Starting Advisor Sidecar daemon (Bot + Open Book Watcher + 19:15 ICT Brief)...",
+                flush=True,
+            )
+            asyncio.run(_run_daemon_async(config))
+            return 0
+    except AdvisorDaemonLockError as exc:
+        print(f"[advisor.daemon] ERROR: {exc}", flush=True)
+        return 1
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -251,6 +373,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_brief.add_argument("--dry-run", action="store_true", help="Print brief and record DRY_RUN")
     p_brief.add_argument("--send", action="store_true", help="Send brief via @BotFather DM")
     p_brief.add_argument("--force", action="store_true", help="Force send even if SENT today")
+
+    p_alert = sub.add_parser("alert", help="Send an operational alert via @BotFather DM")
+    p_alert.add_argument("--text", required=True, help="Alert message text")
 
     sub.add_parser(
         "daemon",
@@ -273,6 +398,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_listen(config)
     if args.command == "brief":
         return cmd_brief(args, config)
+    if args.command == "alert":
+        return cmd_alert(args, config)
     if args.command == "daemon":
         return cmd_daemon(config)
     return 1

@@ -3,11 +3,11 @@ import fs from "node:fs";
 import { NextResponse } from "next/server";
 import {
   SIDE_FRICTION,
-  fetchLiveMarkPrices,
   isFutureIso,
   mapPaperPositionRow,
   openAdvisorDbReadWrite,
   resolveDbPath,
+  resolveLiveOrExplicitPrice,
   selectPaperPositionById,
   validateLocalMutationRequest,
   type NodeSqliteDatabase,
@@ -22,9 +22,9 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: guard.error }, { status: guard.status });
   }
 
-  let body: { card_id?: unknown };
+  let body: { card_id?: unknown; fill_price?: unknown };
   try {
-    body = (await request.json()) as { card_id?: unknown };
+    body = (await request.json()) as { card_id?: unknown; fill_price?: unknown };
   } catch {
     return NextResponse.json({ error: "Invalid JSON payload" }, { status: 400 });
   }
@@ -78,13 +78,11 @@ export async function POST(request: Request) {
       );
     }
 
-    const livePrices = await fetchLiveMarkPrices([symbol]);
-    const liveMark = livePrices[symbol];
-    const entryRef = Number(card.entry_ref ?? 0);
-    const fillPrice = typeof liveMark === "number" && liveMark > 0 ? liveMark : entryRef;
-    if (!Number.isFinite(fillPrice) || fillPrice <= 0) {
-      return NextResponse.json({ error: "Unable to resolve valid entry fill price" }, { status: 400 });
+    const resolved = await resolveLiveOrExplicitPrice(symbol, body.fill_price);
+    if (!resolved.ok) {
+      return NextResponse.json({ error: resolved.error }, { status: resolved.status });
     }
+    const fillPrice = resolved.price;
 
     const direction = String(card.direction ?? "LONG").toUpperCase() === "SHORT" ? "SHORT" : "LONG";
     const initialStop = Number(card.initial_stop ?? 0);

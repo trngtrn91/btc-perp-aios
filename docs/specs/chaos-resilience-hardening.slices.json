@@ -1,0 +1,58 @@
+{
+  "feature": "chaos-resilience-hardening",
+  "spec": "docs/specs/chaos-resilience-hardening.md",
+  "worktree": "../btc-perp-aios-chaos-hardening",
+  "branch": "feat/chaos-resilience-hardening",
+  "slices": [
+    {
+      "id": "slice-1-daemon-lock-and-supervisor",
+      "title": "Add self-contained singleton daemon lock, async supervisor, cli alert, and paper daemon failure hook",
+      "allowed_files": [
+        "advisor/daemon_lock.py",
+        "advisor/cli.py",
+        "scripts/run-paper-daemon.ps1",
+        "tests/test_advisor_daemon_resilience.py"
+      ],
+      "verify_cmd": "python -m unittest tests/test_advisor_daemon_resilience.py tests/test_advisor_guardrails.py -v"
+    },
+    {
+      "id": "slice-2-position-monitor-and-bot-failclosed",
+      "title": "Add background Advisor SL/LIQ mark-price monitor and fail-closed Telegram auto-book",
+      "allowed_files": [
+        "advisor/position_monitor.py",
+        "advisor/ingestors/telegram_bot.py",
+        "advisor/cli.py",
+        "tests/test_advisor_position_monitor.py",
+        "tests/test_advisor_auto_book.py"
+      ],
+      "verify_cmd": "python -m unittest tests/test_advisor_position_monitor.py tests/test_advisor_auto_book.py tests/test_advisor_guardrails.py -v"
+    },
+    {
+      "id": "slice-3-stale-bar-alerts-grace-and-telethon-guard",
+      "title": "Alert on STALE_BAR_MISSED_CLOSE, raise Advisor grace window to 30s, and isolate Telethon event errors",
+      "allowed_files": [
+        "advisor/storage.py",
+        "advisor/open_book_watcher.py",
+        "advisor/ingestors/telethon_listener.py",
+        "tests/test_advisor_open_book_watcher.py",
+        "tests/test_advisor_auto_book.py",
+        "tests/test_advisor_telethon_listener.py"
+      ],
+      "verify_cmd": "python -m unittest discover -s tests -p \"test_*.py\" -v"
+    },
+    {
+      "id": "slice-4-web-failclosed-expected-leg-and-root",
+      "title": "Fail closed on missing live mark prices, enforce expected_leg double-click guard, and harden resolveProjectRoot",
+      "allowed_files": [
+        "web/src/lib/advisorDb.ts",
+        "web/src/app/api/advisor/positions/route.ts",
+        "web/src/app/api/advisor/positions/[id]/route.ts",
+        "web/src/components/advisor/useAdvisorData.ts",
+        "web/src/components/advisor/AdvisorPaperPositionRow.tsx",
+        "web/src/app/page.tsx",
+        "web/tests/advisorDb.test.mjs"
+      ],
+      "verify_cmd": "cd web && node --test tests/advisorDb.test.mjs && npx.cmd tsc --noEmit --noUnusedLocals --noUnusedParameters"
+    }
+  ]
+}

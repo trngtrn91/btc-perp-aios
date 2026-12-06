@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -367,16 +368,16 @@ class TestAdvisorOpenBookWatcher(unittest.TestCase):
                 # Card 1: opened via normal path -> watcher emits OPENED, LEG 2/3, LEG 3/3, CLOSED_MANUAL
                 now = _seed_advisor_card(db, card_id="card-sol-1", symbol="SOLUSDT", msg_id="m-1")
                 p1 = db.approve_card_to_paper("card-sol-1", fill_price=200.0, opened_at_utc=now)
-                watcher.poll_once(now_utc=now + timedelta(seconds=10))
+                watcher.poll_once(now_utc=now + timedelta(seconds=31))
                 self.assertIn("OPEN BOOK | OPENED [ADVISOR]", bot.sent[-1][1])
                 self.assertIn("Card: card-sol-1", bot.sent[-1][1])
 
                 db.add_pyramid_leg(p1["position_id"], fill_price=204.0)
-                watcher.poll_once(now_utc=now + timedelta(seconds=20))
+                watcher.poll_once(now_utc=now + timedelta(seconds=40))
                 self.assertIn("OPEN BOOK | LEG 2/3 ADDED [ADVISOR]", bot.sent[-1][1])
 
                 db.add_pyramid_leg(p1["position_id"], fill_price=208.0)
-                watcher.poll_once(now_utc=now + timedelta(seconds=30))
+                watcher.poll_once(now_utc=now + timedelta(seconds=50))
                 self.assertIn("OPEN BOOK | LEG 3/3 ADDED [ADVISOR]", bot.sent[-1][1])
 
                 db.close_paper_position(p1["position_id"], exit_price=220.0, closed_at_utc=now + timedelta(hours=1))
@@ -424,12 +425,12 @@ class TestAdvisorOpenBookWatcher(unittest.TestCase):
                 db.approve_card_to_paper("card-eth-2", fill_price=200.0, opened_at_utc=now + timedelta(seconds=1))
 
                 with self.assertRaises(RuntimeError):
-                    watcher.poll_once(now_utc=now + timedelta(seconds=10))
+                    watcher.poll_once(now_utc=now + timedelta(seconds=35))
                 self.assertEqual(len(bot.sent), 1)
                 self.assertIn("BTCUSDT", bot.sent[0][1])
 
                 # Next poll retries ETHUSDT only, does NOT duplicate BTCUSDT
-                watcher.poll_once(now_utc=now + timedelta(seconds=20))
+                watcher.poll_once(now_utc=now + timedelta(seconds=45))
                 self.assertEqual(len(bot.sent), 2)
                 self.assertIn("ETHUSDT", bot.sent[1][1])
 
@@ -485,12 +486,12 @@ class TestAdvisorOpenBookWatcher(unittest.TestCase):
                 _seed_advisor_card(db, card_id="card-grace-1", symbol="LINKUSDT", msg_id="m-grace")
                 db.approve_card_to_paper("card-grace-1", fill_price=200.0, opened_at_utc=t0)
 
-                # Within 5s grace window (t0 + 2s) -> deferred, 0 alerts
-                self.assertEqual(watcher.poll_once(now_utc=t0 + timedelta(seconds=2)), [])
+                # Within 30s grace window (t0 + 10s) -> deferred, 0 alerts
+                self.assertEqual(watcher.poll_once(now_utc=t0 + timedelta(seconds=10)), [])
                 self.assertEqual(bot.sent, [])
 
-                # Past 5s grace window (t0 + 6s) without record_notified_advisor_open -> emits OPENED
-                events = watcher.poll_once(now_utc=t0 + timedelta(seconds=6))
+                # Past 30s grace window (t0 + 31s) without record_notified_advisor_open -> emits OPENED
+                events = watcher.poll_once(now_utc=t0 + timedelta(seconds=31))
                 self.assertEqual(len(events), 1)
                 self.assertIn("OPEN BOOK | OPENED [ADVISOR]", bot.sent[0][1])
             finally:
@@ -601,15 +602,80 @@ class TestAdvisorOpenBookWatcher(unittest.TestCase):
                     fill_price=52690.30,
                     opened_at_utc=t0,
                 )
-                ev_open = watcher.poll_once(now_utc=t0 + timedelta(seconds=10))
+                ev_open = watcher.poll_once(now_utc=t0 + timedelta(seconds=31))
                 self.assertEqual(len(ev_open), 1)
                 self.assertIn("TP: $49,380.00", bot.sent[-1][1])
 
                 db.add_pyramid_leg(pos["position_id"], fill_price=51500.0)
-                ev_leg = watcher.poll_once(now_utc=t0 + timedelta(seconds=20))
+                ev_leg = watcher.poll_once(now_utc=t0 + timedelta(seconds=35))
                 self.assertEqual(len(ev_leg), 1)
                 self.assertIn("LEG 2/3 ADDED [ADVISOR]", bot.sent[-1][1])
                 self.assertIn("TP: $49,380.00", bot.sent[-1][1])
+            finally:
+                db.close()
+
+    def test_stale_bar_missed_close_emits_once_and_silently_baselines(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache_dir = root / "cache"
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            scan_path = cache_dir / "paper_scan_latest.json"
+            # Pre-existing stale skip before first boot -> silent baseline
+            scan_path.write_text(
+                json.dumps(
+                    {
+                        "scanned_at_utc": "2026-12-05T01:48:00+00:00",
+                        "diagnostics": {
+                            "ETHUSDT": {
+                                "bar_close_ms": 1796428799999,
+                                "blocking_reason": "STALE_BAR_MISSED_CLOSE (108m old)",
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            db = AdvisorDB(root / "advisor.sqlite")
+            try:
+                bot = _FakeNotifier()
+                reader = ReadOnlyCoreReader(root / "state.sqlite", core_data_dir=root)
+                watcher = OpenBookWatcher(
+                    db=db,
+                    core_reader=reader,
+                    bot_client=bot,
+                    allowed_user_id="123456",
+                )
+                self.assertEqual(watcher.poll_once(), [])
+                self.assertEqual(bot.sent, [])
+
+                # New STALE_BAR_MISSED_CLOSE arrives -> alerts once
+                scan_path.write_text(
+                    json.dumps(
+                        {
+                            "scanned_at_utc": "2026-12-06T01:30:00+00:00",
+                            "diagnostics": {
+                                "ETHUSDT": {
+                                    "bar_close_ms": 1796428799999,
+                                    "blocking_reason": "STALE_BAR_MISSED_CLOSE (108m old)",
+                                },
+                                "BTCUSDT": {
+                                    "bar_close_ms": 1796515199999,
+                                    "blocking_reason": "STALE_BAR_MISSED_CLOSE (90m old)",
+                                },
+                            },
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                watcher.poll_once()
+                self.assertEqual(len(bot.sent), 1)
+                self.assertIn("STALE BAR SKIPPED", bot.sent[0][1])
+                self.assertIn("BTCUSDT", bot.sent[0][1])
+
+                # Re-poll same scan -> no duplicate alert
+                watcher.poll_once()
+                self.assertEqual(len(bot.sent), 1)
             finally:
                 db.close()
 

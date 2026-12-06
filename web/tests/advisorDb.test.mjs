@@ -1,11 +1,16 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import { createRequire } from "node:module";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
 import {
   ADVISOR_PAPER_POSITIONS_DDL,
   extractTakeProfit,
   listPaperPositions,
   mapPaperPositionRow,
+  resolveLiveOrExplicitPrice,
+  resolveProjectRoot,
   selectPaperPositionById,
 } from "../src/lib/advisorDb.ts";
 
@@ -95,4 +100,39 @@ test("selectPaperPositionById and listPaperPositions fall back safely without ad
   } finally {
     db.close();
   }
+});
+
+test("resolveProjectRoot resolves root from both repo root and web subdirectory", () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "advisor-root-"));
+  try {
+    fs.mkdirSync(path.join(tmpRoot, "advisor"));
+    fs.mkdirSync(path.join(tmpRoot, "engine"));
+    const webDir = path.join(tmpRoot, "web");
+    fs.mkdirSync(webDir);
+
+    assert.equal(resolveProjectRoot(tmpRoot), tmpRoot);
+    assert.equal(resolveProjectRoot(webDir), tmpRoot);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("resolveLiveOrExplicitPrice fails closed when live price is unavailable and accepts explicit positive prices", async () => {
+  const unavailable = await resolveLiveOrExplicitPrice("BTCUSDT", undefined, async () => ({}));
+  assert.equal(unavailable.ok, false);
+  if (!unavailable.ok) assert.equal(unavailable.status, 503);
+
+  const invalidNeg = await resolveLiveOrExplicitPrice("BTCUSDT", -100, async () => ({ BTCUSDT: 61250.5 }));
+  assert.equal(invalidNeg.ok, false);
+  if (!invalidNeg.ok) assert.equal(invalidNeg.status, 400);
+
+  const invalidStr = await resolveLiveOrExplicitPrice("BTCUSDT", "abc", async () => ({ BTCUSDT: 61250.5 }));
+  assert.equal(invalidStr.ok, false);
+  if (!invalidStr.ok) assert.equal(invalidStr.status, 400);
+
+  const live = await resolveLiveOrExplicitPrice("BTCUSDT", undefined, async () => ({ BTCUSDT: 61250.5 }));
+  assert.deepEqual(live, { ok: true, price: 61250.5 });
+
+  const explicit = await resolveLiveOrExplicitPrice("BTCUSDT", 60900, async () => ({}));
+  assert.deepEqual(explicit, { ok: true, price: 60900 });
 });

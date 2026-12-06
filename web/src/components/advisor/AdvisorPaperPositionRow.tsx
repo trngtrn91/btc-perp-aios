@@ -12,7 +12,7 @@ interface AdvisorPaperPositionRowProps {
   pos: AdvisorPaperPosition;
   fallbackMarkPrice?: number;
   isBusy: boolean;
-  onAddLeg: (positionId: string) => void;
+  onAddLeg: (positionId: string, expectedLeg: number) => void;
   onClose: (positionId: string) => void;
 }
 
@@ -73,7 +73,7 @@ export function AdvisorPaperPositionRow({
             <button
               type="button"
               disabled={isBusy}
-              onClick={() => onAddLeg(pos.position_id)}
+              onClick={() => onAddLeg(pos.position_id, pos.legs_filled + 1)}
               className="font-mono-tech inline-flex cursor-pointer items-center gap-1 border border-[#0b0c0f] bg-white px-2.5 py-1 text-[10px] font-medium tracking-[0.1em] text-[#0b0c0f] uppercase transition-colors hover:bg-[#f4f5f7] disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0b0c0f]"
             >
               <Plus aria-hidden="true" className="h-3 w-3" />
@@ -120,7 +120,7 @@ export function AdvisorPaperPositionRow({
         <span>
           SL{" "}
           <strong className="tabular-nums text-rose-700">
-            {formatPrice(pos.initial_stop)}
+            {formatPrice(pos.trail_stop > 0 ? pos.trail_stop : pos.initial_stop)}
           </strong>
         </span>
         <span>

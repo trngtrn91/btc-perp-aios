@@ -13,7 +13,8 @@ from advisor.storage import AdvisorDB, OPEN_BOOK_WATCHER_KV_KEY, ReadOnlyCoreRea
 BookSource = Literal["CORE", "ADVISOR"]
 BookEventType = Literal["OPENED", "LEG_ADDED", "CLOSED"]
 MAX_TRACKED_CLOSED_IDS = 500
-ADVISOR_OPEN_GRACE_SEC = 5.0
+MAX_TRACKED_STALE_BAR_KEYS = 200
+ADVISOR_OPEN_GRACE_SEC = 30.0
 
 
 class OpenBookSender(Protocol):
@@ -172,6 +173,24 @@ def format_open_book_closed(
     )
 
 
+def format_stale_bar_skipped(item: Mapping[str, Any]) -> str:
+    symbol = str(item.get("symbol", "UNKNOWN")).upper()
+    reason = str(item.get("blocking_reason", "STALE_BAR_MISSED_CLOSE"))
+    bar_close_ms = int(item.get("bar_close_ms", 0) or 0)
+    bar_dt = (
+        datetime.fromtimestamp(bar_close_ms / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        if bar_close_ms > 0
+        else "unknown"
+    )
+    return "\n".join(
+        [
+            "CORE SCAN | STALE BAR SKIPPED",
+            f"{symbol} | {reason}",
+            f"Bar Close: {bar_dt} (laptop sleep / late wake — entry skipped safely)",
+        ]
+    )
+
+
 def _core_state_key(pos: Mapping[str, Any]) -> str:
     return f"{pos['pos_key']}:{int(pos.get('opened_at_ms', 0) or 0)}"
 
@@ -241,6 +260,7 @@ class OpenBookWatcher:
             "core_closed_ids": [],
             "advisor_open": {},
             "advisor_closed_ids": [],
+            "stale_bar_alerted_keys": [],
         }
 
     def _baseline_state(
@@ -248,6 +268,7 @@ class OpenBookWatcher:
         core_state: Mapping[str, Any],
         advisor_open: list[dict[str, Any]],
         advisor_closed: list[dict[str, Any]],
+        stale_skips: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         core_open_map = {
             _core_state_key(pos): _normalize_core_open(pos)
@@ -262,13 +283,40 @@ class OpenBookWatcher:
         advisor_closed_ids = _cap_closed_ids(
             [str(pos["position_id"]) for pos in advisor_closed if pos.get("position_id")]
         )
+        stale_keys = _cap_closed_ids(
+            [f"{s['symbol']}:{int(s['bar_close_ms'])}" for s in (stale_skips or [])],
+            limit=MAX_TRACKED_STALE_BAR_KEYS,
+        )
         return {
             "initialized": True,
             "core_open": core_open_map,
             "core_closed_ids": core_closed_ids,
             "advisor_open": advisor_open_map,
             "advisor_closed_ids": advisor_closed_ids,
+            "stale_bar_alerted_keys": stale_keys,
         }
+
+    def _deliver_and_commit_stale_skip(
+        self,
+        *,
+        skip_key: str,
+        message_text: str,
+        now_utc: datetime,
+    ) -> None:
+        if self.bot_client is not None and self.allowed_user_id:
+            self.bot_client.send_message(self.allowed_user_id, message_text)
+
+        def _mut(current: Any) -> dict[str, Any]:
+            state = dict(current) if isinstance(current, dict) else self._empty_state()
+            state["initialized"] = True
+            existing = list(state.get("stale_bar_alerted_keys") or [])
+            state["stale_bar_alerted_keys"] = _cap_closed_ids(
+                [*existing, skip_key],
+                limit=MAX_TRACKED_STALE_BAR_KEYS,
+            )
+            return state
+
+        self.db.update_kv_atomic(OPEN_BOOK_WATCHER_KV_KEY, _mut, now_utc=now_utc)
 
     def _commit_event(
         self,
@@ -322,6 +370,11 @@ class OpenBookWatcher:
     def poll_once(self, *, now_utc: datetime | None = None) -> list[OpenBookEvent]:
         now = (now_utc or datetime.now(tz=timezone.utc)).astimezone(timezone.utc)
         core_snapshot = self.core_reader.load_open_book_state()
+        stale_skips = (
+            self.core_reader.load_stale_bar_skips()
+            if hasattr(self.core_reader, "load_stale_bar_skips")
+            else []
+        )
         advisor_open_list = self.db.list_open_paper_positions()
         advisor_closed_list = self.db.list_closed_paper_positions(limit=100)
 
@@ -329,7 +382,12 @@ class OpenBookWatcher:
         if not isinstance(prev, dict) or not prev.get("initialized"):
             if not core_snapshot.get("healthy", True):
                 return []
-            baseline = self._baseline_state(core_snapshot, advisor_open_list, advisor_closed_list)
+            baseline = self._baseline_state(
+                core_snapshot,
+                advisor_open_list,
+                advisor_closed_list,
+                stale_skips=stale_skips,
+            )
             self.db.set_kv(OPEN_BOOK_WATCHER_KV_KEY, baseline, now)
             return []
 
@@ -473,6 +531,19 @@ class OpenBookWatcher:
                 )
                 self._deliver_and_commit(ev, payload=cur_pos, closed_id=None, now_utc=now)
                 emitted.append(ev)
+
+        # 3. Alert once per newly observed STALE_BAR_MISSED_CLOSE skip
+        alerted_stale_keys = set(prev.get("stale_bar_alerted_keys") or [])
+        for skip in stale_skips:
+            skey = f"{skip['symbol']}:{int(skip['bar_close_ms'])}"
+            if skey in alerted_stale_keys:
+                continue
+            self._deliver_and_commit_stale_skip(
+                skip_key=skey,
+                message_text=format_stale_bar_skipped(skip),
+                now_utc=now,
+            )
+            alerted_stale_keys.add(skey)
 
         return emitted
 

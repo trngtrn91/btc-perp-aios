@@ -433,10 +433,38 @@ class TestAdvisorAutoBook(unittest.TestCase):
                 self.assertEqual(len(bot_b.sent), 1)
                 self.assertIn("PASS | MANUAL EXECUTION CARD", bot_b.sent[0][1])
 
-                events = watcher.poll_once(now_utc=now + timedelta(seconds=6))
+                events = watcher.poll_once(now_utc=now + timedelta(seconds=31))
                 self.assertEqual(len(events), 1)
                 self.assertEqual(len(bot_b.sent), 2)
                 self.assertIn("OPEN BOOK | OPENED [ADVISOR]", bot_b.sent[1][1])
+
+                # Case C: Missing live price fails closed (does not book at stale card entry_ref)
+                bot_c = _FakeBotClient()
+                svc_c = DropBoxBotService(
+                    config=_make_cfg(root),
+                    db=db,
+                    bot_client=bot_c,
+                    core_reader=_FakeCoreReader(root / "state.sqlite"),
+                    market_provider=_FakeContextProvider(live_price=200.0),
+                    llm_client=_FakeLLM(),
+                )
+                _, card_c, _ = svc_c._grade_and_format(
+                    "/grade SOLUSDT LONG entry 200 sl 190 10x",
+                    "202",
+                    "123456",
+                    now + timedelta(minutes=1),
+                )
+                assert card_c is not None
+                svc_c._auto_book_and_notify(
+                    card=card_c,
+                    live_price=None,
+                    chat_id="123456",
+                    now=now + timedelta(minutes=1),
+                )
+                self.assertEqual(len(db.list_open_paper_positions()), 1)
+                self.assertEqual(len(bot_c.sent), 1)
+                self.assertIn("AUTO-BOOK SKIPPED | SOLUSDT", bot_c.sent[0][1])
+                self.assertIn("Live mark price unavailable", bot_c.sent[0][1])
             finally:
                 db.close()
 

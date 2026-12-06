@@ -2,7 +2,25 @@ import fs from "node:fs";
 import path from "node:path";
 import type { AdvisorPaperPosition, PyramidLeg } from "../components/advisor/types";
 
-export const PROJECT_ROOT = path.resolve(process.cwd(), "..");
+export function resolveProjectRoot(cwd: string = process.cwd()): string {
+  const normalized = path.resolve(cwd);
+  if (
+    fs.existsSync(path.join(normalized, "advisor")) &&
+    fs.existsSync(path.join(normalized, "engine"))
+  ) {
+    return normalized;
+  }
+  const parent = path.resolve(normalized, "..");
+  if (
+    fs.existsSync(path.join(parent, "advisor")) &&
+    fs.existsSync(path.join(parent, "engine"))
+  ) {
+    return parent;
+  }
+  return normalized;
+}
+
+export const PROJECT_ROOT = resolveProjectRoot();
 export const DEFAULT_DB_REL = path.join("data", "advisor.sqlite");
 export const DEFAULT_LLM_DAILY_CAP = 60;
 export const SIDE_FRICTION = 0.0006; // 0.04% taker fee + 0.02% slippage matching core
@@ -231,6 +249,38 @@ export async function fetchLiveMarkPrices(symbols: string[]): Promise<Record<str
   );
 
   return result;
+}
+
+export async function resolveLiveOrExplicitPrice(
+  symbol: string,
+  explicitRaw: unknown,
+  fetcher: (syms: string[]) => Promise<Record<string, number>> = fetchLiveMarkPrices,
+): Promise<{ ok: true; price: number } | { ok: false; status: 400 | 503; error: string }> {
+  if (explicitRaw !== undefined && explicitRaw !== null) {
+    const requested =
+      typeof explicitRaw === "number" ||
+      (typeof explicitRaw === "string" && explicitRaw.trim() !== "")
+        ? Number(explicitRaw)
+        : NaN;
+    if (!Number.isFinite(requested) || requested <= 0) {
+      return {
+        ok: false,
+        status: 400,
+        error: "Explicit price must be a finite positive number",
+      };
+    }
+    return { ok: true, price: requested };
+  }
+  const livePrices = await fetcher([symbol]);
+  const liveMark = livePrices[symbol];
+  if (typeof liveMark === "number" && Number.isFinite(liveMark) && liveMark > 0) {
+    return { ok: true, price: liveMark };
+  }
+  return {
+    ok: false,
+    status: 503,
+    error: `Live mark price unavailable for ${symbol}; retry once network recovers`,
+  };
 }
 
 export function computeUnrealizedPnl(

@@ -17,7 +17,7 @@ export interface UseAdvisorDataResult {
   nowMs: number;
   refresh: () => Promise<void>;
   approveCard: (cardId: string) => Promise<void>;
-  addLeg: (positionId: string) => Promise<void>;
+  addLeg: (positionId: string, expectedLeg?: number) => Promise<void>;
   closePosition: (positionId: string) => Promise<void>;
   addWatchChat: (chat: string) => Promise<boolean>;
   removeWatchChat: (chat: string) => Promise<void>;
@@ -93,16 +93,20 @@ export function useAdvisorData(): UseAdvisorDataResult {
   );
 
   const mutatePosition = useCallback(
-    async (positionId: string, action: "ADD_LEG" | "CLOSE") => {
+    async (positionId: string, action: "ADD_LEG" | "CLOSE", expectedLeg?: number) => {
       setBusyPositionId(positionId);
       setActionError(null);
       try {
+        const payload =
+          action === "ADD_LEG" && typeof expectedLeg === "number"
+            ? { action, expected_leg: expectedLeg }
+            : { action };
         const res = await fetch(
           `/api/advisor/positions/${encodeURIComponent(positionId)}`,
           {
             method: "PATCH",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ action }),
+            body: JSON.stringify(payload),
           },
         );
         const body = (await res.json().catch(() => ({}))) as { error?: string };
@@ -122,8 +126,8 @@ export function useAdvisorData(): UseAdvisorDataResult {
   );
 
   const addLeg = useCallback(
-    async (positionId: string) => {
-      await mutatePosition(positionId, "ADD_LEG");
+    async (positionId: string, expectedLeg?: number) => {
+      await mutatePosition(positionId, "ADD_LEG", expectedLeg);
     },
     [mutatePosition],
   );
