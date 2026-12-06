@@ -1,0 +1,51 @@
+# BTCPERP.OS Playbooks Configuration (Single Source of Truth)
+# Parsed identically by engine/strategy/playbooks.py and web/src/lib/playbooksConfig.ts
+
+playbooks:
+  - account_key: "v3.5-cta-core-h1"
+    label: "Core H1 · $10k"
+    initial_equity: 10000.0
+    enabled: true
+    is_primary: true
+    shared_advisor_pool: true
+    strategy_module: "cta_h1_profile"
+    profile_name: "v3.5-cta-core-h1"
+    color_token: "cyan"
+    universe: ["BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT", "LINKUSDT"]
+    risk_pct: 5.0
+    max_same_dir_heat_pct: 10.0
+    pyramid_weights: [0.50, 0.30, 0.20]
+    leg2_trigger_r: null
+    max_leverage: 20
+    liq_buffer_mult: null
+    daily_dd_limit_pct: -7.5
+    max_consecutive_losses: 3
+    enforce_exchange_filters: false
+    soak_kill_mtm_dd_pct: null
+    soak_kill_liq_max: null
+    fee_rt: 0.0010
+    slip_one_way: 0.00015
+
+  - account_key: "cta-s2-500"
+    label: "CTA S2 · $500"
+    initial_equity: 500.0
+    enabled: true
+    is_primary: false
+    shared_advisor_pool: false
+    strategy_module: "cta_s2"
+    profile_name: null
+    color_token: "violet"
+    universe: ["BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT", "LINKUSDT"]
+    risk_pct: 1.5
+    max_same_dir_heat_pct: 4.5
+    pyramid_weights: [0.60, 0.40]
+    leg2_trigger_r: 1.0
+    max_leverage: 8
+    liq_buffer_mult: 1.8
+    daily_dd_limit_pct: -3.0
+    max_consecutive_losses: 3
+    enforce_exchange_filters: true
+    soak_kill_mtm_dd_pct: 25.0
+    soak_kill_liq_max: 0
+    fee_rt: 0.0010
+    slip_one_way: 0.00015

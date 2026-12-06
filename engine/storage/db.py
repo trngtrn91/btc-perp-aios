@@ -60,6 +60,7 @@ CREATE TABLE IF NOT EXISTS sheets_outbox (
 
 CREATE TABLE IF NOT EXISTS paper_cycles (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_key TEXT NOT NULL DEFAULT 'v3.5-cta-core-h1',
     scanned_at_utc TEXT NOT NULL,
     strategy_version TEXT NOT NULL,
     git_sha TEXT NOT NULL,
@@ -75,6 +76,43 @@ CREATE TABLE IF NOT EXISTS paper_cycles (
     closed_count INTEGER NOT NULL DEFAULT 0,
     errors_json TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS paper_equity_snapshots (
+    account_key TEXT NOT NULL,
+    scanned_at_utc TEXT NOT NULL,
+    bar_close_ms INTEGER NOT NULL,
+    equity_usdt REAL NOT NULL,
+    mtm_equity_usdt REAL NOT NULL,
+    peak_mtm_equity REAL NOT NULL,
+    mtm_dd_pct REAL NOT NULL DEFAULT 0.0,
+    open_positions_count INTEGER NOT NULL DEFAULT 0,
+    closed_count INTEGER NOT NULL DEFAULT 0,
+    is_sample INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (account_key, scanned_at_utc)
+);
+
+CREATE INDEX IF NOT EXISTS idx_paper_equity_snapshots_key_ms
+    ON paper_equity_snapshots (account_key, bar_close_ms ASC);
+
+CREATE TABLE IF NOT EXISTS paper_bar_audits (
+    account_key TEXT NOT NULL,
+    scanned_at_utc TEXT NOT NULL,
+    bar_close_ms INTEGER NOT NULL,
+    strategy_version TEXT NOT NULL,
+    macro_regime TEXT NOT NULL,
+    cb_locked INTEGER NOT NULL DEFAULT 0,
+    cb_reason TEXT,
+    soak_status TEXT NOT NULL DEFAULT 'PASS',
+    liquidations_count INTEGER NOT NULL DEFAULT 0,
+    diagnostics_json TEXT NOT NULL DEFAULT '{}',
+    filter_skips_json TEXT NOT NULL DEFAULT '{}',
+    errors_json TEXT NOT NULL DEFAULT '[]',
+    is_sample INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (account_key, scanned_at_utc)
+);
+
+CREATE INDEX IF NOT EXISTS idx_paper_bar_audits_key_scan
+    ON paper_bar_audits (account_key, scanned_at_utc DESC);
 
 CREATE TABLE IF NOT EXISTS paper_account_state (
     account_key TEXT PRIMARY KEY,
@@ -152,6 +190,7 @@ CREATE TABLE IF NOT EXISTS paper_trades (
 CREATE TABLE IF NOT EXISTS paper_quote_telemetry (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     cycle_id INTEGER,
+    account_key TEXT NOT NULL DEFAULT 'v3.5-cta-core-h1',
     scanned_at_utc TEXT NOT NULL,
     symbol TEXT NOT NULL,
     bar_close_ms INTEGER NOT NULL,
@@ -314,6 +353,67 @@ class StateDB:
                 """
             )
 
+        cyc_cols = {
+            row["name"]
+            for row in self.conn.execute("PRAGMA table_info(paper_cycles)").fetchall()
+        }
+        if "account_key" not in cyc_cols:
+            self.conn.execute(
+                "ALTER TABLE paper_cycles ADD COLUMN account_key TEXT NOT NULL DEFAULT 'v3.5-cta-core-h1'"
+            )
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_paper_cycles_account ON paper_cycles (account_key, id DESC)"
+        )
+
+        qt_cols = {
+            row["name"]
+            for row in self.conn.execute("PRAGMA table_info(paper_quote_telemetry)").fetchall()
+        }
+        if "account_key" not in qt_cols:
+            self.conn.execute(
+                "ALTER TABLE paper_quote_telemetry ADD COLUMN account_key TEXT NOT NULL DEFAULT 'v3.5-cta-core-h1'"
+            )
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_paper_quote_telemetry_account ON paper_quote_telemetry (account_key, bar_close_ms DESC)"
+        )
+
+        snap_count = self.conn.execute("SELECT COUNT(*) FROM paper_equity_snapshots").fetchone()[0]
+        if int(snap_count or 0) == 0:
+            rows = self.conn.execute(
+                "SELECT account_key, scanned_at_utc, strategy_version, equity_usdt, open_positions_count, closed_count FROM paper_cycles ORDER BY id ASC"
+            ).fetchall()
+            peaks: dict[str, float] = {}
+            for r in rows:
+                acc_k = str(r["account_key"] or r["strategy_version"] or "v3.5-cta-core-h1")
+                eq = float(r["equity_usdt"])
+                pk = max(peaks.get(acc_k, eq), eq)
+                peaks[acc_k] = pk
+                dd = max(0.0, ((pk - eq) / pk) * 100.0) if pk > 0 else 0.0
+                try:
+                    dt = datetime.fromisoformat(str(r["scanned_at_utc"]).replace("Z", "+00:00"))
+                    ms = int(dt.timestamp() * 1000)
+                except ValueError:
+                    ms = 0
+                self.conn.execute(
+                    """
+                    INSERT OR IGNORE INTO paper_equity_snapshots (
+                        account_key, scanned_at_utc, bar_close_ms, equity_usdt, mtm_equity_usdt,
+                        peak_mtm_equity, mtm_dd_pct, open_positions_count, closed_count, is_sample
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+                    """,
+                    (
+                        acc_k,
+                        str(r["scanned_at_utc"]),
+                        ms,
+                        eq,
+                        eq,
+                        pk,
+                        round(dd, 4),
+                        int(r["open_positions_count"] or 0),
+                        int(r["closed_count"] or 0),
+                    ),
+                )
+
     def close(self) -> None:
         self.conn.close()
 
@@ -415,34 +515,41 @@ class StateDB:
         )
         self.conn.commit()
 
-    def record_paper_cycle(self, cycle: dict[str, Any]) -> int:
-        cur = self.conn.execute(
-            """
-            INSERT INTO paper_cycles (
-                scanned_at_utc, strategy_version, git_sha, working_tree_status, allow_dirty,
-                config_hash, code_hash, equity_usdt, macro_regime, cb_locked,
-                open_positions_count, new_entries_count, closed_count, errors_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                cycle["scanned_at_utc"],
-                cycle["strategy_version"],
-                cycle["git_sha"],
-                cycle["working_tree_status"],
-                1 if cycle.get("allow_dirty") else 0,
-                cycle["config_hash"],
-                cycle["code_hash"],
-                float(cycle["equity_usdt"]),
-                cycle["macro_regime"],
-                1 if cycle.get("cb_locked") else 0,
-                int(cycle.get("open_positions_count", 0)),
-                int(cycle.get("new_entries_count", 0)),
-                int(cycle.get("closed_count", 0)),
-                json.dumps(cycle.get("errors", [])),
-            ),
-        )
-        self.conn.commit()
-        return int(cur.lastrowid or 0)
+    def record_paper_cycle(self, cycle: dict[str, Any], account_key: str | None = None) -> int:
+        resolved_key = str(account_key or cycle.get("account_key") or "v3.5-cta-core-h1")
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            cur = self.conn.execute(
+                """
+                INSERT INTO paper_cycles (
+                    account_key, scanned_at_utc, strategy_version, git_sha, working_tree_status, allow_dirty,
+                    config_hash, code_hash, equity_usdt, macro_regime, cb_locked,
+                    open_positions_count, new_entries_count, closed_count, errors_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    resolved_key,
+                    cycle["scanned_at_utc"],
+                    cycle["strategy_version"],
+                    cycle["git_sha"],
+                    cycle["working_tree_status"],
+                    1 if cycle.get("allow_dirty") else 0,
+                    cycle["config_hash"],
+                    cycle["code_hash"],
+                    float(cycle["equity_usdt"]),
+                    cycle["macro_regime"],
+                    1 if cycle.get("cb_locked") else 0,
+                    int(cycle.get("open_positions_count", 0)),
+                    int(cycle.get("new_entries_count", 0)),
+                    int(cycle.get("closed_count", 0)),
+                    json.dumps(cycle.get("errors", [])),
+                ),
+            )
+            self.conn.commit()
+            return int(cur.lastrowid or 0)
+        except Exception:
+            self.conn.rollback()
+            raise
 
     def load_paper_state(self, account_key: str = "default") -> dict[str, Any] | None:
         row = self.conn.execute(
@@ -673,22 +780,28 @@ class StateDB:
                 )
 
     def record_quote_telemetry(
-        self, records: list[dict[str, Any]], cycle_id: int | None = None
+        self,
+        records: list[dict[str, Any]],
+        cycle_id: int | None = None,
+        account_key: str | None = None,
     ) -> int:
         if not records:
             return 0
-        with self.conn:
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
             for rec in records:
+                resolved_key = str(rec.get("account_key") or account_key or "v3.5-cta-core-h1")
                 self.conn.execute(
                     """
                     INSERT INTO paper_quote_telemetry (
-                        cycle_id, scanned_at_utc, symbol, bar_close_ms, event_type, direction,
+                        cycle_id, account_key, scanned_at_utc, symbol, bar_close_ms, event_type, direction,
                         close_t, best_bid, best_ask, mid_price, spread_bps,
                         implementation_shortfall_bps, strategy_version
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         cycle_id,
+                        resolved_key,
                         str(rec["scanned_at_utc"]),
                         str(rec["symbol"]),
                         int(rec["bar_close_ms"]),
@@ -707,7 +820,152 @@ class StateDB:
                         str(rec.get("strategy_version", "")),
                     ),
                 )
-        return len(records)
+            self.conn.commit()
+            return len(records)
+        except Exception:
+            self.conn.rollback()
+            raise
+
+    def record_equity_snapshot(
+        self,
+        *,
+        account_key: str,
+        scanned_at_utc: str,
+        bar_close_ms: int,
+        equity_usdt: float,
+        mtm_equity_usdt: float,
+        peak_mtm_equity: float,
+        mtm_dd_pct: float,
+        open_positions_count: int,
+        closed_count: int,
+        is_sample: bool = False,
+    ) -> None:
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            self.conn.execute(
+                """
+                INSERT INTO paper_equity_snapshots (
+                    account_key, scanned_at_utc, bar_close_ms, equity_usdt, mtm_equity_usdt,
+                    peak_mtm_equity, mtm_dd_pct, open_positions_count, closed_count, is_sample
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(account_key, scanned_at_utc) DO UPDATE SET
+                    bar_close_ms = excluded.bar_close_ms,
+                    equity_usdt = excluded.equity_usdt,
+                    mtm_equity_usdt = excluded.mtm_equity_usdt,
+                    peak_mtm_equity = excluded.peak_mtm_equity,
+                    mtm_dd_pct = excluded.mtm_dd_pct,
+                    open_positions_count = excluded.open_positions_count,
+                    closed_count = excluded.closed_count,
+                    is_sample = excluded.is_sample
+                """,
+                (
+                    account_key,
+                    scanned_at_utc,
+                    int(bar_close_ms),
+                    float(equity_usdt),
+                    float(mtm_equity_usdt),
+                    float(peak_mtm_equity),
+                    float(mtm_dd_pct),
+                    int(open_positions_count),
+                    int(closed_count),
+                    1 if is_sample else 0,
+                ),
+            )
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
+
+    def load_equity_snapshots(self, account_key: str, limit: int = 1000) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            """
+            SELECT * FROM paper_equity_snapshots
+            WHERE account_key = ?
+            ORDER BY bar_close_ms ASC, scanned_at_utc ASC
+            LIMIT ?
+            """,
+            (account_key, int(limit)),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def record_bar_audit(
+        self,
+        *,
+        account_key: str,
+        scanned_at_utc: str,
+        bar_close_ms: int,
+        strategy_version: str,
+        macro_regime: str,
+        cb_locked: bool,
+        cb_reason: str | None,
+        soak_status: str = "PASS",
+        liquidations_count: int = 0,
+        diagnostics: dict[str, Any] | None = None,
+        filter_skips: dict[str, Any] | None = None,
+        errors: list[str] | None = None,
+        is_sample: bool = False,
+    ) -> None:
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            self.conn.execute(
+                """
+                INSERT INTO paper_bar_audits (
+                    account_key, scanned_at_utc, bar_close_ms, strategy_version,
+                    macro_regime, cb_locked, cb_reason, soak_status, liquidations_count,
+                    diagnostics_json, filter_skips_json, errors_json, is_sample
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(account_key, scanned_at_utc) DO UPDATE SET
+                    bar_close_ms = excluded.bar_close_ms,
+                    strategy_version = excluded.strategy_version,
+                    macro_regime = excluded.macro_regime,
+                    cb_locked = excluded.cb_locked,
+                    cb_reason = excluded.cb_reason,
+                    soak_status = excluded.soak_status,
+                    liquidations_count = excluded.liquidations_count,
+                    diagnostics_json = excluded.diagnostics_json,
+                    filter_skips_json = excluded.filter_skips_json,
+                    errors_json = excluded.errors_json,
+                    is_sample = excluded.is_sample
+                """,
+                (
+                    account_key,
+                    scanned_at_utc,
+                    int(bar_close_ms),
+                    strategy_version,
+                    macro_regime,
+                    1 if cb_locked else 0,
+                    cb_reason,
+                    soak_status,
+                    int(liquidations_count),
+                    json.dumps(diagnostics or {}),
+                    json.dumps(filter_skips or {}),
+                    json.dumps(errors or []),
+                    1 if is_sample else 0,
+                ),
+            )
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
+
+    def load_latest_bar_audit(self, account_key: str) -> dict[str, Any] | None:
+        row = self.conn.execute(
+            """
+            SELECT * FROM paper_bar_audits
+            WHERE account_key = ?
+            ORDER BY scanned_at_utc DESC
+            LIMIT 1
+            """,
+            (account_key,),
+        ).fetchone()
+        if row is None:
+            return None
+        out = dict(row)
+        out["diagnostics"] = json.loads(out.pop("diagnostics_json", "{}") or "{}")
+        out["filter_skips"] = json.loads(out.pop("filter_skips_json", "{}") or "{}")
+        out["errors"] = json.loads(out.pop("errors_json", "[]") or "[]")
+        out["cb_locked"] = bool(out.get("cb_locked", 0))
+        return out
 
     def get_quote_telemetry(self, limit: int = 200) -> list[dict[str, Any]]:
         rows = self.conn.execute(
