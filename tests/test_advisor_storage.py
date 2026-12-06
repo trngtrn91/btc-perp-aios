@@ -457,6 +457,155 @@ class TestAdvisorStorage(unittest.TestCase):
             finally:
                 db.close()
 
+    def test_paper_positions_join_take_profit_and_handle_none(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = AdvisorDB(Path(tmp) / "advisor.sqlite")
+            try:
+                now = datetime(2026, 12, 5, 12, 0, tzinfo=timezone.utc)
+                sig_with_tp = ParsedSignal(
+                    is_trade_signal=True,
+                    raw_ticker="BTCUSDT",
+                    symbol="BTCUSDT",
+                    direction="SHORT",
+                    entry_low=52600.0,
+                    entry_high=52700.0,
+                    stop_loss=55000.0,
+                    take_profit=49380.0,
+                    leverage=10.0,
+                    confidence=0.9,
+                )
+                sig_id_tp, _ = db.record_signal(
+                    source_type="DROPBOX",
+                    source_chat_id="1",
+                    source_message_id="tp-msg-1",
+                    raw_text="BTC SHORT TP 49380",
+                    parsed_signal=sig_with_tp,
+                    grade="PASS",
+                    reject_reasons=[],
+                    market_snapshot={"mark_price": 52650.0},
+                    created_at_utc=now,
+                    expires_at_utc=now + timedelta(hours=24),
+                )
+                legs = (
+                    PyramidLeg(1, 50, 52650.0, 0.01, 526.5, 52.65),
+                    PyramidLeg(2, 30, 51500.0, 0.006, 309.0, 30.9),
+                    PyramidLeg(3, 20, 50500.0, 0.004, 202.0, 20.2),
+                )
+                card_tp = ManualExecutionCard(
+                    card_id="card-tp-1",
+                    symbol="BTCUSDT",
+                    tier="CORE",
+                    direction="SHORT",
+                    entry_low=52600.0,
+                    entry_high=52700.0,
+                    entry_ref=52650.0,
+                    initial_stop=55000.0,
+                    sl_distance_pct=4.46,
+                    atr14_pct=1.5,
+                    suggested_leverage=10.0,
+                    est_liq_price=57500.0,
+                    equity_snapshot_usdt=10000.0,
+                    risk_pct_applied=1.0,
+                    macro_size_mult=1.0,
+                    funding_size_mult=1.0,
+                    risk_usdt=100.0,
+                    full_notional_usdt=1037.5,
+                    full_qty=0.02,
+                    leg1_notional_usdt=526.5,
+                    leg1_qty=0.01,
+                    leg1_margin_usdt=52.65,
+                    pyramid_legs=legs,
+                    warnings=(),
+                    gate_summary="PASS",
+                    source_label="Drop-Box",
+                    signal_tp_ref=49380.0,
+                    created_at_utc=now,
+                    expires_at_utc=now + timedelta(hours=24),
+                )
+                db.record_manual_card(card_tp, sig_id_tp, "CARD")
+
+                opened = db.approve_card_to_paper("card-tp-1", fill_price=52650.0, opened_at_utc=now)
+                self.assertAlmostEqual(opened["take_profit"], 49380.0)
+                listed_open = db.list_open_paper_positions()
+                self.assertEqual(len(listed_open), 1)
+                self.assertAlmostEqual(listed_open[0]["take_profit"], 49380.0)
+
+                added = db.add_pyramid_leg(opened["position_id"], fill_price=51500.0)
+                self.assertAlmostEqual(added["take_profit"], 49380.0)
+
+                closed = db.close_paper_position(
+                    opened["position_id"],
+                    exit_price=49400.0,
+                    closed_at_utc=now + timedelta(hours=4),
+                )
+                self.assertAlmostEqual(closed["take_profit"], 49380.0)
+                listed_closed = db.list_closed_paper_positions()
+                self.assertEqual(len(listed_closed), 1)
+                self.assertAlmostEqual(listed_closed[0]["take_profit"], 49380.0)
+
+                # Signal without take_profit & malformed parsed_json fallback -> None
+                sig_no_tp = ParsedSignal(
+                    is_trade_signal=True,
+                    raw_ticker="ETHUSDT",
+                    symbol="ETHUSDT",
+                    direction="LONG",
+                    entry_low=2000.0,
+                    entry_high=2000.0,
+                    stop_loss=1900.0,
+                    take_profit=None,
+                    leverage=10.0,
+                    confidence=0.9,
+                )
+                sig_id_no_tp, _ = db.record_signal(
+                    source_type="DROPBOX",
+                    source_chat_id="1",
+                    source_message_id="tp-msg-2",
+                    raw_text="ETH LONG",
+                    parsed_signal=sig_no_tp,
+                    grade="PASS",
+                    reject_reasons=[],
+                    market_snapshot={"mark_price": 2000.0},
+                    created_at_utc=now,
+                    expires_at_utc=now + timedelta(hours=24),
+                )
+                card_no_tp = ManualExecutionCard(
+                    card_id="card-tp-2",
+                    symbol="ETHUSDT",
+                    tier="CORE",
+                    direction="LONG",
+                    entry_low=2000.0,
+                    entry_high=2000.0,
+                    entry_ref=2000.0,
+                    initial_stop=1900.0,
+                    sl_distance_pct=5.0,
+                    atr14_pct=1.6,
+                    suggested_leverage=10.0,
+                    est_liq_price=1820.0,
+                    equity_snapshot_usdt=10000.0,
+                    risk_pct_applied=1.0,
+                    macro_size_mult=1.0,
+                    funding_size_mult=1.0,
+                    risk_usdt=100.0,
+                    full_notional_usdt=1000.0,
+                    full_qty=0.5,
+                    leg1_notional_usdt=500.0,
+                    leg1_qty=0.25,
+                    leg1_margin_usdt=50.0,
+                    pyramid_legs=legs,
+                    warnings=(),
+                    gate_summary="PASS",
+                    source_label="Drop-Box",
+                    signal_tp_ref=None,
+                    created_at_utc=now,
+                    expires_at_utc=now + timedelta(hours=24),
+                )
+                db.record_manual_card(card_no_tp, sig_id_no_tp, "CARD")
+                pos_no_tp = db.approve_card_to_paper("card-tp-2", fill_price=2000.0, opened_at_utc=now)
+                self.assertIsNone(pos_no_tp["take_profit"])
+                self.assertIsNone(AdvisorDB._extract_take_profit("{broken json"))
+            finally:
+                db.close()
+
 
 if __name__ == "__main__":
     unittest.main()

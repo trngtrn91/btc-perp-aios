@@ -12,6 +12,7 @@ import {
   DEFAULT_LLM_DAILY_CAP,
   fetchLiveMarkPrices,
   isFutureIso,
+  listPaperPositions,
   mapPaperPositionRow,
   openAdvisorDbReadOnly,
   parseJsonStringArray,
@@ -210,22 +211,8 @@ export async function GET() {
     let totalRealizedPnl = 0;
 
     if (tableExists(db, "advisor_paper_positions")) {
-      openPaperRows = db
-        .prepare(
-          `SELECT * FROM advisor_paper_positions
-           WHERE status = 'OPEN'
-           ORDER BY opened_at_utc DESC`,
-        )
-        .all();
-
-      closedPaperRows = db
-        .prepare(
-          `SELECT * FROM advisor_paper_positions
-           WHERE status != 'OPEN'
-           ORDER BY closed_at_utc DESC
-           LIMIT 20`,
-        )
-        .all();
+      openPaperRows = listPaperPositions(db, { status: "OPEN" });
+      closedPaperRows = listPaperPositions(db, { status: "CLOSED", limit: 20 });
 
       approvedCardIds = db
         .prepare(`SELECT DISTINCT card_id FROM advisor_paper_positions`)

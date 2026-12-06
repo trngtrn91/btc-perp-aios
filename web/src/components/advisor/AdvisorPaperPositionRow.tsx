@@ -124,6 +124,18 @@ export function AdvisorPaperPositionRow({
           </strong>
         </span>
         <span>
+          TP{" "}
+          {typeof pos.take_profit === "number" &&
+          Number.isFinite(pos.take_profit) &&
+          pos.take_profit > 0 ? (
+            <strong className="tabular-nums text-emerald-700">
+              {formatPrice(pos.take_profit)}
+            </strong>
+          ) : (
+            <strong className="tabular-nums text-[#5c6370]">TRAIL</strong>
+          )}
+        </span>
+        <span>
           LIQ{" "}
           <strong className="tabular-nums text-amber-700">
             {formatPrice(pos.est_liq_price)}

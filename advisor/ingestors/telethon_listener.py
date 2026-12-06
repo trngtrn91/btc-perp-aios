@@ -133,16 +133,51 @@ class TelethonSignalProcessor:
         }
 
 
+def extract_chat_usernames(chat: Any) -> list[str]:
+    """Collect primary and collectible usernames from a Telethon chat/entity object."""
+    if chat is None:
+        return []
+    seen_lower: set[str] = set()
+    usernames: list[str] = []
+
+    def _push(raw: Any) -> None:
+        cleaned = str(raw or "").strip().lstrip("@")
+        if not cleaned:
+            return
+        lower = cleaned.lower()
+        if lower not in seen_lower:
+            seen_lower.add(lower)
+            usernames.append(cleaned)
+
+    _push(getattr(chat, "username", None))
+    extra = getattr(chat, "usernames", None)
+    if isinstance(extra, (list, tuple)):
+        for item in extra:
+            if isinstance(item, str):
+                _push(item)
+            elif getattr(item, "active", True):
+                _push(getattr(item, "username", None))
+    return usernames
+
+
 def is_watched_chat(
     chat_id: str | int,
-    username: str | None,
+    username: str | Sequence[str] | None,
     watch_chats: Sequence[str],
 ) -> bool:
-    """Return True if chat_id or username matches any configured watch target."""
+    """Return True if chat_id or any username matches any configured watch target."""
     if not watch_chats:
         return False
     cid_str = str(chat_id).strip()
-    uname_norm = str(username or "").strip().lstrip("@").lower()
+    if isinstance(username, str) or username is None:
+        raw_names: Sequence[str | None] = (username,)
+    else:
+        raw_names = username
+    uname_norms = {
+        str(u or "").strip().lstrip("@").lower()
+        for u in raw_names
+        if str(u or "").strip().lstrip("@")
+    }
     for target in watch_chats:
         cleaned = str(target).strip()
         if not cleaned:
@@ -150,9 +185,35 @@ def is_watched_chat(
         if re.fullmatch(r"-?\d+", cleaned):
             if cid_str == cleaned:
                 return True
-        elif uname_norm and uname_norm == cleaned.lstrip("@").lower():
-            return True
+        else:
+            target_norm = cleaned.lstrip("@").lower()
+            if target_norm and target_norm in uname_norms:
+                return True
     return False
+
+
+def find_unmatched_watch_chats(
+    dialogs: Sequence[Any],
+    watch_chats: Sequence[str],
+) -> list[str]:
+    """Return configured watch targets not present in the fetched joined dialogs."""
+    missing: list[str] = []
+    for target in watch_chats:
+        cleaned = str(target).strip()
+        if not cleaned:
+            continue
+        matched = False
+        for dialog in dialogs:
+            entity = getattr(dialog, "entity", None) or dialog
+            did = getattr(dialog, "id", None)
+            if did is None:
+                did = getattr(entity, "id", "")
+            if is_watched_chat(did, extract_chat_usernames(entity), (cleaned,)):
+                matched = True
+                break
+        if not matched:
+            missing.append(cleaned)
+    return missing
 
 
 async def run_telethon_listener(config: AdvisorConfig, processor: TelethonSignalProcessor) -> None:
@@ -191,12 +252,17 @@ async def run_telethon_listener(config: AdvisorConfig, processor: TelethonSignal
         watch_chats = await _current_watch_chats()
         if not watch_chats:
             return
-        chat = await event.get_chat()
-        chat_username = getattr(chat, "username", None)
+        try:
+            chat = await event.get_chat()
+        except Exception:
+            chat = None
+        chat_usernames = extract_chat_usernames(chat)
         cid = str(getattr(event, "chat_id", ""))
-        if not is_watched_chat(cid, chat_username, watch_chats):
+        if not is_watched_chat(cid, chat_usernames, watch_chats):
             return
-        chat_title = str(getattr(chat, "title", None) or chat_username or "")
+        chat_title = str(
+            getattr(chat, "title", None) or (chat_usernames[0] if chat_usernames else "") or ""
+        )
         await asyncio.to_thread(
             processor.process_message,
             chat_id=cid,
@@ -207,6 +273,25 @@ async def run_telethon_listener(config: AdvisorConfig, processor: TelethonSignal
 
     await client.start()
     try:
+        initial_watch = await _current_watch_chats()
+        print(
+            f"[advisor.listen] Connected (read-only). Watching: "
+            f"{', '.join(initial_watch) if initial_watch else 'NONE'}",
+            flush=True,
+        )
+        dialogs: Sequence[Any] | None = None
+        try:
+            dialogs = await client.get_dialogs()
+        except Exception as exc:
+            print(f"[advisor.listen] Dialog cache warmup skipped: {exc}", flush=True)
+        if dialogs is not None and initial_watch:
+            missing = find_unmatched_watch_chats(dialogs, initial_watch)
+            if missing:
+                print(
+                    f"[advisor.listen] WARNING: Not found in joined Telegram chats "
+                    f"({', '.join(missing)}) — join them in Telegram so updates arrive",
+                    flush=True,
+                )
         await client.run_until_disconnected()
     finally:
         await client.disconnect()

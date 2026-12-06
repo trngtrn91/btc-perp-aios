@@ -1,0 +1,39 @@
+{
+  "feature": "openbook-tp-and-telethon-fix",
+  "spec": "docs/specs/openbook-tp-and-telethon-fix.md",
+  "worktree": "../btc-perp-aios-openbook-tp",
+  "branch": "feat/openbook-tp-and-telethon-fix",
+  "slices": [
+    {
+      "id": "slice-1-telethon-hardening",
+      "title": "Harden Telethon listener with collectible usernames and read-only dialog warmup",
+      "allowed_files": [
+        "advisor/ingestors/telethon_listener.py",
+        "tests/test_advisor_telethon_listener.py"
+      ],
+      "verify_cmd": "python -m unittest discover -s tests -p \"test_advisor_*.py\" -v"
+    },
+    {
+      "id": "slice-2-backend-openbook-tp",
+      "title": "Expose signal take_profit in Advisor storage and Open Book watcher alerts",
+      "allowed_files": [
+        "advisor/storage.py",
+        "advisor/open_book_watcher.py",
+        "tests/test_advisor_storage.py",
+        "tests/test_advisor_open_book_watcher.py"
+      ],
+      "verify_cmd": "python -m unittest discover -s tests -p \"test_*.py\" -v"
+    },
+    {
+      "id": "slice-3-web-openbook-tp",
+      "title": "Expose and render take_profit in /api/advisor and AdvisorPaperPositionRow",
+      "allowed_files": [
+        "web/src/components/advisor/types.ts",
+        "web/src/lib/advisorDb.ts",
+        "web/src/app/api/advisor/route.ts",
+        "web/src/components/advisor/AdvisorPaperPositionRow.tsx"
+      ],
+      "verify_cmd": "cd web && npx.cmd tsc --noEmit --noUnusedLocals --noUnusedParameters"
+    }
+  ]
+}

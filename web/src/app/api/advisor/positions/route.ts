@@ -8,6 +8,7 @@ import {
   mapPaperPositionRow,
   openAdvisorDbReadWrite,
   resolveDbPath,
+  selectPaperPositionById,
   validateLocalMutationRequest,
   type NodeSqliteDatabase,
 } from "@/lib/advisorDb";
@@ -170,9 +171,7 @@ export async function POST(request: Request) {
       throw txErr;
     }
 
-    const created = db
-      .prepare(`SELECT * FROM advisor_paper_positions WHERE position_id = ? LIMIT 1`)
-      .get(positionId);
+    const created = selectPaperPositionById(db, positionId);
 
     return NextResponse.json(
       {

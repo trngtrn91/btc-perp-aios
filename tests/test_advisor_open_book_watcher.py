@@ -10,7 +10,11 @@ from unittest.mock import patch
 from engine.storage.db import StateDB
 
 from advisor.models import ManualExecutionCard, ParsedSignal, PyramidLeg
-from advisor.open_book_watcher import OpenBookWatcher
+from advisor.open_book_watcher import (
+    OpenBookWatcher,
+    format_open_book_leg_added,
+    format_open_book_opened,
+)
 from advisor.storage import AdvisorDB, OPEN_BOOK_WATCHER_KV_KEY, ReadOnlyCoreReader
 
 
@@ -37,6 +41,7 @@ def _seed_advisor_card(
     direction: str = "LONG",
     entry_ref: float = 200.0,
     initial_stop: float = 190.0,
+    take_profit: float | None = None,
     leverage: float = 10.0,
     msg_id: str = "m-1",
 ) -> datetime:
@@ -49,6 +54,7 @@ def _seed_advisor_card(
         entry_low=entry_ref,
         entry_high=entry_ref,
         stop_loss=initial_stop,
+        take_profit=take_profit,
         leverage=leverage,
         confidence=0.9,
     )
@@ -207,11 +213,15 @@ class TestAdvisorOpenBookWatcher(unittest.TestCase):
 
             db = AdvisorDB(root / "advisor.sqlite")
             try:
-                _seed_advisor_card(db, card_id="card-sol-1", msg_id="m-base")
-                p_old = db.approve_card_to_paper("card-sol-1")
-                _seed_advisor_card(db, card_id="card-sol-2", symbol="ETHUSDT", msg_id="m-base-2")
-                p_closed = db.approve_card_to_paper("card-sol-2")
-                db.close_paper_position(p_closed["position_id"], exit_price=210.0)
+                ts1 = _seed_advisor_card(db, card_id="card-sol-1", msg_id="m-base")
+                p_old = db.approve_card_to_paper("card-sol-1", opened_at_utc=ts1)
+                ts2 = _seed_advisor_card(db, card_id="card-sol-2", symbol="ETHUSDT", msg_id="m-base-2")
+                p_closed = db.approve_card_to_paper("card-sol-2", opened_at_utc=ts2)
+                db.close_paper_position(
+                    p_closed["position_id"],
+                    exit_price=210.0,
+                    closed_at_utc=ts2 + timedelta(hours=1),
+                )
 
                 bot = _FakeNotifier()
                 watcher = OpenBookWatcher(
@@ -518,6 +528,88 @@ class TestAdvisorOpenBookWatcher(unittest.TestCase):
                 self.assertEqual(len(events), 1)
                 self.assertIn("OPEN BOOK | OPENED [CORE/CTA]", bot.sent[0][1])
                 self.assertIn("BTCUSDT SHORT", bot.sent[0][1])
+            finally:
+                db.close()
+
+    def test_advisor_open_book_alerts_include_tp_when_present(self) -> None:
+        adv_pos = {
+            "symbol": "BTCUSDT",
+            "direction": "SHORT",
+            "leverage": 10.0,
+            "legs_filled": 1,
+            "entry_price": 52690.30,
+            "trail_stop": 59241.18,
+            "take_profit": 49380.0,
+            "notional_usdt": 1000.0,
+            "margin_allocated_usdt": 100.0,
+            "risk_usdt": 100.0,
+            "card_id": "card-tp-1",
+        }
+        opened_msg = format_open_book_opened("ADVISOR", adv_pos)
+        self.assertIn("TP: $49,380.00", opened_msg)
+        leg_msg = format_open_book_leg_added("ADVISOR", {**adv_pos, "legs_filled": 2})
+        self.assertIn("TP: $49,380.00", leg_msg)
+
+        adv_no_tp = {**adv_pos, "take_profit": None}
+        self.assertNotIn("TP:", format_open_book_opened("ADVISOR", adv_no_tp))
+        self.assertNotIn("TP:", format_open_book_leg_added("ADVISOR", adv_no_tp))
+
+        core_msg = format_open_book_opened(
+            "CORE",
+            {
+                "symbol": "BTCUSDT",
+                "sleeve": "CTA",
+                "direction": "SHORT",
+                "leverage": 5.0,
+                "legs_filled": 1,
+                "entry": 52000.0,
+                "trail_stop": 55000.0,
+                "take_profit": 49000.0,
+                "notional": 1000.0,
+                "margin_allocated_usdt": 200.0,
+                "risk_usdt": 100.0,
+            },
+        )
+        self.assertNotIn("TP:", core_msg)
+
+    def test_poll_once_advisor_alerts_preserve_take_profit_from_signal(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = AdvisorDB(root / "advisor.sqlite")
+            try:
+                bot = _FakeNotifier()
+                watcher = OpenBookWatcher(
+                    db=db,
+                    core_reader=ReadOnlyCoreReader(root / "state.sqlite"),
+                    bot_client=bot,
+                    allowed_user_id="123456",
+                )
+                watcher.poll_once()
+
+                t0 = _seed_advisor_card(
+                    db,
+                    card_id="card-tp-e2e",
+                    symbol="BTCUSDT",
+                    direction="SHORT",
+                    entry_ref=52690.30,
+                    initial_stop=59241.18,
+                    take_profit=49380.0,
+                    msg_id="m-tp-e2e",
+                )
+                pos = db.approve_card_to_paper(
+                    "card-tp-e2e",
+                    fill_price=52690.30,
+                    opened_at_utc=t0,
+                )
+                ev_open = watcher.poll_once(now_utc=t0 + timedelta(seconds=10))
+                self.assertEqual(len(ev_open), 1)
+                self.assertIn("TP: $49,380.00", bot.sent[-1][1])
+
+                db.add_pyramid_leg(pos["position_id"], fill_price=51500.0)
+                ev_leg = watcher.poll_once(now_utc=t0 + timedelta(seconds=20))
+                self.assertEqual(len(ev_leg), 1)
+                self.assertIn("LEG 2/3 ADDED [ADVISOR]", bot.sent[-1][1])
+                self.assertIn("TP: $49,380.00", bot.sent[-1][1])
             finally:
                 db.close()
 

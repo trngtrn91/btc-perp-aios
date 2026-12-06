@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 import sqlite3
 import threading
@@ -548,104 +549,6 @@ class AdvisorDB:
                 self.conn.rollback()
                 raise
 
-    @staticmethod
-    def _normalize_watch_chat(raw_chat: str) -> str:
-        cleaned = str(raw_chat or "").strip()
-        if (
-            not cleaned
-            or len(cleaned) > 128
-            or any(ord(ch) < 32 or ch.isspace() for ch in cleaned)
-        ):
-            raise ValueError(
-                "Enter a numeric Telegram chat ID (e.g. -1001234567890) or valid @username (5-32 chars)"
-            )
-        if re.fullmatch(r"-?\d{4,20}", cleaned):
-            return cleaned
-        tme_match = re.fullmatch(
-            r"(?:https?://)?(?:www\.)?(?:t\.me|telegram\.me)/([^/?#]+)/?",
-            cleaned,
-            re.IGNORECASE,
-        )
-        if tme_match:
-            slug = tme_match.group(1)
-            if slug.startswith("+") or slug.lower() in {"joinchat", "c"}:
-                raise ValueError(
-                    "Private Telegram links cannot be watched by URL — enter the numeric chat ID (e.g. -1001234567890) instead"
-                )
-            if re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{4,31}", slug):
-                return f"@{slug}"
-            raise ValueError(
-                "Enter a numeric Telegram chat ID (e.g. -1001234567890) or valid @username (5-32 chars)"
-            )
-        user_match = re.fullmatch(r"@([A-Za-z][A-Za-z0-9_]{4,31})", cleaned)
-        if user_match:
-            return f"@{user_match.group(1)}"
-        raise ValueError(
-            "Enter a numeric Telegram chat ID (e.g. -1001234567890) or valid @username (5-32 chars)"
-        )
-
-    @staticmethod
-    def _watch_chat_key(item: str) -> str:
-        if re.fullmatch(r"-?\d+", item):
-            return item
-        return item.lstrip("@").lower()
-
-    def get_watch_chats(self, fallback: Sequence[str] = ()) -> list[str]:
-        stored = self.get_kv(TELETHON_WATCH_CHATS_KV_KEY)
-        if isinstance(stored, list):
-            return [str(x).strip() for x in stored if str(x).strip()]
-        return [str(x).strip() for x in fallback if str(x).strip()]
-
-    def add_watch_chat(
-        self,
-        raw_chat: str,
-        *,
-        fallback: Sequence[str] = (),
-        now_utc: datetime | None = None,
-    ) -> list[str]:
-        cleaned = self._normalize_watch_chat(raw_chat)
-        target_key = self._watch_chat_key(cleaned)
-
-        def _mut(current: Any) -> list[str]:
-            base = (
-                [str(x).strip() for x in current if str(x).strip()]
-                if isinstance(current, list)
-                else [str(x).strip() for x in fallback if str(x).strip()]
-            )
-            if any(self._watch_chat_key(item) == target_key for item in base):
-                return base
-            return [*base, cleaned]
-
-        return list(self.update_kv_atomic(TELETHON_WATCH_CHATS_KV_KEY, _mut, now_utc=now_utc))
-
-    def remove_watch_chat(
-        self,
-        raw_chat: str,
-        *,
-        fallback: Sequence[str] = (),
-        now_utc: datetime | None = None,
-    ) -> list[str]:
-        raw_str = str(raw_chat or "").strip()
-        if not raw_str or any(ord(ch) < 32 or ch.isspace() for ch in raw_str):
-            raise ValueError(
-                "Enter a numeric Telegram chat ID (e.g. -1001234567890) or valid @username (5-32 chars)"
-            )
-        try:
-            cleaned = self._normalize_watch_chat(raw_str)
-        except ValueError:
-            cleaned = raw_str
-        target_key = self._watch_chat_key(cleaned)
-
-        def _mut(current: Any) -> list[str]:
-            base = (
-                [str(x).strip() for x in current if str(x).strip()]
-                if isinstance(current, list)
-                else [str(x).strip() for x in fallback if str(x).strip()]
-            )
-            return [item for item in base if self._watch_chat_key(item) != target_key]
-
-        return list(self.update_kv_atomic(TELETHON_WATCH_CHATS_KV_KEY, _mut, now_utc=now_utc))
-
     def record_notified_advisor_open(
         self,
         position: Mapping[str, Any],
@@ -685,6 +588,9 @@ class AdvisorDB:
                         position.get("margin_allocated_usdt", 0.0) or 0.0
                     ),
                     "risk_usdt": float(position.get("risk_usdt", 0.0) or 0.0),
+                    "take_profit": AdvisorDB._extract_take_profit(
+                        {"take_profit": position.get("take_profit")}
+                    ),
                 }
                 state["advisor_open"] = advisor_open
                 self.conn.execute(
@@ -727,7 +633,41 @@ class AdvisorDB:
             return True
 
     @staticmethod
+    def _extract_take_profit(parsed_json: Any) -> float | None:
+        if not parsed_json:
+            return None
+        try:
+            data = json.loads(parsed_json) if isinstance(parsed_json, str) else parsed_json
+            if not isinstance(data, Mapping):
+                return None
+            raw_tp = data.get("take_profit")
+            if raw_tp is None or isinstance(raw_tp, bool):
+                return None
+            val = float(raw_tp)
+            return val if math.isfinite(val) and val > 0.0 else None
+        except Exception:
+            return None
+
+    _PAPER_POSITION_SELECT = (
+        "SELECT p.*, s.parsed_json AS signal_parsed_json "
+        "FROM advisor_paper_positions p "
+        "LEFT JOIN advisor_signals s ON s.id = p.signal_id"
+    )
+
+    def _select_paper_position_by_id(self, position_id: str) -> sqlite3.Row | None:
+        return self.conn.execute(
+            f"{self._PAPER_POSITION_SELECT} WHERE p.position_id = ?",
+            (position_id,),
+        ).fetchone()
+
+    @staticmethod
     def _row_to_paper_position(row: sqlite3.Row) -> dict[str, Any]:
+        cols = row.keys()
+        take_profit = (
+            AdvisorDB._extract_take_profit(row["signal_parsed_json"])
+            if "signal_parsed_json" in cols
+            else None
+        )
         return {
             "position_id": str(row["position_id"]),
             "card_id": str(row["card_id"]),
@@ -756,6 +696,7 @@ class AdvisorDB:
             "realized_r_multiple": (
                 float(row["realized_r_multiple"]) if row["realized_r_multiple"] is not None else None
             ),
+            "take_profit": take_profit,
         }
 
     def approve_card_to_paper(
@@ -855,10 +796,7 @@ class AdvisorDB:
                 except sqlite3.IntegrityError as exc:
                     raise ValueError(f"Duplicate open position or card: {exc}") from exc
 
-                created = self.conn.execute(
-                    "SELECT * FROM advisor_paper_positions WHERE position_id = ?",
-                    (position_id,),
-                ).fetchone()
+                created = self._select_paper_position_by_id(position_id)
                 assert created is not None
                 result = self._row_to_paper_position(created)
                 self.conn.commit()
@@ -968,23 +906,14 @@ class AdvisorDB:
     def list_open_paper_positions(self) -> list[dict[str, Any]]:
         with self._lock:
             rows = self.conn.execute(
-                """
-                SELECT * FROM advisor_paper_positions
-                WHERE status = 'OPEN'
-                ORDER BY opened_at_utc DESC
-                """
+                f"{self._PAPER_POSITION_SELECT} WHERE p.status = 'OPEN' ORDER BY p.opened_at_utc DESC"
             ).fetchall()
             return [self._row_to_paper_position(row) for row in rows]
 
     def list_closed_paper_positions(self, limit: int = 20) -> list[dict[str, Any]]:
         with self._lock:
             rows = self.conn.execute(
-                """
-                SELECT * FROM advisor_paper_positions
-                WHERE status != 'OPEN'
-                ORDER BY closed_at_utc DESC
-                LIMIT ?
-                """,
+                f"{self._PAPER_POSITION_SELECT} WHERE p.status != 'OPEN' ORDER BY p.closed_at_utc DESC LIMIT ?",
                 (int(limit),),
             ).fetchall()
             return [self._row_to_paper_position(row) for row in rows]
@@ -1058,10 +987,7 @@ class AdvisorDB:
                     position_id,
                 ),
             )
-            updated = self.conn.execute(
-                "SELECT * FROM advisor_paper_positions WHERE position_id = ?",
-                (position_id,),
-            ).fetchone()
+            updated = self._select_paper_position_by_id(position_id)
             assert updated is not None
             return self._row_to_paper_position(updated)
 
@@ -1123,10 +1049,7 @@ class AdvisorDB:
                     position_id,
                 ),
             )
-            updated = self.conn.execute(
-                "SELECT * FROM advisor_paper_positions WHERE position_id = ?",
-                (position_id,),
-            ).fetchone()
+            updated = self._select_paper_position_by_id(position_id)
             assert updated is not None
             return self._row_to_paper_position(updated)
 
