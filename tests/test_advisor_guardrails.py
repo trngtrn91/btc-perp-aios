@@ -23,7 +23,7 @@ V35_CORE_FILES = (
     "engine/features/causal_smc.py",
     "engine/features/strategies.py",
 )
-V35_CORE_FROZEN_HASH = "9e1cf19963aac63d8b8f5982553c1b6a3093e217afd6c161a57c1db141d37bed"
+V35_CORE_FROZEN_HASH = "6fb049ec0ac94a8a847d1d19a0736649128520093970ca612c3dea5d1479328b"
 
 FORBIDDEN_EXECUTION_MODULES = (
     "ccxt",
@@ -51,7 +51,7 @@ class TestAdvisorGuardrails(unittest.TestCase):
         h = hashlib.sha256()
         for rel in sorted(V35_CORE_FILES):
             h.update((rel + "\n").encode("utf-8"))
-            h.update((REPO_ROOT / rel).read_bytes())
+            h.update((REPO_ROOT / rel).read_bytes().replace(b"\r\n", b"\n"))
         self.assertEqual(h.hexdigest(), V35_CORE_FROZEN_HASH)
 
     def test_advisor_ast_has_no_execution_or_core_write_imports(self) -> None:
