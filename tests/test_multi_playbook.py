@@ -215,5 +215,261 @@ playbooks:
                 db.close()
 
 
+class TestS2PlaybookEngineAndSingleFetchRunner(unittest.TestCase):
+    @staticmethod
+    def _make_trend_candles(
+        *,
+        start_price: float = 100.0,
+        n_bars: int = 190,
+        breakout: bool = True,
+        end_ms: int = 1_796_515_200_000,
+    ):
+        from engine.models import Candle
+
+        step_ms = 4 * 3600 * 1000
+        start_ms = end_ms - (n_bars - 1) * step_ms
+        perp = []
+        spot = []
+        px = start_price
+        for i in range(n_bars):
+            open_ms = start_ms + i * step_ms - step_ms
+            close_ms = start_ms + i * step_ms
+            if i < 160:
+                px = start_price * (1.0 + 0.0012 * i)
+                o = px * 0.998
+                h = px * 1.004
+                l = px * 0.994
+                vol = 1000.0
+                cvd_buy = 550.0
+            elif breakout and i >= n_bars - 1:
+                o = px
+                px = px * 1.045
+                h = px * 1.005
+                l = o * 0.998
+                vol = 2600.0
+                cvd_buy = 2100.0
+            else:
+                px = px * 1.0005
+                o = px * 0.999
+                h = px * 1.002
+                l = px * 0.997
+                vol = 1000.0
+                cvd_buy = 560.0
+            perp.append(
+                Candle(
+                    open_time_ms=open_ms,
+                    close_time_ms=close_ms,
+                    open=round(o, 4),
+                    high=round(h, 4),
+                    low=round(l, 4),
+                    close=round(px, 4),
+                    volume=vol,
+                    taker_buy_volume=cvd_buy,
+                )
+            )
+            spot.append(
+                Candle(
+                    open_time_ms=open_ms,
+                    close_time_ms=close_ms,
+                    open=round(o, 4),
+                    high=round(h, 4),
+                    low=round(l, 4),
+                    close=round(px, 4),
+                    volume=vol * 0.8,
+                    taker_buy_volume=cvd_buy * 0.8,
+                )
+            )
+        return perp, spot
+
+    def test_btc_stepsize_and_min_notional_floors_without_rounding_risk_up(self) -> None:
+        from engine.strategy.s2_playbook import compute_s2_leverage, floor_qty_to_exchange_filters
+
+        # Exact Decimal stepSize flooring: never round up
+        flt_btc = {"stepSize": "0.001", "minQty": "0.001", "minNotional": 50.0}
+        qty, reason = floor_qty_to_exchange_filters(0.0019, 95000.0, flt_btc)
+        self.assertIsNone(reason)
+        self.assertEqual(qty, 0.001)  # floored to stepSize, NOT 0.002
+
+        # Below min_notional ($50 for BTC) -> skip cleanly
+        qty_low, reason_low = floor_qty_to_exchange_filters(0.0005, 95000.0, flt_btc)
+        self.assertEqual(qty_low, 0.0)
+        self.assertEqual(reason_low, "BELOW_MIN_QTY")
+
+        qty_min_not, reason_not = floor_qty_to_exchange_filters(0.001, 45000.0, flt_btc)
+        self.assertEqual(qty_min_not, 0.0)
+        self.assertEqual(reason_not, "BELOW_MIN_NOTIONAL")
+
+        # Leverage cap = 8x, liq_buffer_mult = 1.8
+        lev, liq_pct = compute_s2_leverage(sl_dist=2000.0, entry=100000.0, max_leverage=8, liq_buffer_mult=1.8)
+        self.assertEqual(lev, 8.0)
+        self.assertGreater(liq_pct, 10.0)
+        lev_wide, _ = compute_s2_leverage(sl_dist=10000.0, entry=100000.0, max_leverage=8, liq_buffer_mult=1.8)
+        self.assertEqual(lev_wide, 5.0)  # floor(1 / (1.8 * 0.10)) = 5
+
+    def test_stale_bar_and_adverse_quote_drift_fail_closed(self) -> None:
+        from datetime import datetime, timezone
+        from engine.execution.circuit_breaker import CircuitBreaker
+        from engine.models import FundingPoint
+        from engine.reporting.sheets_reporter import SheetsReporter
+        from engine.strategy.playbooks import load_enabled_playbooks
+        from engine.strategy.s2_playbook import process_s2_bar_cycle
+
+        pb = [p for p in load_enabled_playbooks() if p.account_key == "cta-s2-500"][0]
+        bar_close_ms = 1_796_515_200_000
+        perp, spot = self._make_trend_candles(end_ms=bar_close_ms)
+        funding = [FundingPoint(funding_time_ms=perp[i].close_time_ms, funding_rate=0.0001) for i in range(0, len(perp), 2)]
+        datasets = {
+            "BTCUSDT": {"perp": perp, "spot": spot, "spot_map": {c.open_time_ms: c for c in spot}, "funding": funding}
+        }
+        filters = {"BTCUSDT": {"stepSize": "0.001", "minQty": "0.001", "minNotional": 50.0}}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = StateDB(Path(tmp) / "s2.sqlite")
+            try:
+                cb = CircuitBreaker(db, daily_dd_limit_pct=3.0, max_consecutive_losses=3, account_key=pb.account_key)
+                reporter = SheetsReporter(db)
+
+                # 1. Stale bar (> 900s lag) must block entries
+                state1 = {
+                    "strategy_version": pb.account_key,
+                    "mode": "PAPER",
+                    "initial_equity_usdt": 500.0,
+                    "equity_usdt": 500.0,
+                    "peak_mtm_equity": 500.0,
+                    "mtm_dd_pct": 0.0,
+                    "open_positions": {},
+                    "week_counts": {},
+                    "closed_count": 0,
+                    "closed_trades": [],
+                    "last_bar_ms_by_symbol": {},
+                    "liquidations_count": 0,
+                }
+                stale_now = datetime.fromtimestamp((bar_close_ms + 1200_000) / 1000.0, tz=timezone.utc)
+                res_stale = process_s2_bar_cycle(
+                    state=state1,
+                    cb=cb,
+                    reporter=reporter,
+                    playbook=pb,
+                    symbol_datasets=datasets,
+                    exchange_filters=filters,
+                    macro={"regime": "ALLOW", "size_multiplier": 1.0},
+                    version_identity={"git_sha": "test", "code_hash": "c", "config_hash": "cfg"},
+                    now_utc=stale_now,
+                )
+                self.assertEqual(len(res_stale["new_entries"]), 0)
+                self.assertTrue(res_stale["diagnostics"]["BTCUSDT"]["blocking_reason"].startswith("STALE_BAR_MISSED_CLOSE"))
+
+                # 2. Fresh bar but +80 bps adverse quote drift on ask must fail closed
+                state2 = dict(state1)
+                state2["open_positions"] = {}
+                state2["last_bar_ms_by_symbol"] = {}
+                fresh_now = datetime.fromtimestamp((bar_close_ms + 30_000) / 1000.0, tz=timezone.utc)
+                close_px = perp[-1].close
+                res_drift = process_s2_bar_cycle(
+                    state=state2,
+                    cb=cb,
+                    reporter=reporter,
+                    playbook=pb,
+                    symbol_datasets=datasets,
+                    exchange_filters=filters,
+                    macro={"regime": "ALLOW", "size_multiplier": 1.0},
+                    version_identity={"git_sha": "test", "code_hash": "c", "config_hash": "cfg"},
+                    now_utc=fresh_now,
+                    book_tickers={"BTCUSDT": {"bid_price": close_px * 1.007, "ask_price": close_px * 1.0085, "mid_price": close_px * 1.0078}},
+                )
+                self.assertEqual(len(res_drift["new_entries"]), 0)
+                self.assertIn("ADVERSE_QUOTE_DRIFT_SKIP", res_drift["diagnostics"]["BTCUSDT"]["blocking_reason"])
+            finally:
+                db.close()
+
+    def test_single_pass_runner_fetches_once_and_isolates_playbooks(self) -> None:
+        from unittest.mock import patch
+        from engine.execution import paper_loop
+        from engine.models import FundingPoint
+
+        bar_close_ms = 1_796_515_200_000
+        perp, spot = self._make_trend_candles(start_price=200.0, end_ms=bar_close_ms)
+        funding = [FundingPoint(funding_time_ms=perp[i].close_time_ms, funding_rate=0.0001) for i in range(0, len(perp), 2)]
+        kline_calls: list[tuple[str, str]] = []
+
+        def fake_fetch_klines(sym: str, interval: str, days: int = 35, market: str = "perp", end_time_ms: int | None = None):
+            kline_calls.append((sym, market))
+            return perp if market == "perp" else spot
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / "data"
+            cache_dir = data_dir / "cache"
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            old_data, old_cache, old_state_json = paper_loop.DATA_DIR, paper_loop.CACHE_DIR, paper_loop.PAPER_STATE_PATH
+            paper_loop.DATA_DIR = data_dir
+            paper_loop.CACHE_DIR = cache_dir
+            paper_loop.PAPER_STATE_PATH = data_dir / "paper_state.json"
+            try:
+                with (
+                    patch("engine.execution.paper_loop.fetch_klines", side_effect=fake_fetch_klines),
+                    patch("engine.execution.paper_loop.fetch_funding_history", return_value=funding),
+                    patch("engine.execution.paper_loop.fetch_perp_24hr_tickers", return_value={s: {"last_price": perp[-1].close, "price_change_pct_24h": 1.0} for s in ("BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT", "LINKUSDT")}),
+                    patch("engine.execution.paper_loop.fetch_perp_book_tickers", return_value={s: {"bid_price": perp[-1].close * 0.9999, "ask_price": perp[-1].close * 1.0001, "mid_price": perp[-1].close} for s in ("BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT", "LINKUSDT")}),
+                    patch("engine.execution.paper_loop.fetch_exchange_filters", return_value={"BTCUSDT": {"stepSize": "0.001", "minQty": "0.001", "minNotional": 50.0}}),
+                    patch("engine.execution.paper_loop.require_clean_working_tree", return_value={"status": "clean"}),
+                    patch("engine.execution.paper_loop.get_git_sha", return_value="testsha"),
+                ):
+                    summary = paper_loop.run_all_playbooks_cycle(
+                        allow_dirty=True,
+                        max_entry_bar_age_sec=None,
+                    )
+                self.assertIn("v3.5-cta-core-h1", summary["playbooks"])
+                self.assertIn("cta-s2-500", summary["playbooks"])
+                # Must fetch perp & spot ONCE per symbol (12 calls total across 6 shared Core-6 symbols, NOT 24!)
+                self.assertEqual(len(kline_calls), 12)
+                db = StateDB(data_dir / "state.sqlite")
+                try:
+                    s_h1 = db.load_paper_state("v3.5-cta-core-h1")
+                    s_500 = db.load_paper_state("cta-s2-500")
+                    self.assertIsNotNone(s_h1)
+                    self.assertIsNotNone(s_500)
+                    self.assertEqual(s_h1["initial_equity_usdt"], 10000.0)
+                    self.assertEqual(s_500["initial_equity_usdt"], 500.0)
+                    self.assertTrue((data_dir / "paper_state_cta-s2-500.json").is_file())
+                    self.assertEqual(len(db.load_equity_snapshots("cta-s2-500")), 1)
+                finally:
+                    db.close()
+            finally:
+                paper_loop.DATA_DIR, paper_loop.CACHE_DIR, paper_loop.PAPER_STATE_PATH = old_data, old_cache, old_state_json
+
+    def test_parity_replay_cta_s2_500_zero_mismatches(self) -> None:
+        from engine.execution.parity_replay import replay_playbook_vs_engine
+        from engine.models import FundingPoint
+
+        perp, spot = self._make_trend_candles(start_price=200.0, n_bars=210, breakout=True)
+        funding = [FundingPoint(funding_time_ms=perp[i].close_time_ms, funding_rate=0.0001) for i in range(0, len(perp), 2)]
+        datasets = {
+            sym: {
+                "perp_4h": perp,
+                "spot_map": {c.open_time_ms: c for c in spot},
+                "funding": funding,
+            }
+            for sym in ("BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT", "LINKUSDT")
+        }
+        start_ms = perp[160].close_time_ms
+        end_ms = perp[-1].close_time_ms
+        rep = replay_playbook_vs_engine(
+            datasets,
+            start_ms,
+            end_ms,
+            account_key="cta-s2-500",
+            exchange_filters={
+                "BTCUSDT": {"stepSize": "0.001", "minQty": "0.001", "minNotional": 50.0},
+                "ETHUSDT": {"stepSize": "0.001", "minQty": "0.001", "minNotional": 20.0},
+                "LINKUSDT": {"stepSize": "0.01", "minQty": "0.01", "minNotional": 20.0},
+                "SOLUSDT": {"stepSize": "0.01", "minQty": "0.01", "minNotional": 5.0},
+                "BNBUSDT": {"stepSize": "0.01", "minQty": "0.01", "minNotional": 5.0},
+                "XRPUSDT": {"stepSize": "0.1", "minQty": "0.1", "minNotional": 5.0},
+            },
+        )
+        self.assertTrue(rep["parity_passed"], rep["mismatches"])
+
+
+
 if __name__ == "__main__":
     unittest.main()

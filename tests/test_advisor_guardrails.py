@@ -13,7 +13,17 @@ from engine.storage.db import StateDB
 from advisor.storage import ReadOnlyCoreReader
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-FROZEN_CODE_HASH = "222ac906276dc043129d2f516afb9a4b4ba17b99b8ae71323868ae2f830ebcb7"
+FROZEN_CODE_HASH = "5710b6e1aef6f693a6ac21f4b63042fb782073c7453cd604654016766498f31f"
+V35_CORE_FILES = (
+    "engine/strategy/h1_risk.py",
+    "engine/strategy/profiles.py",
+    "engine/strategy/sizing.py",
+    "engine/strategy/macro_guard.py",
+    "engine/backtest/basket_4h.py",
+    "engine/features/causal_smc.py",
+    "engine/features/strategies.py",
+)
+V35_CORE_FROZEN_HASH = "9e1cf19963aac63d8b8f5982553c1b6a3093e217afd6c161a57c1db141d37bed"
 
 FORBIDDEN_EXECUTION_MODULES = (
     "ccxt",
@@ -38,6 +48,11 @@ FORBIDDEN_TELETHON_WRITE_METHODS = (
 class TestAdvisorGuardrails(unittest.TestCase):
     def test_frozen_core_code_hash_unchanged(self) -> None:
         self.assertEqual(compute_code_hash(REPO_ROOT), FROZEN_CODE_HASH)
+        h = hashlib.sha256()
+        for rel in sorted(V35_CORE_FILES):
+            h.update((rel + "\n").encode("utf-8"))
+            h.update((REPO_ROOT / rel).read_bytes())
+        self.assertEqual(h.hexdigest(), V35_CORE_FROZEN_HASH)
 
     def test_advisor_ast_has_no_execution_or_core_write_imports(self) -> None:
         advisor_dir = REPO_ROOT / "advisor"
