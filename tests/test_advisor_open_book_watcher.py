@@ -10,7 +10,11 @@ from unittest.mock import patch
 from engine.storage.db import StateDB
 
 from advisor.models import ManualExecutionCard, ParsedSignal, PyramidLeg
-from advisor.open_book_watcher import OpenBookWatcher
+from advisor.open_book_watcher import (
+    OpenBookWatcher,
+    format_open_book_leg_added,
+    format_open_book_opened,
+)
 from advisor.storage import AdvisorDB, OPEN_BOOK_WATCHER_KV_KEY, ReadOnlyCoreReader
 
 
@@ -207,11 +211,15 @@ class TestAdvisorOpenBookWatcher(unittest.TestCase):
 
             db = AdvisorDB(root / "advisor.sqlite")
             try:
-                _seed_advisor_card(db, card_id="card-sol-1", msg_id="m-base")
-                p_old = db.approve_card_to_paper("card-sol-1")
-                _seed_advisor_card(db, card_id="card-sol-2", symbol="ETHUSDT", msg_id="m-base-2")
-                p_closed = db.approve_card_to_paper("card-sol-2")
-                db.close_paper_position(p_closed["position_id"], exit_price=210.0)
+                ts1 = _seed_advisor_card(db, card_id="card-sol-1", msg_id="m-base")
+                p_old = db.approve_card_to_paper("card-sol-1", opened_at_utc=ts1)
+                ts2 = _seed_advisor_card(db, card_id="card-sol-2", symbol="ETHUSDT", msg_id="m-base-2")
+                p_closed = db.approve_card_to_paper("card-sol-2", opened_at_utc=ts2)
+                db.close_paper_position(
+                    p_closed["position_id"],
+                    exit_price=210.0,
+                    closed_at_utc=ts2 + timedelta(hours=1),
+                )
 
                 bot = _FakeNotifier()
                 watcher = OpenBookWatcher(
@@ -520,6 +528,47 @@ class TestAdvisorOpenBookWatcher(unittest.TestCase):
                 self.assertIn("BTCUSDT SHORT", bot.sent[0][1])
             finally:
                 db.close()
+
+    def test_advisor_open_book_alerts_include_tp_when_present(self) -> None:
+        adv_pos = {
+            "symbol": "BTCUSDT",
+            "direction": "SHORT",
+            "leverage": 10.0,
+            "legs_filled": 1,
+            "entry_price": 52690.30,
+            "trail_stop": 59241.18,
+            "take_profit": 49380.0,
+            "notional_usdt": 1000.0,
+            "margin_allocated_usdt": 100.0,
+            "risk_usdt": 100.0,
+            "card_id": "card-tp-1",
+        }
+        opened_msg = format_open_book_opened("ADVISOR", adv_pos)
+        self.assertIn("TP: $49,380.00", opened_msg)
+        leg_msg = format_open_book_leg_added("ADVISOR", {**adv_pos, "legs_filled": 2})
+        self.assertIn("TP: $49,380.00", leg_msg)
+
+        adv_no_tp = {**adv_pos, "take_profit": None}
+        self.assertNotIn("TP:", format_open_book_opened("ADVISOR", adv_no_tp))
+        self.assertNotIn("TP:", format_open_book_leg_added("ADVISOR", adv_no_tp))
+
+        core_msg = format_open_book_opened(
+            "CORE",
+            {
+                "symbol": "BTCUSDT",
+                "sleeve": "CTA",
+                "direction": "SHORT",
+                "leverage": 5.0,
+                "legs_filled": 1,
+                "entry": 52000.0,
+                "trail_stop": 55000.0,
+                "take_profit": 49000.0,
+                "notional": 1000.0,
+                "margin_allocated_usdt": 200.0,
+                "risk_usdt": 100.0,
+            },
+        )
+        self.assertNotIn("TP:", core_msg)
 
 
 if __name__ == "__main__":

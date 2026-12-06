@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -53,6 +54,19 @@ def _source_tag(source: BookSource, sleeve: str | None = None) -> str:
     return "[ADVISOR]"
 
 
+def _format_tp_suffix(source: BookSource, pos: Mapping[str, Any]) -> str:
+    if source != "ADVISOR":
+        return ""
+    raw_tp = pos.get("take_profit")
+    if raw_tp is None or isinstance(raw_tp, bool):
+        return ""
+    try:
+        tp = float(raw_tp)
+    except (TypeError, ValueError):
+        return ""
+    return f" | TP: {_fmt_price(tp)}" if math.isfinite(tp) and tp > 0.0 else ""
+
+
 def format_open_book_opened(source: BookSource, pos: Mapping[str, Any]) -> str:
     symbol = str(pos.get("symbol", "UNKNOWN")).upper()
     direction = str(pos.get("direction", "LONG")).upper()
@@ -68,11 +82,12 @@ def format_open_book_opened(source: BookSource, pos: Mapping[str, Any]) -> str:
     margin = float(pos.get("margin_allocated_usdt", 0.0) or 0.0)
     risk = float(pos.get("risk_usdt", 0.0) or 0.0)
     tag = _source_tag(source, str(pos.get("sleeve", "CTA")))
+    tp_suffix = _format_tp_suffix(source, pos)
 
     lines = [
         f"OPEN BOOK | OPENED {tag}",
         f"{symbol} {direction} | {leverage}x ISOLATED | LEG {legs_filled}/3",
-        f"Entry: {_fmt_price(entry)} | Stop: {_fmt_price(stop)}",
+        f"Entry: {_fmt_price(entry)} | Stop: {_fmt_price(stop)}{tp_suffix}",
         f"Notional: ${notional:,.2f} | Margin: ${margin:,.2f} | Risk: ${risk:,.2f}",
     ]
     if source == "ADVISOR" and pos.get("card_id"):
@@ -95,12 +110,13 @@ def format_open_book_leg_added(source: BookSource, pos: Mapping[str, Any]) -> st
     margin = float(pos.get("margin_allocated_usdt", 0.0) or 0.0)
     risk = float(pos.get("risk_usdt", 0.0) or 0.0)
     tag = _source_tag(source, str(pos.get("sleeve", "CTA")))
+    tp_suffix = _format_tp_suffix(source, pos)
 
     return "\n".join(
         [
             f"OPEN BOOK | LEG {legs_filled}/3 ADDED {tag}",
             f"{symbol} {direction} | {leverage}x ISOLATED | LEG {legs_filled}/3",
-            f"Avg Entry: {_fmt_price(entry)} | Stop: {_fmt_price(stop)}",
+            f"Avg Entry: {_fmt_price(entry)} | Stop: {_fmt_price(stop)}{tp_suffix}",
             f"Notional: ${notional:,.2f} | Margin: ${margin:,.2f} | Risk: ${risk:,.2f}",
         ]
     )

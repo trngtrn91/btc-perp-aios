@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 import sqlite3
 import threading
@@ -727,7 +728,40 @@ class AdvisorDB:
             return True
 
     @staticmethod
+    def _extract_take_profit(parsed_json: Any) -> float | None:
+        if not parsed_json:
+            return None
+        try:
+            data = json.loads(parsed_json) if isinstance(parsed_json, str) else parsed_json
+            if not isinstance(data, Mapping):
+                return None
+            raw_tp = data.get("take_profit")
+            if raw_tp is None or isinstance(raw_tp, bool):
+                return None
+            val = float(raw_tp)
+            return val if math.isfinite(val) and val > 0.0 else None
+        except Exception:
+            return None
+
+    def _select_paper_position_by_id(self, position_id: str) -> sqlite3.Row | None:
+        return self.conn.execute(
+            """
+            SELECT p.*, s.parsed_json AS signal_parsed_json
+            FROM advisor_paper_positions p
+            LEFT JOIN advisor_signals s ON s.id = p.signal_id
+            WHERE p.position_id = ?
+            """,
+            (position_id,),
+        ).fetchone()
+
+    @staticmethod
     def _row_to_paper_position(row: sqlite3.Row) -> dict[str, Any]:
+        cols = row.keys()
+        take_profit = (
+            AdvisorDB._extract_take_profit(row["signal_parsed_json"])
+            if "signal_parsed_json" in cols
+            else None
+        )
         return {
             "position_id": str(row["position_id"]),
             "card_id": str(row["card_id"]),
@@ -756,6 +790,7 @@ class AdvisorDB:
             "realized_r_multiple": (
                 float(row["realized_r_multiple"]) if row["realized_r_multiple"] is not None else None
             ),
+            "take_profit": take_profit,
         }
 
     def approve_card_to_paper(
@@ -855,10 +890,7 @@ class AdvisorDB:
                 except sqlite3.IntegrityError as exc:
                     raise ValueError(f"Duplicate open position or card: {exc}") from exc
 
-                created = self.conn.execute(
-                    "SELECT * FROM advisor_paper_positions WHERE position_id = ?",
-                    (position_id,),
-                ).fetchone()
+                created = self._select_paper_position_by_id(position_id)
                 assert created is not None
                 result = self._row_to_paper_position(created)
                 self.conn.commit()
@@ -969,9 +1001,11 @@ class AdvisorDB:
         with self._lock:
             rows = self.conn.execute(
                 """
-                SELECT * FROM advisor_paper_positions
-                WHERE status = 'OPEN'
-                ORDER BY opened_at_utc DESC
+                SELECT p.*, s.parsed_json AS signal_parsed_json
+                FROM advisor_paper_positions p
+                LEFT JOIN advisor_signals s ON s.id = p.signal_id
+                WHERE p.status = 'OPEN'
+                ORDER BY p.opened_at_utc DESC
                 """
             ).fetchall()
             return [self._row_to_paper_position(row) for row in rows]
@@ -980,9 +1014,11 @@ class AdvisorDB:
         with self._lock:
             rows = self.conn.execute(
                 """
-                SELECT * FROM advisor_paper_positions
-                WHERE status != 'OPEN'
-                ORDER BY closed_at_utc DESC
+                SELECT p.*, s.parsed_json AS signal_parsed_json
+                FROM advisor_paper_positions p
+                LEFT JOIN advisor_signals s ON s.id = p.signal_id
+                WHERE p.status != 'OPEN'
+                ORDER BY p.closed_at_utc DESC
                 LIMIT ?
                 """,
                 (int(limit),),
@@ -1058,10 +1094,7 @@ class AdvisorDB:
                     position_id,
                 ),
             )
-            updated = self.conn.execute(
-                "SELECT * FROM advisor_paper_positions WHERE position_id = ?",
-                (position_id,),
-            ).fetchone()
+            updated = self._select_paper_position_by_id(position_id)
             assert updated is not None
             return self._row_to_paper_position(updated)
 
@@ -1123,10 +1156,7 @@ class AdvisorDB:
                     position_id,
                 ),
             )
-            updated = self.conn.execute(
-                "SELECT * FROM advisor_paper_positions WHERE position_id = ?",
-                (position_id,),
-            ).fetchone()
+            updated = self._select_paper_position_by_id(position_id)
             assert updated is not None
             return self._row_to_paper_position(updated)
 
