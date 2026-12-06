@@ -233,8 +233,9 @@ class TestAdvisorTelethonListener(unittest.TestCase):
         chat = SimpleNamespace(
             username="PrimaryHandle",
             usernames=[
-                SimpleNamespace(username="primaryhandle"),
-                SimpleNamespace(username="cryptozipsy"),
+                SimpleNamespace(username="primaryhandle", active=True),
+                SimpleNamespace(username="cryptozipsy", active=True),
+                SimpleNamespace(username="retired_handle", active=False),
                 SimpleNamespace(username=None),
             ],
         )

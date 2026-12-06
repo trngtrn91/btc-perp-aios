@@ -54,17 +54,21 @@ def _source_tag(source: BookSource, sleeve: str | None = None) -> str:
     return "[ADVISOR]"
 
 
+def _parse_positive_float(raw: Any) -> float | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return val if math.isfinite(val) and val > 0.0 else None
+
+
 def _format_tp_suffix(source: BookSource, pos: Mapping[str, Any]) -> str:
     if source != "ADVISOR":
         return ""
-    raw_tp = pos.get("take_profit")
-    if raw_tp is None or isinstance(raw_tp, bool):
-        return ""
-    try:
-        tp = float(raw_tp)
-    except (TypeError, ValueError):
-        return ""
-    return f" | TP: {_fmt_price(tp)}" if math.isfinite(tp) and tp > 0.0 else ""
+    tp = _parse_positive_float(pos.get("take_profit"))
+    return f" | TP: {_fmt_price(tp)}" if tp is not None else ""
 
 
 def format_open_book_opened(source: BookSource, pos: Mapping[str, Any]) -> str:
@@ -200,6 +204,7 @@ def _normalize_advisor_open(pos: Mapping[str, Any]) -> dict[str, Any]:
         "entry_price": float(pos.get("entry_price", 0.0) or 0.0),
         "initial_stop": float(pos.get("initial_stop", 0.0) or 0.0),
         "trail_stop": float(pos.get("trail_stop", pos.get("initial_stop", 0.0)) or 0.0),
+        "take_profit": _parse_positive_float(pos.get("take_profit")),
         "leverage": float(pos.get("leverage", 5.0) or 5.0),
         "notional_usdt": float(pos.get("notional_usdt", 0.0) or 0.0),
         "margin_allocated_usdt": float(pos.get("margin_allocated_usdt", 0.0) or 0.0),

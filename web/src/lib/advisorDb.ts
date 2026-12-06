@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import type { AdvisorPaperPosition, PyramidLeg } from "@/components/advisor/types";
+import type { AdvisorPaperPosition, PyramidLeg } from "../components/advisor/types";
 
 export const PROJECT_ROOT = path.resolve(process.cwd(), "..");
 export const DEFAULT_DB_REL = path.join("data", "advisor.sqlite");
@@ -280,12 +280,50 @@ export function extractTakeProfit(rawParsedJson: unknown): number | null {
     const parsed: unknown = JSON.parse(rawParsedJson);
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
     const rawTp = (parsed as Record<string, unknown>).take_profit;
-    if (rawTp === null || rawTp === undefined || typeof rawTp === "boolean") return null;
+    if (typeof rawTp !== "number" && (typeof rawTp !== "string" || rawTp.trim() === "")) {
+      return null;
+    }
     const tp = Number(rawTp);
     return Number.isFinite(tp) && tp > 0 ? tp : null;
   } catch {
     return null;
   }
+}
+
+function buildPaperPositionSelect(db: NodeSqliteDatabase): string {
+  if (tableExists(db, "advisor_signals")) {
+    return (
+      "SELECT p.*, s.parsed_json AS signal_parsed_json " +
+      "FROM advisor_paper_positions p " +
+      "LEFT JOIN advisor_signals s ON s.id = p.signal_id"
+    );
+  }
+  return "SELECT p.* FROM advisor_paper_positions p";
+}
+
+export function selectPaperPositionById(
+  db: NodeSqliteDatabase,
+  positionId: string,
+): Record<string, unknown> | undefined {
+  return db
+    .prepare(`${buildPaperPositionSelect(db)} WHERE p.position_id = ? LIMIT 1`)
+    .get(positionId);
+}
+
+export function listPaperPositions(
+  db: NodeSqliteDatabase,
+  opts: { status: "OPEN" | "CLOSED"; limit?: number },
+): Record<string, unknown>[] {
+  const selectSql = buildPaperPositionSelect(db);
+  if (opts.status === "OPEN") {
+    return db
+      .prepare(`${selectSql} WHERE p.status = 'OPEN' ORDER BY p.opened_at_utc DESC`)
+      .all();
+  }
+  const limit = Math.max(1, Math.min(200, Math.floor(opts.limit ?? 20)));
+  return db
+    .prepare(`${selectSql} WHERE p.status != 'OPEN' ORDER BY p.closed_at_utc DESC LIMIT ?`)
+    .all(limit);
 }
 
 export function mapPaperPositionRow(

@@ -12,6 +12,7 @@ import {
   DEFAULT_LLM_DAILY_CAP,
   fetchLiveMarkPrices,
   isFutureIso,
+  listPaperPositions,
   mapPaperPositionRow,
   openAdvisorDbReadOnly,
   parseJsonStringArray,
@@ -210,36 +211,8 @@ export async function GET() {
     let totalRealizedPnl = 0;
 
     if (tableExists(db, "advisor_paper_positions")) {
-      const hasSignalsTable = tableExists(db, "advisor_signals");
-      openPaperRows = db
-        .prepare(
-          hasSignalsTable
-            ? `SELECT p.*, s.parsed_json AS signal_parsed_json
-               FROM advisor_paper_positions p
-               LEFT JOIN advisor_signals s ON s.id = p.signal_id
-               WHERE p.status = 'OPEN'
-               ORDER BY p.opened_at_utc DESC`
-            : `SELECT * FROM advisor_paper_positions
-               WHERE status = 'OPEN'
-               ORDER BY opened_at_utc DESC`,
-        )
-        .all();
-
-      closedPaperRows = db
-        .prepare(
-          hasSignalsTable
-            ? `SELECT p.*, s.parsed_json AS signal_parsed_json
-               FROM advisor_paper_positions p
-               LEFT JOIN advisor_signals s ON s.id = p.signal_id
-               WHERE p.status != 'OPEN'
-               ORDER BY p.closed_at_utc DESC
-               LIMIT 20`
-            : `SELECT * FROM advisor_paper_positions
-               WHERE status != 'OPEN'
-               ORDER BY closed_at_utc DESC
-               LIMIT 20`,
-        )
-        .all();
+      openPaperRows = listPaperPositions(db, { status: "OPEN" });
+      closedPaperRows = listPaperPositions(db, { status: "CLOSED", limit: 20 });
 
       approvedCardIds = db
         .prepare(`SELECT DISTINCT card_id FROM advisor_paper_positions`)

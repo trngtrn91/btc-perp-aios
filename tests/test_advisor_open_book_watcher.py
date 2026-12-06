@@ -41,6 +41,7 @@ def _seed_advisor_card(
     direction: str = "LONG",
     entry_ref: float = 200.0,
     initial_stop: float = 190.0,
+    take_profit: float | None = None,
     leverage: float = 10.0,
     msg_id: str = "m-1",
 ) -> datetime:
@@ -53,6 +54,7 @@ def _seed_advisor_card(
         entry_low=entry_ref,
         entry_high=entry_ref,
         stop_loss=initial_stop,
+        take_profit=take_profit,
         leverage=leverage,
         confidence=0.9,
     )
@@ -569,6 +571,47 @@ class TestAdvisorOpenBookWatcher(unittest.TestCase):
             },
         )
         self.assertNotIn("TP:", core_msg)
+
+    def test_poll_once_advisor_alerts_preserve_take_profit_from_signal(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = AdvisorDB(root / "advisor.sqlite")
+            try:
+                bot = _FakeNotifier()
+                watcher = OpenBookWatcher(
+                    db=db,
+                    core_reader=ReadOnlyCoreReader(root / "state.sqlite"),
+                    bot_client=bot,
+                    allowed_user_id="123456",
+                )
+                watcher.poll_once()
+
+                t0 = _seed_advisor_card(
+                    db,
+                    card_id="card-tp-e2e",
+                    symbol="BTCUSDT",
+                    direction="SHORT",
+                    entry_ref=52690.30,
+                    initial_stop=59241.18,
+                    take_profit=49380.0,
+                    msg_id="m-tp-e2e",
+                )
+                pos = db.approve_card_to_paper(
+                    "card-tp-e2e",
+                    fill_price=52690.30,
+                    opened_at_utc=t0,
+                )
+                ev_open = watcher.poll_once(now_utc=t0 + timedelta(seconds=10))
+                self.assertEqual(len(ev_open), 1)
+                self.assertIn("TP: $49,380.00", bot.sent[-1][1])
+
+                db.add_pyramid_leg(pos["position_id"], fill_price=51500.0)
+                ev_leg = watcher.poll_once(now_utc=t0 + timedelta(seconds=20))
+                self.assertEqual(len(ev_leg), 1)
+                self.assertIn("LEG 2/3 ADDED [ADVISOR]", bot.sent[-1][1])
+                self.assertIn("TP: $49,380.00", bot.sent[-1][1])
+            finally:
+                db.close()
 
 
 if __name__ == "__main__":

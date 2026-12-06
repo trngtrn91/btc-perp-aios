@@ -155,7 +155,7 @@ def extract_chat_usernames(chat: Any) -> list[str]:
         for item in extra:
             if isinstance(item, str):
                 _push(item)
-            else:
+            elif getattr(item, "active", True):
                 _push(getattr(item, "username", None))
     return usernames
 
@@ -252,7 +252,10 @@ async def run_telethon_listener(config: AdvisorConfig, processor: TelethonSignal
         watch_chats = await _current_watch_chats()
         if not watch_chats:
             return
-        chat = await event.get_chat()
+        try:
+            chat = await event.get_chat()
+        except Exception:
+            chat = None
         chat_usernames = extract_chat_usernames(chat)
         cid = str(getattr(event, "chat_id", ""))
         if not is_watched_chat(cid, chat_usernames, watch_chats):
@@ -276,12 +279,12 @@ async def run_telethon_listener(config: AdvisorConfig, processor: TelethonSignal
             f"{', '.join(initial_watch) if initial_watch else 'NONE'}",
             flush=True,
         )
+        dialogs: Sequence[Any] | None = None
         try:
             dialogs = await client.get_dialogs()
         except Exception as exc:
             print(f"[advisor.listen] Dialog cache warmup skipped: {exc}", flush=True)
-            dialogs = []
-        if dialogs and initial_watch:
+        if dialogs is not None and initial_watch:
             missing = find_unmatched_watch_chats(dialogs, initial_watch)
             if missing:
                 print(

@@ -9,6 +9,7 @@ import {
   openAdvisorDbReadWrite,
   parsePyramidLegs,
   resolveDbPath,
+  selectPaperPositionById,
   validateLocalMutationRequest,
   type NodeSqliteDatabase,
 } from "@/lib/advisorDb";
@@ -147,9 +148,7 @@ export async function PATCH(
         throw txErr;
       }
 
-      const updated = db
-        .prepare(`SELECT * FROM advisor_paper_positions WHERE position_id = ? LIMIT 1`)
-        .get(positionId);
+      const updated = selectPaperPositionById(db, positionId);
       return NextResponse.json({
         ok: true,
         position: updated ? mapPaperPositionRow(updated, { [symbol]: fillPrice }) : null,
@@ -217,9 +216,7 @@ export async function PATCH(
       throw txErr;
     }
 
-    const updated = db
-      .prepare(`SELECT * FROM advisor_paper_positions WHERE position_id = ? LIMIT 1`)
-      .get(positionId);
+    const updated = selectPaperPositionById(db, positionId);
     return NextResponse.json({
       ok: true,
       position: updated ? mapPaperPositionRow(updated, {}) : null,
