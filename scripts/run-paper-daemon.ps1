@@ -10,6 +10,11 @@ while ($true) {
   Write-Host "`n[$ts] Running 4H PAPER cycle + $0 positioning refresh..."
   python -m engine.cli positioning | Out-Null
   python -m engine.execution.paper_loop
+  $paperExit = $LASTEXITCODE
+  if ($paperExit -ne 0) {
+    Write-Warning "[$ts] paper_loop exited with code $paperExit; sending Telegram alert..."
+    python -m advisor.cli alert --text "PAPER DAEMON ERROR | paper_loop exited with code $paperExit at $ts (check git status / logs)"
+  }
   Write-Host "Sleeping 4 hours until next 4H bar close..."
   Start-Sleep -Seconds 14400
 }
