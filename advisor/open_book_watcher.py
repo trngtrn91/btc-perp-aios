@@ -481,19 +481,38 @@ class OpenBookWatcher:
         playbooks_kv = dict(prev.get("playbooks") or {})
         alerted_stale_keys = set(prev.get("stale_bar_alerted_keys") or [])
 
-        # Backward compat: if KV existed prior to seeded_account_keys field, treat primary as seeded
+        # Backward compat: if KV existed prior to seeded_account_keys field, persist primary migration atomically
         primary_pb = next((p for p in playbooks if p.is_primary), playbooks[0])
         if not seeded_set and "core_open" in prev:
-            seeded_set.add(primary_pb.account_key)
+            migrated_open = {
+                _playbook_pos_key(primary_pb.account_key, v): v
+                for v in dict(prev.get("core_open") or {}).values()
+            }
+            migrated_closed = list(prev.get("core_closed_ids") or [])
             if primary_pb.account_key not in playbooks_kv:
-                migrated_open = {
-                    _playbook_pos_key(primary_pb.account_key, v): v
-                    for v in dict(prev.get("core_open") or {}).values()
-                }
                 playbooks_kv[primary_pb.account_key] = {
                     "open": migrated_open,
-                    "closed_ids": list(prev.get("core_closed_ids") or []),
+                    "closed_ids": migrated_closed,
                 }
+            seeded_set.add(primary_pb.account_key)
+
+            def _migrate_legacy_kv(
+                current: Any,
+                *,
+                ak: str = primary_pb.account_key,
+                m_open: dict[str, Any] = migrated_open,
+                m_closed: list[str] = migrated_closed,
+            ) -> dict[str, Any]:
+                st = dict(current) if isinstance(current, dict) else self._empty_state()
+                pbm = dict(st.get("playbooks") or {})
+                if ak not in pbm:
+                    pbm[ak] = {"open": m_open, "closed_ids": m_closed}
+                st["playbooks"] = pbm
+                sk = list(dict.fromkeys([*(st.get("seeded_account_keys") or []), ak]))
+                st["seeded_account_keys"] = sk
+                return st
+
+            self.db.update_kv_atomic(OPEN_BOOK_WATCHER_KV_KEY, _migrate_legacy_kv, now_utc=now)
 
         # 1. Per-Playbook Core Open Book transitions (silent seed for any newly added account_key)
         for pb in playbooks:
@@ -513,13 +532,31 @@ class OpenBookWatcher:
                 closed_ids = _cap_closed_ids(
                     [str(t["trade_id"]) for t in recent_trades if t.get("trade_id")]
                 )
-                def _seed_pb_mut(current: Any, *, ak: str = pb.account_key, omap: dict[str, Any] = cur_open, cids: list[str] = closed_ids, prim: bool = is_primary, snap_ref: Mapping[str, Any] = snap) -> dict[str, Any]:
+                seed_stale_keys = [
+                    f"{pb.account_key}:{sk['symbol']}:{int(sk['bar_close_ms'])}"
+                    for sk in self._load_skips_for_playbook(pb.account_key)
+                ]
+
+                def _seed_pb_mut(
+                    current: Any,
+                    *,
+                    ak: str = pb.account_key,
+                    omap: dict[str, Any] = cur_open,
+                    cids: list[str] = closed_ids,
+                    stale_seed: list[str] = seed_stale_keys,
+                    prim: bool = is_primary,
+                    snap_ref: Mapping[str, Any] = snap,
+                ) -> dict[str, Any]:
                     st = dict(current) if isinstance(current, dict) else self._empty_state()
                     pbm = dict(st.get("playbooks") or {})
                     pbm[ak] = {"open": omap, "closed_ids": cids}
                     st["playbooks"] = pbm
                     sk = list(dict.fromkeys([*(st.get("seeded_account_keys") or []), ak]))
                     st["seeded_account_keys"] = sk
+                    st["stale_bar_alerted_keys"] = _cap_closed_ids(
+                        [*(st.get("stale_bar_alerted_keys") or []), *stale_seed],
+                        limit=MAX_TRACKED_STALE_BAR_KEYS,
+                    )
                     if prim:
                         st["core_open"] = {_core_state_key(p): _normalize_core_open(p) for p in snap_ref.get("open_positions", [])}
                         st["core_closed_ids"] = cids
@@ -527,6 +564,7 @@ class OpenBookWatcher:
 
                 self.db.update_kv_atomic(OPEN_BOOK_WATCHER_KV_KEY, _seed_pb_mut, now_utc=now)
                 seeded_set.add(pb.account_key)
+                alerted_stale_keys.update(seed_stale_keys)
                 continue
 
             pb_prev = dict(playbooks_kv.get(pb.account_key) or {"open": {}, "closed_ids": []})

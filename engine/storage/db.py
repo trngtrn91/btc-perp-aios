@@ -361,6 +361,9 @@ class StateDB:
             self.conn.execute(
                 "ALTER TABLE paper_cycles ADD COLUMN account_key TEXT NOT NULL DEFAULT 'v3.5-cta-core-h1'"
             )
+            self.conn.execute(
+                "UPDATE paper_cycles SET account_key = strategy_version WHERE strategy_version IS NOT NULL AND strategy_version != ''"
+            )
         self.conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_paper_cycles_account ON paper_cycles (account_key, id DESC)"
         )
@@ -372,6 +375,9 @@ class StateDB:
         if "account_key" not in qt_cols:
             self.conn.execute(
                 "ALTER TABLE paper_quote_telemetry ADD COLUMN account_key TEXT NOT NULL DEFAULT 'v3.5-cta-core-h1'"
+            )
+            self.conn.execute(
+                "UPDATE paper_quote_telemetry SET account_key = strategy_version WHERE strategy_version IS NOT NULL AND strategy_version != ''"
             )
         self.conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_paper_quote_telemetry_account ON paper_quote_telemetry (account_key, bar_close_ms DESC)"
@@ -570,6 +576,11 @@ class StateDB:
             (account_key,),
         ).fetchall()
         closed_trades = [json.loads(r["payload_json"]) for r in trade_rows]
+        liquidations_count = sum(
+            1
+            for t in closed_trades
+            if str(t.get("exit_reason", "")).upper() == "LIQUIDATION"
+        )
 
         return {
             "strategy_version": row["strategy_version"],
@@ -588,6 +599,7 @@ class StateDB:
             "week_counts": json.loads(row["week_counts_json"]),
             "closed_count": int(row["closed_count"]),
             "closed_trades": closed_trades,
+            "liquidations_count": liquidations_count,
             "last_bar_ms_by_symbol": json.loads(row["last_bar_ms_json"]),
             "version_identity": json.loads(row["version_identity_json"]),
             "state_authority": "sqlite",
@@ -967,9 +979,19 @@ class StateDB:
         out["cb_locked"] = bool(out.get("cb_locked", 0))
         return out
 
-    def get_quote_telemetry(self, limit: int = 200) -> list[dict[str, Any]]:
-        rows = self.conn.execute(
-            "SELECT * FROM paper_quote_telemetry ORDER BY id DESC LIMIT ?",
-            (int(limit),),
-        ).fetchall()
+    def get_quote_telemetry(
+        self,
+        limit: int = 200,
+        account_key: str | None = None,
+    ) -> list[dict[str, Any]]:
+        if account_key is not None:
+            rows = self.conn.execute(
+                "SELECT * FROM paper_quote_telemetry WHERE account_key = ? ORDER BY id DESC LIMIT ?",
+                (account_key, int(limit)),
+            ).fetchall()
+        else:
+            rows = self.conn.execute(
+                "SELECT * FROM paper_quote_telemetry ORDER BY id DESC LIMIT ?",
+                (int(limit),),
+            ).fetchall()
         return [dict(r) for r in rows]

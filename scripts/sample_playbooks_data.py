@@ -11,7 +11,7 @@ import argparse
 import json
 import sqlite3
 import sys
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -523,6 +523,7 @@ def clear_sample_data(data_dir: Path | None = None, *, allow_temp_dir: bool = Fa
                 ("paper_trades", f"trade_id LIKE '{SAMPLE_TAG}_%'"),
                 ("paper_positions", f"payload_json LIKE '%\"{SAMPLE_TAG}\"%'"),
                 ("paper_account_state", f"version_identity_json LIKE '%\"{SAMPLE_TAG}\"%'"),
+                ("paper_cycles", f"strategy_version LIKE '{SAMPLE_TAG}:%'"),
             ):
                 if tbl in tables:
                     cnt = conn.execute(f"SELECT COUNT(*) FROM {tbl} WHERE {col}").fetchone()[0]

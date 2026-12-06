@@ -364,7 +364,13 @@ def process_s2_bar_cycle(
     state["peak_mtm_equity"] = round(peak_mtm, 2)
     state["mtm_dd_pct"] = round(mtm_dd_pct, 4)
     state["active_risk_pct"] = playbook.risk_pct
-    liq_count = int(state.get("liquidations_count", 0) or 0)
+    closed_liqs = sum(
+        1
+        for t in state.get("closed_trades", [])
+        if str(t.get("exit_reason", "")).upper() == "LIQUIDATION"
+    )
+    liq_count = max(int(state.get("liquidations_count", 0) or 0), closed_liqs)
+    state["liquidations_count"] = liq_count
     soak_status, soak_reason = evaluate_soak_guard(
         mtm_dd_pct,
         liq_count,
@@ -415,9 +421,10 @@ def process_s2_bar_cycle(
         if (is_long and fr["pinned_long"]) or ((not is_long) and fr["pinned_short"]):
             continue
 
-        drift_bps = _adverse_quote_drift_bps(b.close, book_tickers.get(sym), d)
-        if max_adverse_drift_bps is not None and drift_bps is not None and drift_bps > float(max_adverse_drift_bps):
-            continue
+        if max_adverse_drift_bps is not None:
+            drift_bps = _adverse_quote_drift_bps(b.close, book_tickers.get(sym), d)
+            if drift_bps is None or drift_bps > float(max_adverse_drift_bps):
+                continue
 
         atr = fr["atr"]
         if atr <= 0.0 or b.close <= 0.0:
@@ -512,12 +519,18 @@ def process_s2_bar_cycle(
         filter_skips[s] = filter_skips.get(s, 0) + cnt
     state["filter_skips_total"] = filter_skips
 
-    # Recompute post-entry MTM snapshot
+    # Recompute post-entry MTM snapshot & soak status
     post_mtm = compute_mtm_equity(float(state["equity_usdt"]), state.get("open_positions", {}), mark_prices, fee_rt)
     post_peak = max(float(state.get("peak_mtm_equity", state["equity_usdt"])), post_mtm)
     post_dd = max(0.0, ((post_peak - post_mtm) / post_peak) * 100.0) if post_peak > 0.0 else 0.0
     state["peak_mtm_equity"] = round(post_peak, 2)
     state["mtm_dd_pct"] = round(post_dd, 4)
+    soak_status, soak_reason = evaluate_soak_guard(
+        post_dd,
+        int(state.get("liquidations_count", 0) or 0),
+        kill_mtm_dd_pct=playbook.soak_kill_mtm_dd_pct,
+        kill_liq_max=playbook.soak_kill_liq_max,
+    )
 
     cb_locked, cb_reason = cb.is_locked(cycle_eval_ms, state["equity_usdt"])
     for sym in playbook.universe:
@@ -549,6 +562,8 @@ def process_s2_bar_cycle(
             block_msg = f"STALE_BAR_MISSED_CLOSE ({int(bar_age_sec // 60)}m old)"
         elif cycle_filter_skips.get(sym, 0) > 0:
             block_msg = "EXCHANGE_FILTER_SKIP"
+        elif max_adverse_drift_bps is not None and drift_bps is None:
+            block_msg = "MISSING_LIVE_BOOK_TICKER_SKIP"
         elif max_adverse_drift_bps is not None and drift_bps is not None and drift_bps > float(max_adverse_drift_bps):
             block_msg = f"ADVERSE_QUOTE_DRIFT_SKIP (+{drift_bps:.1f}bps)"
         elif macro_bias_d == "BULL" and b.close <= fr["hi_d"]:

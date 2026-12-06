@@ -925,5 +925,380 @@ class TestSamplePlaybooksSeeder(unittest.TestCase):
             self.assertFalse((data_dir / "paper_state_v3.5-cta-core-h1.json").exists())
 
 
+class TestReviewAuditRegressions(unittest.TestCase):
+    def test_liquidation_kill_switch_persists_across_reload_and_cycles(self) -> None:
+        from datetime import datetime, timezone
+        from engine.execution.circuit_breaker import CircuitBreaker
+        from engine.models import Candle
+        from engine.reporting.sheets_reporter import SheetsReporter
+        from engine.storage.db import StateDB
+        from engine.strategy.playbooks import load_enabled_playbooks
+        from engine.strategy.s2_playbook import process_s2_bar_cycle
+
+        s2_pb = next(p for p in load_enabled_playbooks() if p.account_key == "cta-s2-500")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = StateDB(root / "state.sqlite")
+            try:
+                perp, spot = TestS2PlaybookEngineAndSingleFetchRunner._make_trend_candles(
+                    start_price=200.0, n_bars=190, breakout=True, end_ms=1_796_515_200_000
+                )
+                bar_close_ms = perp[-1].close_time_ms
+                # Replace final bar with a severe low spike below est_liq_price (175.0)
+                last = perp[-1]
+                perp[-1] = Candle(
+                    open_time_ms=last.open_time_ms,
+                    close_time_ms=last.close_time_ms,
+                    open=last.open,
+                    high=last.high,
+                    low=165.0,
+                    close=170.0,
+                    volume=last.volume,
+                    taker_buy_volume=last.taker_buy_volume,
+                )
+                state = {
+                    "strategy_version": "cta-s2-500",
+                    "mode": "PAPER",
+                    "initial_equity_usdt": 500.0,
+                    "equity_usdt": 500.0,
+                    "peak_mtm_equity": 500.0,
+                    "mtm_dd_pct": 0.0,
+                    "open_positions": {
+                        "SOLUSDT": {
+                            "symbol": "SOLUSDT",
+                            "sleeve": "CTA",
+                            "tier": "CORE",
+                            "direction": "LONG",
+                            "leverage": 8.0,
+                            "margin_allocated_usdt": 50.0,
+                            "est_liq_price": 175.0,
+                            "opened_at_ms": bar_close_ms - 4 * 3600 * 1000,
+                            "entry": 200.0,
+                            "extreme": 202.0,
+                            "qty": 2.0,
+                            "notional": 400.0,
+                            "risk_usdt": 7.5,
+                            "trail_stop": 188.0,
+                            "funding_pnl": 0.0,
+                            "legs_filled": 1,
+                            "pending_legs": [],
+                        }
+                    },
+                    "closed_trades": [],
+                    "closed_count": 0,
+                    "last_bar_ms_by_symbol": {"SOLUSDT": bar_close_ms - 4 * 3600 * 1000},
+                    "week_counts": {},
+                    "version_identity": {},
+                }
+                cb = CircuitBreaker(db, daily_dd_limit_pct=3.0, max_consecutive_losses=3, account_key="cta-s2-500")
+                reporter = SheetsReporter(db)
+                datasets = {
+                    "SOLUSDT": {"perp": perp, "spot": spot, "funding": []},
+                    "ETHUSDT": {
+                        "perp": TestS2PlaybookEngineAndSingleFetchRunner._make_trend_candles(
+                            start_price=200.0, n_bars=190, breakout=True, end_ms=bar_close_ms
+                        )[0],
+                        "spot": TestS2PlaybookEngineAndSingleFetchRunner._make_trend_candles(
+                            start_price=200.0, n_bars=190, breakout=True, end_ms=bar_close_ms
+                        )[1],
+                        "funding": [],
+                    },
+                }
+                now_utc = datetime.fromtimestamp(bar_close_ms / 1000.0, tz=timezone.utc)
+                res1 = process_s2_bar_cycle(
+                    state=state,
+                    cb=cb,
+                    reporter=reporter,
+                    playbook=s2_pb,
+                    symbol_datasets=datasets,
+                    exchange_filters=None,
+                    macro={"regime": "ALLOW", "size_multiplier": 1.0},
+                    version_identity={},
+                    now_utc=now_utc,
+                    book_tickers={
+                        "SOLUSDT": {"bid_price": 170.0, "ask_price": 170.1},
+                        "ETHUSDT": {"bid_price": datasets["ETHUSDT"]["perp"][-1].close, "ask_price": datasets["ETHUSDT"]["perp"][-1].close * 1.0002},
+                    },
+                )
+                self.assertEqual(res1["soak_status"], "KILL_TRIGGERED")
+                self.assertEqual(res1["liquidations_count"], 1)
+                db.save_paper_state(state, account_key="cta-s2-500")
+
+                # Re-load on next bar: liquidations_count must persist and keep KILL_TRIGGERED
+                reloaded = db.load_paper_state(account_key="cta-s2-500")
+                self.assertIsNotNone(reloaded)
+                self.assertEqual(reloaded["liquidations_count"], 1)
+
+                next_ms = bar_close_ms + 4 * 3600 * 1000
+                eth_p2, eth_s2 = TestS2PlaybookEngineAndSingleFetchRunner._make_trend_candles(
+                    start_price=200.0, n_bars=190, breakout=True, end_ms=next_ms
+                )
+                res2 = process_s2_bar_cycle(
+                    state=reloaded,
+                    cb=cb,
+                    reporter=reporter,
+                    playbook=s2_pb,
+                    symbol_datasets={"ETHUSDT": {"perp": eth_p2, "spot": eth_s2, "funding": []}},
+                    exchange_filters=None,
+                    macro={"regime": "ALLOW", "size_multiplier": 1.0},
+                    version_identity={},
+                    now_utc=datetime.fromtimestamp(next_ms / 1000.0, tz=timezone.utc),
+                    book_tickers={
+                        "ETHUSDT": {"bid_price": eth_p2[-1].close, "ask_price": eth_p2[-1].close * 1.0002},
+                    },
+                )
+                self.assertEqual(res2["soak_status"], "KILL_TRIGGERED")
+                self.assertEqual(res2["liquidations_count"], 1)
+                self.assertEqual(res2["new_entries"], [])
+            finally:
+                db.close()
+
+    def test_missing_book_ticker_and_short_adverse_drift_fail_closed(self) -> None:
+        from datetime import datetime, timezone
+        from engine.execution.circuit_breaker import CircuitBreaker
+        from engine.reporting.sheets_reporter import SheetsReporter
+        from engine.storage.db import StateDB
+        from engine.strategy.playbooks import load_enabled_playbooks
+        from engine.strategy.s2_playbook import process_s2_bar_cycle
+
+        s2_pb = next(p for p in load_enabled_playbooks() if p.account_key == "cta-s2-500")
+        perp, spot = TestS2PlaybookEngineAndSingleFetchRunner._make_trend_candles(
+            start_price=200.0, n_bars=190, breakout=True, end_ms=1_796_515_200_000
+        )
+        bar_close_ms = perp[-1].close_time_ms
+        now_utc = datetime.fromtimestamp(bar_close_ms / 1000.0, tz=timezone.utc)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = StateDB(Path(tmp) / "state.sqlite")
+            try:
+                state = {
+                    "strategy_version": "cta-s2-500",
+                    "mode": "PAPER",
+                    "initial_equity_usdt": 500.0,
+                    "equity_usdt": 500.0,
+                    "peak_mtm_equity": 500.0,
+                    "mtm_dd_pct": 0.0,
+                    "open_positions": {},
+                    "closed_trades": [],
+                    "closed_count": 0,
+                    "last_bar_ms_by_symbol": {},
+                    "week_counts": {},
+                    "version_identity": {},
+                }
+                cb = CircuitBreaker(db, daily_dd_limit_pct=3.0, max_consecutive_losses=3, account_key="cta-s2-500")
+                reporter = SheetsReporter(db)
+                res = process_s2_bar_cycle(
+                    state=state,
+                    cb=cb,
+                    reporter=reporter,
+                    playbook=s2_pb,
+                    symbol_datasets={"ETHUSDT": {"perp": perp, "spot": spot, "funding": []}},
+                    exchange_filters=None,
+                    macro={"regime": "ALLOW", "size_multiplier": 1.0},
+                    version_identity={},
+                    now_utc=now_utc,
+                    book_tickers={},
+                )
+                self.assertEqual(res["new_entries"], [])
+                self.assertEqual(
+                    res["diagnostics"]["ETHUSDT"]["blocking_reason"],
+                    "MISSING_LIVE_BOOK_TICKER_SKIP",
+                )
+            finally:
+                db.close()
+
+    def test_legacy_cycles_migration_preserves_strategy_version_account_key(self) -> None:
+        import sqlite3
+        from engine.storage.db import StateDB
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "state.sqlite"
+            conn = sqlite3.connect(str(db_path))
+            conn.executescript(
+                """
+                CREATE TABLE paper_cycles (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    scanned_at_utc TEXT NOT NULL,
+                    strategy_version TEXT NOT NULL,
+                    git_sha TEXT NOT NULL,
+                    working_tree_status TEXT NOT NULL,
+                    allow_dirty INTEGER NOT NULL DEFAULT 0,
+                    config_hash TEXT NOT NULL,
+                    code_hash TEXT NOT NULL,
+                    equity_usdt REAL NOT NULL,
+                    macro_regime TEXT NOT NULL,
+                    cb_locked INTEGER NOT NULL DEFAULT 0,
+                    open_positions_count INTEGER NOT NULL DEFAULT 0,
+                    new_entries_count INTEGER NOT NULL DEFAULT 0,
+                    closed_count INTEGER NOT NULL DEFAULT 0,
+                    errors_json TEXT NOT NULL
+                );
+                INSERT INTO paper_cycles VALUES (
+                    1, '2026-10-01T00:00:00+00:00', 'v3.2-cta-core', 'abc', 'clean', 0,
+                    'cfg', 'cod', 9850.0, 'ALLOW', 0, 0, 0, 1, '[]'
+                );
+                """
+            )
+            conn.commit()
+            conn.close()
+
+            sdb = StateDB(db_path)
+            try:
+                row = sdb.conn.execute("SELECT account_key FROM paper_cycles WHERE id=1").fetchone()
+                self.assertEqual(row["account_key"], "v3.2-cta-core")
+                self.assertEqual(len(sdb.load_equity_snapshots("v3.2-cta-core")), 1)
+                self.assertEqual(len(sdb.load_equity_snapshots("v3.5-cta-core-h1")), 0)
+            finally:
+                sdb.close()
+
+    def test_open_book_watcher_legacy_kv_upgrade_and_stale_seed(self) -> None:
+        from datetime import datetime, timezone
+        from advisor.open_book_watcher import OpenBookWatcher
+        from advisor.storage import AdvisorDB, OPEN_BOOK_WATCHER_KV_KEY, ReadOnlyCoreReader
+        from engine.storage.db import StateDB
+        from engine.strategy.playbooks import load_enabled_playbooks
+
+        playbooks = load_enabled_playbooks()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_path = root / "state.sqlite"
+            sdb = StateDB(state_path)
+            try:
+                # Primary has 0 positions initially; secondary has a stale-bar audit already logged
+                sdb.save_paper_state(
+                    {"strategy_version": "v3.5-cta-core-h1", "initial_equity_usdt": 10000.0, "equity_usdt": 10000.0, "open_positions": {}, "closed_trades": []},
+                    account_key="v3.5-cta-core-h1",
+                )
+                sdb.save_paper_state(
+                    {"strategy_version": "cta-s2-500", "initial_equity_usdt": 500.0, "equity_usdt": 500.0, "open_positions": {}, "closed_trades": []},
+                    account_key="cta-s2-500",
+                )
+                sdb.record_bar_audit(
+                    account_key="cta-s2-500",
+                    scanned_at_utc="2026-12-06T04:00:00+00:00",
+                    bar_close_ms=1_796_200_000_000,
+                    strategy_version="cta-s2-500",
+                    macro_regime="ALLOW",
+                    cb_locked=False,
+                    cb_reason=None,
+                    soak_status="PASS",
+                    liquidations_count=0,
+                    diagnostics={"BTCUSDT": {"blocking_reason": "STALE_BAR_MISSED_CLOSE (22m old)", "bar_close_ms": 1_796_200_000_000}},
+                )
+            finally:
+                sdb.close()
+
+            db = AdvisorDB(root / "advisor.sqlite")
+            try:
+                sent: list[tuple[str, str]] = []
+
+                class _Bot:
+                    def send_message(self, cid: str, txt: str) -> str:
+                        sent.append((cid, txt))
+                        return f"m-{len(sent)}"
+
+                # Pre-multi-playbook legacy KV without seeded_account_keys
+                db.set_kv(
+                    OPEN_BOOK_WATCHER_KV_KEY,
+                    {
+                        "initialized": True,
+                        "core_open": {},
+                        "core_closed_ids": [],
+                        "advisor_open": {},
+                        "advisor_closed_ids": [],
+                    },
+                    datetime(2026, 12, 6, 4, 0, tzinfo=timezone.utc),
+                )
+
+                watcher = OpenBookWatcher(
+                    db=db,
+                    core_reader=ReadOnlyCoreReader(state_path),
+                    bot_client=_Bot(),
+                    allowed_user_id="123456",
+                    playbooks=playbooks,
+                )
+                # Poll 1: upgrades legacy H1 KV + silently seeds cta-s2-500 (INCLUDING its stale skip!)
+                self.assertEqual(watcher.poll_once(), [])
+                self.assertEqual(sent, [])
+
+                # Poll 2: H1 opens XRPUSDT SHORT -> MUST fire (was NOT re-seeded!) and cta-s2-500 stale skip stays silent
+                sdb = StateDB(state_path)
+                try:
+                    sdb.save_paper_state(
+                        {
+                            "strategy_version": "v3.5-cta-core-h1",
+                            "initial_equity_usdt": 10000.0,
+                            "equity_usdt": 10000.0,
+                            "open_positions": {
+                                "XRPUSDT": {
+                                    "symbol": "XRPUSDT",
+                                    "sleeve": "CTA",
+                                    "tier": "CORE",
+                                    "direction": "SHORT",
+                                    "leverage": 7.0,
+                                    "margin_allocated_usdt": 485.0,
+                                    "opened_at_ms": 1_796_250_000_000,
+                                    "entry": 0.7859,
+                                    "extreme": 0.78,
+                                    "qty": 4140.0,
+                                    "notional": 3253.0,
+                                    "risk_usdt": 500.0,
+                                    "trail_stop": 0.7611,
+                                    "legs_filled": 1,
+                                }
+                            },
+                            "closed_trades": [],
+                        },
+                        account_key="v3.5-cta-core-h1",
+                    )
+                finally:
+                    sdb.close()
+
+                ev2 = watcher.poll_once()
+                self.assertEqual(len(ev2), 1)
+                self.assertEqual(ev2[0].account_key, "v3.5-cta-core-h1")
+                self.assertEqual(ev2[0].event_type, "OPENED")
+                self.assertIn("[Core H1 · $10k]", sent[0][1])
+            finally:
+                db.close()
+
+    def test_playbook_telemetry_preserves_zero_mtm_dd_on_peak_recovery(self) -> None:
+        from advisor.storage import ReadOnlyCoreReader
+        from engine.storage.db import StateDB
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "state.sqlite"
+            sdb = StateDB(state_path)
+            try:
+                sdb.save_paper_state(
+                    {
+                        "strategy_version": "cta-s2-500",
+                        "initial_equity_usdt": 500.0,
+                        "equity_usdt": 550.0,
+                        "peak_mtm_equity": 550.0,
+                        "mtm_dd_pct": 6.5,
+                        "open_positions": {},
+                        "closed_trades": [],
+                    },
+                    account_key="cta-s2-500",
+                )
+                sdb.record_equity_snapshot(
+                    account_key="cta-s2-500",
+                    scanned_at_utc="2026-12-06T08:00:00+00:00",
+                    bar_close_ms=1_796_200_000_000,
+                    equity_usdt=550.0,
+                    mtm_equity_usdt=550.0,
+                    peak_mtm_equity=550.0,
+                    mtm_dd_pct=0.0,
+                    open_positions_count=0,
+                    closed_count=1,
+                )
+            finally:
+                sdb.close()
+
+            tel = ReadOnlyCoreReader(state_path).load_playbook_telemetry("cta-s2-500", initial_equity=500.0)
+            self.assertEqual(tel["mtm_dd_pct"], 0.0)
+
+
 if __name__ == "__main__":
     unittest.main()

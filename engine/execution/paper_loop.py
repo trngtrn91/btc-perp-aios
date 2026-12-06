@@ -49,7 +49,7 @@ from engine.strategy.h1_risk import (
     evaluate_h1_risk_state,
 )
 from engine.strategy.macro_guard import evaluate_macro_regime
-from engine.strategy.playbooks import PlaybookConfig, load_enabled_playbooks
+from engine.strategy.playbooks import load_enabled_playbooks
 from engine.strategy.profiles import ACTIVE_PAPER_PROFILE, StrategyProfile, get_strategy_profile
 from engine.strategy.s2_playbook import evaluate_soak_guard, process_s2_bar_cycle
 from engine.strategy.sizing import compute_smart_isolated_leverage
@@ -1174,6 +1174,7 @@ def run_paper_cycle(
             flush = reporter.flush_pending(dry_run=not outbox["configured"])
             cycle_id = db.record_paper_cycle(
                 {
+                    "account_key": account_key,
                     "scanned_at_utc": now_utc.isoformat(),
                     "strategy_version": profile.strategy_version,
                     "git_sha": git_sha,
@@ -1188,9 +1189,14 @@ def run_paper_cycle(
                     "new_entries_count": len(cycle_res["new_entries"]),
                     "closed_count": len(cycle_res["closed_now"]),
                     "errors": errors,
-                }
+                },
+                account_key=account_key,
             )
-            db.record_quote_telemetry(cycle_res["telemetry_rows"], cycle_id=cycle_id)
+            db.record_quote_telemetry(
+                cycle_res["telemetry_rows"],
+                cycle_id=cycle_id,
+                account_key=account_key,
+            )
 
             shortfalls = [
                 r["implementation_shortfall_bps"]

@@ -142,7 +142,19 @@ class PreNycBriefBuilder:
                 pb_snapshots.append((pb, snap, metrics))
 
                 eq = float(metrics.get("equity_usdt", snap.equity_usdt) or pb.initial_equity)
-                net_pct = float(metrics.get("net_return_pct", ((eq - pb.initial_equity) / pb.initial_equity) * 100.0 if pb.initial_equity > 0 else 0.0))
+                mtm_eq = (
+                    float(metrics["mtm_equity_usdt"])
+                    if metrics.get("mtm_equity_usdt") is not None
+                    else eq
+                )
+                net_pct = float(
+                    metrics.get(
+                        "net_return_pct",
+                        ((mtm_eq - pb.initial_equity) / pb.initial_equity) * 100.0
+                        if pb.initial_equity > 0
+                        else 0.0,
+                    )
+                )
                 dd_pct = float(metrics.get("mtm_dd_pct", 0.0))
                 soak = str(metrics.get("soak_status", "PASS"))
                 open_cnt = len(snap.open_positions)
@@ -162,7 +174,7 @@ class PreNycBriefBuilder:
                     f"   [{pb.label}] ({pb.account_key} | {pool_tag} | {snap.source})"
                 )
                 lines.append(
-                    f"     Equity: ${eq:,.2f} ({net_pct:+.2f}%) | MTM DD: {dd_pct:.2f}% | Soak: {soak} | CB Locked: {snap.cb_locked}"
+                    f"     Equity: ${mtm_eq:,.2f} ({net_pct:+.2f}%) | MTM DD: {dd_pct:.2f}% | Soak: {soak} | CB Locked: {snap.cb_locked}"
                 )
                 lines.append(
                     f"     Slots: {open_cnt}/{slot_cap} | Heat: LONG {long_heat:.2f}% / SHORT {short_heat:.2f}% (cap {pb.max_same_dir_heat_pct:.2f}%)"

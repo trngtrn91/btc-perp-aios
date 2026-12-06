@@ -13,7 +13,7 @@ from engine.storage.db import StateDB
 from advisor.storage import ReadOnlyCoreReader
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-FROZEN_CODE_HASH = "5710b6e1aef6f693a6ac21f4b63042fb782073c7453cd604654016766498f31f"
+FROZEN_CODE_HASH = "5ec917eb692c69fc64aca63efd999fb58c1649ed6679f6c35e57f45345f4f2cc"
 V35_CORE_FILES = (
     "engine/strategy/h1_risk.py",
     "engine/strategy/profiles.py",

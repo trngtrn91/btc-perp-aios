@@ -591,7 +591,6 @@ def _simulate_s2_reference(
                 gross = (exit_px - pos["entry"]) * pos["qty"] if pos["is_long"] else (pos["entry"] - exit_px) * pos["qty"]
                 fees = pos["notional"] * fee_rt
                 net = gross - fees + pos["funding_pnl"]
-                net_r = net / pos["risk_usdt"] if pos["risk_usdt"] > 0 else 0.0
                 equity = round(equity + net, 2)
                 st_cb = cb_days[date_utc]
                 st_cb["realized_pnl"] += net

@@ -1135,11 +1135,11 @@ class ReadOnlyCoreReader:
             ).fetchone()
             if active_hit is not None:
                 return str(active_hit["account_key"])
-            latest_hit = conn.execute(
-                "SELECT account_key FROM paper_account_state ORDER BY updated_at_utc DESC LIMIT 1"
+            legacy_hit = conn.execute(
+                "SELECT account_key FROM paper_account_state WHERE account_key IN ('v3.2-cta-core', 'default') ORDER BY updated_at_utc DESC LIMIT 1"
             ).fetchone()
-            if latest_hit is not None:
-                return str(latest_hit["account_key"])
+            if legacy_hit is not None:
+                return str(legacy_hit["account_key"])
         elif requested_key == ACTIVE_PAPER_PROFILE:
             default_hit = conn.execute(
                 "SELECT account_key FROM paper_account_state WHERE account_key = 'default' LIMIT 1"
@@ -1387,8 +1387,16 @@ class ReadOnlyCoreReader:
                         (resolved_key,),
                     ).fetchone()
                     if snap_row is not None:
-                        mtm_eq = float(snap_row["mtm_equity_usdt"] or eq)
-                        dd_pct = float(snap_row["mtm_dd_pct"] or dd_pct)
+                        mtm_eq = (
+                            float(snap_row["mtm_equity_usdt"])
+                            if snap_row["mtm_equity_usdt"] is not None
+                            else eq
+                        )
+                        dd_pct = (
+                            float(snap_row["mtm_dd_pct"])
+                            if snap_row["mtm_dd_pct"] is not None
+                            else dd_pct
+                        )
                 out.update(
                     {
                         "start_equity_usdt": start_eq,
