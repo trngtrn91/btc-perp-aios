@@ -210,20 +210,34 @@ export async function GET() {
     let totalRealizedPnl = 0;
 
     if (tableExists(db, "advisor_paper_positions")) {
+      const hasSignalsTable = tableExists(db, "advisor_signals");
       openPaperRows = db
         .prepare(
-          `SELECT * FROM advisor_paper_positions
-           WHERE status = 'OPEN'
-           ORDER BY opened_at_utc DESC`,
+          hasSignalsTable
+            ? `SELECT p.*, s.parsed_json AS signal_parsed_json
+               FROM advisor_paper_positions p
+               LEFT JOIN advisor_signals s ON s.id = p.signal_id
+               WHERE p.status = 'OPEN'
+               ORDER BY p.opened_at_utc DESC`
+            : `SELECT * FROM advisor_paper_positions
+               WHERE status = 'OPEN'
+               ORDER BY opened_at_utc DESC`,
         )
         .all();
 
       closedPaperRows = db
         .prepare(
-          `SELECT * FROM advisor_paper_positions
-           WHERE status != 'OPEN'
-           ORDER BY closed_at_utc DESC
-           LIMIT 20`,
+          hasSignalsTable
+            ? `SELECT p.*, s.parsed_json AS signal_parsed_json
+               FROM advisor_paper_positions p
+               LEFT JOIN advisor_signals s ON s.id = p.signal_id
+               WHERE p.status != 'OPEN'
+               ORDER BY p.closed_at_utc DESC
+               LIMIT 20`
+            : `SELECT * FROM advisor_paper_positions
+               WHERE status != 'OPEN'
+               ORDER BY closed_at_utc DESC
+               LIMIT 20`,
         )
         .all();
 

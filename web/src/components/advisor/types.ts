@@ -65,6 +65,7 @@ export interface AdvisorPaperPosition {
   mark_price: number | null;
   unrealized_pnl_usdt: number | null;
   unrealized_r: number | null;
+  take_profit: number | null;
 }
 
 export interface SignalAuditItem {

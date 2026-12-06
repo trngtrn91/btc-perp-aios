@@ -274,6 +274,20 @@ export function computeRealizedClose(
   return { totalFees, realizedPnl, realizedR };
 }
 
+export function extractTakeProfit(rawParsedJson: unknown): number | null {
+  if (typeof rawParsedJson !== "string" || !rawParsedJson.trim()) return null;
+  try {
+    const parsed: unknown = JSON.parse(rawParsedJson);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const rawTp = (parsed as Record<string, unknown>).take_profit;
+    if (rawTp === null || rawTp === undefined || typeof rawTp === "boolean") return null;
+    const tp = Number(rawTp);
+    return Number.isFinite(tp) && tp > 0 ? tp : null;
+  } catch {
+    return null;
+  }
+}
+
 export function mapPaperPositionRow(
   row: Record<string, unknown>,
   livePrices: Record<string, number> = {},
@@ -330,6 +344,7 @@ export function mapPaperPositionRow(
     mark_price: liveMark,
     unrealized_pnl_usdt: unrealizedPnl,
     unrealized_r: unrealizedR,
+    take_profit: extractTakeProfit(row.signal_parsed_json),
   };
 }
 
