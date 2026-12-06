@@ -1,0 +1,78 @@
+{
+  "feature": "multi-playbook-dashboard",
+  "branch": "feat/multi-playbook-tabs",
+  "worktree": "../btc-perp-playbooks",
+  "spec": "docs/specs/multi-playbook-dashboard.md",
+  "slices": [
+    {
+      "id": "slice-1-config-db",
+      "title": "config/playbooks.yaml + zero-dep parser + multi-account SQLite schema",
+      "allowed_files": [
+        "config/playbooks.yaml",
+        "engine/strategy/playbooks.py",
+        "engine/storage/db.py",
+        "tests/test_multi_playbook.py"
+      ],
+      "verify_cmd": "python -m unittest tests.test_multi_playbook tests.test_session3_hardening -v",
+      "commit_message": "feat(engine): add playbooks.yaml config loader and multi-account sqlite tables"
+    },
+    {
+      "id": "slice-2-engine-runner-parity",
+      "title": "Single-pass multi-playbook paper runner, cta-s2-500, exchange filters, and parity replay",
+      "allowed_files": [
+        "engine/providers/binance_rest.py",
+        "engine/strategy/s2_playbook.py",
+        "engine/execution/paper_loop.py",
+        "engine/execution/parity_replay.py",
+        "tests/test_advisor_guardrails.py",
+        "tests/test_multi_playbook.py"
+      ],
+      "verify_cmd": "python -m unittest discover -s tests -v",
+      "commit_message": "feat(engine): add single-pass multi-playbook runner, cta-s2-500, and parity replay"
+    },
+    {
+      "id": "slice-3-advisor-telegram",
+      "title": "Multi-playbook OpenBookWatcher, ReadOnlyCoreReader isolation, Pre-NYC brief, and report filters",
+      "allowed_files": [
+        "advisor/config.py",
+        "advisor/storage.py",
+        "advisor/open_book_watcher.py",
+        "advisor/brief_builder.py",
+        "advisor/ingestors/telegram_bot.py",
+        "advisor/cli.py",
+        "tests/test_multi_playbook.py"
+      ],
+      "verify_cmd": "python -m unittest discover -s tests -v",
+      "commit_message": "feat(advisor): add multi-playbook watcher, briefs, and report filters"
+    },
+    {
+      "id": "slice-4-web-dashboard",
+      "title": "Strictly read-only /api/playbooks and segmented Playbook Switcher Tab UI",
+      "allowed_files": [
+        "web/package.json",
+        "web/src/lib/playbooksConfig.ts",
+        "web/src/lib/stateDb.ts",
+        "web/src/lib/advisorDb.ts",
+        "web/src/app/api/playbooks/route.ts",
+        "web/src/app/api/overview/route.ts",
+        "web/src/app/api/paper-scan/route.ts",
+        "web/src/components/NormalizedReturnChart.tsx",
+        "web/src/components/PlaybookCompareView.tsx",
+        "web/src/components/PlaybookDetailView.tsx",
+        "web/src/app/page.tsx"
+      ],
+      "verify_cmd": "Push-Location web; npm.cmd run lint; npx.cmd tsc --noEmit --noUnusedLocals --noUnusedParameters; npm.cmd run build; Pop-Location",
+      "commit_message": "feat(web): add read-only /api/playbooks and multi-playbook tab dashboard"
+    },
+    {
+      "id": "slice-5-sample-seeder",
+      "title": "Reversible worktree-only sample playbooks preview seeder and verification",
+      "allowed_files": [
+        "scripts/sample_playbooks_data.py",
+        "tests/test_multi_playbook.py"
+      ],
+      "verify_cmd": "python -m unittest discover -s tests -v",
+      "commit_message": "feat(scripts): add reversible worktree-only sample playbooks preview seeder"
+    }
+  ]
+}
