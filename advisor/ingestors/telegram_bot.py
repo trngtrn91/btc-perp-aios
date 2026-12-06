@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import threading
 import time
 import urllib.error
@@ -167,9 +168,22 @@ class DropBoxBotService:
         chat_id: str,
         now: datetime,
     ) -> None:
-        fill_price = (
-            float(live_price) if (live_price is not None and float(live_price) > 0.0) else card.entry_ref
-        )
+        if live_price is None or isinstance(live_price, bool):
+            self.bot_client.send_message(
+                chat_id,
+                f"AUTO-BOOK SKIPPED | {card.symbol} ({card.card_id}): Live mark price unavailable",
+            )
+            return
+        try:
+            fill_price = float(live_price)
+        except (TypeError, ValueError):
+            fill_price = 0.0
+        if not math.isfinite(fill_price) or fill_price <= 0.0:
+            self.bot_client.send_message(
+                chat_id,
+                f"AUTO-BOOK SKIPPED | {card.symbol} ({card.card_id}): Live mark price unavailable",
+            )
+            return
         try:
             position = self.db.approve_card_to_paper(
                 card.card_id,

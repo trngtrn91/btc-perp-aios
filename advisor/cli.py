@@ -19,6 +19,7 @@ from advisor.ingestors.telethon_listener import TelethonSignalProcessor, run_tel
 from advisor.llm_client import GeminiRESTClient
 from advisor.market_context import MarketContextProvider
 from advisor.open_book_watcher import OpenBookWatcher, open_book_watcher_loop
+from advisor.position_monitor import AdvisorPositionMonitor, advisor_position_monitor_loop
 from advisor.scheduler import brief_scheduler_loop, run_brief_once
 from advisor.storage import AdvisorDB, ReadOnlyCoreReader
 
@@ -269,6 +270,7 @@ async def _run_daemon_async(config: AdvisorConfig) -> None:
             bot_client=bot_client,
             allowed_user_id=config.allowed_user_id,
         )
+        monitor = AdvisorPositionMonitor(db=db)
         tasks = [
             supervise_async_task("dropbox_bot", lambda: asyncio.to_thread(svc.run_forever)),
             supervise_async_task(
@@ -286,6 +288,13 @@ async def _run_daemon_async(config: AdvisorConfig) -> None:
                 lambda: open_book_watcher_loop(
                     watcher,
                     poll_interval_sec=float(config.open_book_poll_sec),
+                ),
+            ),
+            supervise_async_task(
+                "position_monitor",
+                lambda: advisor_position_monitor_loop(
+                    monitor,
+                    poll_interval_sec=30.0,
                 ),
             ),
         ]
