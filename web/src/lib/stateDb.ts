@@ -63,18 +63,6 @@ export function resolveStateDbPath(): ResolvedStateDb {
   };
 }
 
-export function resolveDataDirReadOnly(): string {
-  const localData = path.join(PROJECT_ROOT, "data");
-  if (fs.existsSync(localData)) {
-    return localData;
-  }
-  const siblingData = path.join(SIBLING_ROOT, "data");
-  if (fs.existsSync(siblingData)) {
-    return siblingData;
-  }
-  return localData;
-}
-
 export async function openStateDbReadOnly(
   resolved: ResolvedStateDb = resolveStateDbPath(),
 ): Promise<NodeSqliteDatabase | null> {
@@ -93,15 +81,18 @@ export function readJsonWithFallback<T = unknown>(relPath: string): T | null {
     try {
       return JSON.parse(fs.readFileSync(localFile, "utf8")) as T;
     } catch {
-      // fall through
+      // fall through only if sibling RO fallback applies
     }
   }
-  const siblingFile = path.join(SIBLING_ROOT, "data", relPath);
-  if (fs.existsSync(siblingFile)) {
-    try {
-      return JSON.parse(fs.readFileSync(siblingFile, "utf8")) as T;
-    } catch {
-      return null;
+  const resolvedDb = resolveStateDbPath();
+  if (resolvedDb.source === "sibling_ro" || resolvedDb.source === "missing") {
+    const siblingFile = path.join(SIBLING_ROOT, "data", relPath);
+    if (fs.existsSync(siblingFile)) {
+      try {
+        return JSON.parse(fs.readFileSync(siblingFile, "utf8")) as T;
+      } catch {
+        return null;
+      }
     }
   }
   return null;

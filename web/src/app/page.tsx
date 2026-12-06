@@ -827,7 +827,7 @@ export default function LivePaperDashboardPage() {
             />
             <TechStatCard
               label="CLOSED TRADES · KILL-SWITCH"
-              value={`${closedTrades.length} · ${paperScan?.circuit_breaker_locked ? "LOCKED" : "CLEAR"}`}
+              value={`${closedTrades.length} · ${(primaryDetail?.summary.cb_locked ?? paperScan?.circuit_breaker_locked) ? "LOCKED" : "CLEAR"}`}
               hint={
                 closedTrades.length > 0
                   ? `Win ${winRate}% · Net ${netReturnPct >= 0 ? "+" : ""}${netReturnPct.toFixed(2)}%`

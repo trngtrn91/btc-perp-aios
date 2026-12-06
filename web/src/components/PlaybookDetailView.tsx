@@ -15,7 +15,14 @@ export function PlaybookDetailView({ detail }: { detail: PlaybookDetailResponse 
   const allocatedMargin = openList.reduce((acc, p) => acc + (p.margin_allocated_usdt ?? 0), 0);
   const freeMargin = Math.max(0, state.equity_usdt - allocatedMargin);
   const maxLegs = config.pyramid_weights.length || 2;
-  const dotCls = config.color_token === "violet" ? "bg-violet-600" : "bg-cyan-500";
+  const dotMap: Record<string, string> = {
+    cyan: "bg-cyan-500",
+    violet: "bg-violet-600",
+    emerald: "bg-emerald-600",
+    amber: "bg-amber-600",
+  };
+  const dotCls = dotMap[config.color_token] ?? "bg-cyan-500";
+  const diagnosticEntries = Object.entries(diagnostics);
 
   const soakStatusBadge =
     summary.soak_guard.status === "KILL_TRIGGERED"
@@ -155,7 +162,7 @@ export function PlaybookDetailView({ detail }: { detail: PlaybookDetailResponse 
                     className="inline-flex items-center gap-1 border border-amber-300 bg-amber-50 px-2 py-0.5 text-[10px] font-semibold text-amber-800"
                   >
                     <ShieldAlert className="h-3 w-3" />
-                    {sym} 0.001 stepSize skip: {count}
+                    {sym} filter skip: {count}
                   </span>
                 ))}
               </div>
@@ -222,7 +229,7 @@ export function PlaybookDetailView({ detail }: { detail: PlaybookDetailResponse 
         {openList.length === 0 ? (
           <div className="font-mono-tech border border-dashed border-[#dde1e7] bg-white/60 px-4 py-10 text-center text-xs text-[#5c6370]">
             {summary.status === "AWAITING_SCAN"
-              ? "// AWAITING SCAN — PLAYBOOK INITIALIZED AT $500.00 WITH 0 POSITIONS"
+              ? `// AWAITING SCAN — PLAYBOOK INITIALIZED AT ${formatUsd(summary.start_equity_usdt)} WITH 0 POSITIONS`
               : "// NO OPEN POSITIONS — WATCHING CORE-6 SIGNALS"}
           </div>
         ) : (
@@ -318,6 +325,69 @@ export function PlaybookDetailView({ detail }: { detail: PlaybookDetailResponse 
           </div>
         )}
       </TechBracketBox>
+
+      {/* Bar Audit Per-Symbol Diagnostics */}
+      {diagnosticEntries.length > 0 ? (
+        <section className="space-y-3">
+          <div className="flex flex-wrap items-end justify-between gap-2 border-b border-[#dde1e7] pb-2">
+            <div>
+              <div className="font-mono-tech text-[10px] tracking-[0.18em] text-[#5c6370] uppercase">
+                // ISOLATED PLAYBOOK BAR AUDIT DIAGNOSTICS
+              </div>
+              <h3 className="text-base font-bold text-[#0b0c0f]">
+                Universe Scanner Status ({diagnosticEntries.length})
+              </h3>
+            </div>
+            <span className="font-mono-tech text-[11px] text-[#5c6370]">
+              {latest_audit?.scanned_at_utc
+                ? `SCANNED ${latest_audit.scanned_at_utc.slice(0, 19).replace("T", " ")} UTC`
+                : "NOT SCANNED YET"}
+            </span>
+          </div>
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+            {diagnosticEntries.map(([sym, diag]) => {
+              const px = diag.live_price ?? diag.close;
+              const blocked = diag.blocking_reason ?? "MONITORED";
+              const isSkipAlert =
+                blocked.startsWith("STALE_BAR") ||
+                blocked.startsWith("ADVERSE_QUOTE_DRIFT") ||
+                blocked.startsWith("MISSING_LIVE_BOOK_TICKER") ||
+                blocked.startsWith("FILTER_") ||
+                blocked.startsWith("EXCHANGE_FILTER") ||
+                blocked.startsWith("SOAK_KILL");
+              return (
+                <TechBracketBox key={sym} className="p-3.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-mono-tech text-xs font-bold text-[#0b0c0f]">{sym}</span>
+                    <StatusBadge
+                      status={diag.macro_bias === "BULL" ? "LONG" : "SHORT"}
+                      label={diag.macro_bias}
+                    />
+                  </div>
+                  <div className="font-mono-tech mt-1.5 flex items-baseline justify-between text-xs">
+                    <span className="tabular-nums font-bold text-[#0b0c0f]">
+                      ${px.toLocaleString("en-US", { maximumFractionDigits: 6 })}
+                    </span>
+                    <span className="tabular-nums text-[10px] text-[#5c6370]">
+                      Close ${diag.close.toLocaleString("en-US", { maximumFractionDigits: 5 })}
+                    </span>
+                  </div>
+                  <div
+                    className={`font-mono-tech mt-2 truncate border px-2 py-1 text-[10px] ${
+                      isSkipAlert
+                        ? "border-amber-300 bg-amber-50 text-amber-900"
+                        : "border-[#dde1e7] bg-white text-[#0b0c0f]"
+                    }`}
+                    title={blocked}
+                  >
+                    {blocked}
+                  </div>
+                </TechBracketBox>
+              );
+            })}
+          </div>
+        </section>
+      ) : null}
 
       {/* Closed Paper Trades */}
       <TechBracketBox className="overflow-hidden">

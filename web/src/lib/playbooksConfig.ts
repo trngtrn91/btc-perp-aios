@@ -28,7 +28,7 @@ export interface PlaybookConfig {
   slip_one_way: number;
 }
 
-const ACCOUNT_KEY_RE = /^[a-zA-Z0-9._-]{1,64}$/;
+const ACCOUNT_KEY_RE = /^[a-z0-9][a-z0-9._-]{1,47}$/;
 
 export function isValidAccountKey(key: string): boolean {
   return ACCOUNT_KEY_RE.test(key);
@@ -83,9 +83,10 @@ function stripInlineComment(line: string): string {
 
 function parseScalar(raw: string): unknown {
   const val = raw.trim();
-  if (val === "" || val === "null" || val === "~") return null;
-  if (val === "true") return true;
-  if (val === "false") return false;
+  const lower = val.toLowerCase();
+  if (val === "" || lower === "null" || val === "~") return null;
+  if (lower === "true") return true;
+  if (lower === "false") return false;
   if (val.startsWith("[") && val.endsWith("]")) {
     const inner = val.slice(1, -1).trim();
     if (!inner) return [];
@@ -122,8 +123,9 @@ function parseScalar(raw: string): unknown {
   ) {
     return val.slice(1, -1);
   }
-  if (/^-?\d+(\.\d+)?$/.test(val)) {
-    return Number(val);
+  if (/^[+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(val)) {
+    const n = Number(val);
+    if (Number.isFinite(n)) return n;
   }
   return val;
 }
@@ -181,7 +183,7 @@ function toPlaybookConfig(raw: Record<string, unknown>): PlaybookConfig | null {
     daily_dd_limit_pct: coerceOptionalNumber(raw.daily_dd_limit_pct),
     max_consecutive_losses: coerceOptionalNumber(raw.max_consecutive_losses),
     enforce_exchange_filters:
-      typeof raw.enforce_exchange_filters === "boolean" ? raw.enforce_exchange_filters : false,
+      typeof raw.enforce_exchange_filters === "boolean" ? raw.enforce_exchange_filters : true,
     soak_kill_mtm_dd_pct: coerceOptionalNumber(raw.soak_kill_mtm_dd_pct),
     soak_kill_liq_max: coerceOptionalNumber(raw.soak_kill_liq_max),
     fee_rt: Number(raw.fee_rt ?? defaults.fee_rt),
@@ -193,8 +195,14 @@ export function parsePlaybooksYaml(text: string): PlaybookConfig[] {
   const entries: Record<string, unknown>[] = [];
   let inPlaybooks = false;
   let current: Record<string, unknown> | null = null;
+  let currentListKey: string | null = null;
+  let listItemIndent: number | null = null;
 
   for (const rawLine of text.split(/\r?\n/)) {
+    const leadingWs = rawLine.slice(0, rawLine.length - rawLine.trimStart().length);
+    if (leadingWs.includes("\t")) {
+      return [defaultPrimaryPlaybook()];
+    }
     const cleaned = stripInlineComment(rawLine);
     const trimmed = cleaned.trim();
     if (!trimmed) continue;
@@ -212,24 +220,42 @@ export function parsePlaybooksYaml(text: string): PlaybookConfig[] {
     }
 
     if (trimmed.startsWith("- ")) {
+      if (current && currentListKey && Array.isArray(current[currentListKey]) && indent > (listItemIndent ?? 0)) {
+        (current[currentListKey] as unknown[]).push(parseScalar(trimmed.slice(2)));
+        continue;
+      }
       if (current) entries.push(current);
       current = {};
+      currentListKey = null;
+      listItemIndent = indent;
       const rest = trimmed.slice(2).trim();
       const colonIdx = rest.indexOf(":");
       if (colonIdx > 0) {
         const key = rest.slice(0, colonIdx).trim();
-        const val = parseScalar(rest.slice(colonIdx + 1));
-        current[key] = val;
+        const valPart = rest.slice(colonIdx + 1).trim();
+        if (valPart === "") {
+          current[key] = [];
+          currentListKey = key;
+        } else {
+          current[key] = parseScalar(valPart);
+        }
       }
       continue;
     }
 
+    currentListKey = null;
     if (current) {
       const colonIdx = trimmed.indexOf(":");
       if (colonIdx > 0) {
         const key = trimmed.slice(0, colonIdx).trim();
-        const val = parseScalar(trimmed.slice(colonIdx + 1));
-        current[key] = val;
+        const valPart = trimmed.slice(colonIdx + 1).trim();
+        if (valPart === "") {
+          current[key] = [];
+          currentListKey = key;
+          listItemIndent = indent;
+        } else {
+          current[key] = parseScalar(valPart);
+        }
       }
     }
   }

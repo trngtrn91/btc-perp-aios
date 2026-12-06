@@ -38,6 +38,22 @@ function asNumber(val: unknown, fallback = 0): number {
   return Number.isFinite(n) ? n : fallback;
 }
 
+const KNOWN_TABLES = new Set([
+  "paper_account_state",
+  "paper_positions",
+  "paper_trades",
+  "paper_cycles",
+  "paper_bar_audits",
+  "paper_equity_snapshots",
+  "daily_risk_state",
+]);
+
+function tableHasColumn(db: NodeSqliteDatabase, tableName: string, columnName: string): boolean {
+  if (!KNOWN_TABLES.has(tableName)) return false;
+  const rows = db.prepare(`PRAGMA table_info(${tableName})`).all();
+  return rows.some((r) => String(r.name ?? "") === columnName);
+}
+
 function computePositionUnrealizedPnl(
   pos: PlaybookPositionPayload,
   markPrice: number | null,
@@ -174,9 +190,15 @@ function loadPlaybookFromDb(
         .all(accountKey);
     }
     if (tableExists(db, "paper_cycles")) {
-      cycleRow = db
-        .prepare("SELECT * FROM paper_cycles WHERE account_key = ? ORDER BY id DESC LIMIT 1")
-        .get(accountKey);
+      if (tableHasColumn(db, "paper_cycles", "account_key")) {
+        cycleRow = db
+          .prepare("SELECT * FROM paper_cycles WHERE account_key = ? ORDER BY id DESC LIMIT 1")
+          .get(accountKey);
+      } else if (cfg.is_primary) {
+        cycleRow = db
+          .prepare("SELECT * FROM paper_cycles WHERE strategy_version = ? ORDER BY id DESC LIMIT 1")
+          .get(cfg.profile_name ?? accountKey);
+      }
     }
     if (tableExists(db, "paper_bar_audits")) {
       auditRow = db
@@ -188,7 +210,7 @@ function loadPlaybookFromDb(
     if (tableExists(db, "paper_equity_snapshots")) {
       snapshotRows = db
         .prepare(
-          "SELECT * FROM paper_equity_snapshots WHERE account_key = ? ORDER BY bar_close_ms ASC, scanned_at_utc ASC",
+          "SELECT * FROM (SELECT * FROM paper_equity_snapshots WHERE account_key = ? ORDER BY bar_close_ms DESC, scanned_at_utc DESC LIMIT 1000) ORDER BY bar_close_ms ASC, scanned_at_utc ASC",
         )
         .all(accountKey);
     }

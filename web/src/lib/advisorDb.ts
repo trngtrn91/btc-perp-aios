@@ -135,12 +135,19 @@ export function resolveEnvConfig(key: string, fallback: string): string {
 }
 
 export function resolveDbPath(): { absolute: string; display: string } {
-  const configuredEnv = process.env.ADVISOR_DB_PATH?.trim() || readDotEnvValue("ADVISOR_DB_PATH")?.trim();
-  const configured = configuredEnv || DEFAULT_DB_REL;
+  const configured = resolveEnvConfig("ADVISOR_DB_PATH", DEFAULT_DB_REL);
   const absolute = path.isAbsolute(configured)
     ? configured
     : path.resolve(PROJECT_ROOT, configured);
-  if (!configuredEnv && !fs.existsSync(absolute)) {
+  const display = path.relative(PROJECT_ROOT, absolute) || configured;
+  return { absolute, display: display.replace(/\\/g, "/") };
+}
+
+export function resolveAdvisorDbReadOnlyPath(): { absolute: string; display: string } {
+  const local = resolveDbPath();
+  const configuredEnv =
+    process.env.ADVISOR_DB_PATH?.trim() || readDotEnvValue("ADVISOR_DB_PATH")?.trim();
+  if (!configuredEnv && !fs.existsSync(local.absolute)) {
     const sibling = path.resolve(PROJECT_ROOT, "..", "btc-perp-aios", "data", "advisor.sqlite");
     if (fs.existsSync(sibling)) {
       return {
@@ -149,8 +156,7 @@ export function resolveDbPath(): { absolute: string; display: string } {
       };
     }
   }
-  const display = path.relative(PROJECT_ROOT, absolute) || configured;
-  return { absolute, display: display.replace(/\\/g, "/") };
+  return local;
 }
 
 export async function openAdvisorDbReadOnly(dbPath: string): Promise<NodeSqliteDatabase> {
@@ -161,6 +167,16 @@ export async function openAdvisorDbReadOnly(dbPath: string): Promise<NodeSqliteD
 }
 
 export async function openAdvisorDbReadWrite(dbPath: string): Promise<NodeSqliteDatabase> {
+  const configuredEnv =
+    process.env.ADVISOR_DB_PATH?.trim() || readDotEnvValue("ADVISOR_DB_PATH")?.trim();
+  const resolved = path.resolve(dbPath);
+  const normalized = resolved.toLowerCase().replace(/\\/g, "/");
+  const projNorm = PROJECT_ROOT.toLowerCase().replace(/\\/g, "/");
+  if (!configuredEnv && normalized.includes("/btc-perp-aios/") && !projNorm.endsWith("/btc-perp-aios")) {
+    throw new Error(
+      `REFUSED: openAdvisorDbReadWrite blocked sibling production DB path: ${resolved}`,
+    );
+  }
   const { DatabaseSync } = await loadNodeSqlite();
   const db = new DatabaseSync(dbPath, { timeout: 15000 });
   db.exec("PRAGMA busy_timeout=15000; PRAGMA foreign_keys=ON;");

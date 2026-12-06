@@ -2,7 +2,7 @@
 
 import { Layers, Sparkles } from "lucide-react";
 import { StatusBadge, TechBracketBox } from "@/components/ui/TechPrimitives";
-import type { PlaybookConfig, PlaybooksCompareResponse, PlaybookSummary } from "@/lib/playbooksConfig";
+import type { PlaybooksCompareResponse, PlaybookSummary } from "@/lib/playbooksConfig";
 import { formatUsd } from "@/lib/format";
 import { NormalizedReturnChart } from "./NormalizedReturnChart";
 
@@ -26,7 +26,6 @@ export function PlaybookCompareView({
 }: {
   data: PlaybooksCompareResponse;
   onSelectPlaybook: (accountKey: string) => void;
-  configsByKey?: Record<string, PlaybookConfig>;
 }) {
   const chartSeries = data.playbooks.map((pb) => ({
     account_key: pb.account_key,
