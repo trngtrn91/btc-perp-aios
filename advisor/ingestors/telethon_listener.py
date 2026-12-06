@@ -263,13 +263,22 @@ async def run_telethon_listener(config: AdvisorConfig, processor: TelethonSignal
         chat_title = str(
             getattr(chat, "title", None) or (chat_usernames[0] if chat_usernames else "") or ""
         )
-        await asyncio.to_thread(
-            processor.process_message,
-            chat_id=cid,
-            chat_name=chat_title,
-            message_id=str(getattr(event, "id", "")),
-            text=text,
-        )
+        mid = str(getattr(event, "id", ""))
+        try:
+            res = await asyncio.to_thread(
+                processor.process_message,
+                chat_id=cid,
+                chat_name=chat_title,
+                message_id=mid,
+                text=text,
+            )
+            if isinstance(res, dict) and res.get("status") == "RATE_LIMITED":
+                print(
+                    f"[advisor.listen] RATE_LIMITED chat={chat_title or cid} msg={mid}",
+                    flush=True,
+                )
+        except Exception as exc:
+            print(f"[advisor.listen] process_message error ({cid}/{mid}): {exc}", flush=True)
 
     await client.start()
     try:

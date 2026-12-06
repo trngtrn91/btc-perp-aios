@@ -1433,3 +1433,32 @@ class ReadOnlyCoreReader:
             "open_positions": [],
             "recent_trades": [],
         }
+
+    def load_stale_bar_skips(self) -> list[dict[str, Any]]:
+        """Read-only inspection of latest Core scan cache for STALE_BAR_MISSED_CLOSE blocks."""
+        scan_latest = self._read_json_optional(self.core_data_dir / "cache" / "paper_scan_latest.json")
+        if not isinstance(scan_latest, dict):
+            return []
+        diagnostics = scan_latest.get("diagnostics")
+        if not isinstance(diagnostics, dict):
+            return []
+        scanned_at = str(scan_latest.get("scanned_at_utc") or "")
+        skips: list[dict[str, Any]] = []
+        for sym, diag in sorted(diagnostics.items()):
+            if not isinstance(diag, dict):
+                continue
+            reason = str(diag.get("blocking_reason") or "")
+            if not reason.startswith("STALE_BAR_MISSED_CLOSE"):
+                continue
+            bar_close_ms = int(diag.get("bar_close_ms") or 0)
+            if bar_close_ms <= 0:
+                continue
+            skips.append(
+                {
+                    "symbol": str(sym).upper().strip(),
+                    "bar_close_ms": bar_close_ms,
+                    "blocking_reason": reason,
+                    "scanned_at_utc": scanned_at,
+                }
+            )
+        return skips
