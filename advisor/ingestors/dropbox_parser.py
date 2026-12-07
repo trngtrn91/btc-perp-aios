@@ -25,8 +25,6 @@ from advisor.ingestors.signal_extractor import (
     build_image_parts_for_llm as _build_image_parts_for_llm,
     detect_image_mime as _detect_image_mime,
     extract_explicit_levels,
-    extract_trade_signal,
-    passes_signal_prefilter,
 )
 from advisor.llm_client import LLMClient, LLMQuotaExceededError
 from advisor.models import Direction, IntelBias, IntelItem, IntelSourceType
@@ -35,7 +33,6 @@ ALLOWED_X_HOSTS = frozenset({"x.com", "www.x.com", "twitter.com", "www.twitter.c
 ALLOWED_YT_HOSTS = frozenset({"youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be"})
 ALLOWED_FETCH_HOSTS = ALLOWED_X_HOSTS | ALLOWED_YT_HOSTS | frozenset({"publish.x.com", "r.jina.ai"})
 ALLOWED_IMAGE_HOSTS = frozenset({"pbs.twimg.com", "ton.twimg.com"})
-_ = (MAX_IMAGE_BYTES, _detect_image_mime, _build_image_parts_for_llm, extract_trade_signal, passes_signal_prefilter)
 IMAGE_FETCH_TIMEOUT_SEC = 10
 
 _URL_RE = re.compile(r"https?://[^\s<>'\"]+")

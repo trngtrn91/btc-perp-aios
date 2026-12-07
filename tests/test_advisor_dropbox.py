@@ -1027,23 +1027,28 @@ class TestAdvisorDropbox(unittest.TestCase):
         self.assertEqual(item_quota.chart_status, "NONE")
 
     def test_dropbox_bot_download_file_bytes_guards_and_redaction(self) -> None:
+        import http.client
         import io
-        import urllib.error
+
+        from advisor.ingestors.telegram_bot import _NoRedirectHandler
 
         token = "999888:SECRET_BOT_TOKEN_XYZ"
         client = TelegramBotClient(token)
         png_bytes = b"\x89PNG\r\n\x1a\n" + b"tg-photo-payload"
 
-        # 1) Happy path getFile + /file/bot<token>/<file_path>
-        def fake_urlopen_ok(req: object, timeout: float = 10.0):
+        # 1) Happy path getFile + OpenerDirector.open (/file/bot<token>/<file_path>)
+        def fake_getfile_ok(req: object, timeout: float = 10.0):
+            self.assertIn("getFile", getattr(req, "full_url", str(req)))
+            return io.BytesIO(b'{"ok": true, "result": {"file_path": "photos/file_1.png", "file_size": 24}}')
+
+        def fake_file_open_ok(self_opener: object, req: object, timeout: float = 10.0):
             url = getattr(req, "full_url", str(req))
-            if "getFile" in url:
-                return io.BytesIO(b'{"ok": true, "result": {"file_path": "photos/file_1.png"}}')
             self.assertIn(f"/file/bot{token}/photos/file_1.png", url)
             return io.BytesIO(png_bytes)
 
-        with patch("urllib.request.urlopen", side_effect=fake_urlopen_ok):
-            got, mime = client.download_file_bytes("file-id-1")
+        with patch("urllib.request.urlopen", side_effect=fake_getfile_ok):
+            with patch("urllib.request.OpenerDirector.open", autospec=True, side_effect=fake_file_open_ok):
+                got, mime = client.download_file_bytes("file-id-1")
         self.assertEqual(got, png_bytes)
         self.assertEqual(mime, "image/png")
 
@@ -1056,39 +1061,67 @@ class TestAdvisorDropbox(unittest.TestCase):
                 client.download_file_bytes("file-bad-path")
 
         # 3) Oversized file (> MAX_IMAGE_BYTES) rejected
-        def fake_urlopen_big(req: object, timeout: float = 10.0):
-            url = getattr(req, "full_url", str(req))
-            if "getFile" in url:
-                return io.BytesIO(b'{"ok": true, "result": {"file_path": "photos/big.png"}}')
-            return io.BytesIO(b"\x89PNG\r\n\x1a\n" + (b"z" * (MAX_IMAGE_BYTES + 100)))
-
-        with patch("urllib.request.urlopen", side_effect=fake_urlopen_big):
-            with self.assertRaises(ValueError):
-                client.download_file_bytes("file-big")
+        with patch(
+            "urllib.request.urlopen",
+            return_value=io.BytesIO(b'{"ok": true, "result": {"file_path": "photos/big.png"}}'),
+        ):
+            with patch(
+                "urllib.request.OpenerDirector.open",
+                autospec=True,
+                return_value=io.BytesIO(b"\x89PNG\r\n\x1a\n" + (b"z" * (MAX_IMAGE_BYTES + 100))),
+            ):
+                with self.assertRaises(ValueError):
+                    client.download_file_bytes("file-big")
 
         # 4) Magic-byte check rejects non-image payload
-        def fake_urlopen_html(req: object, timeout: float = 10.0):
-            url = getattr(req, "full_url", str(req))
-            if "getFile" in url:
-                return io.BytesIO(b'{"ok": true, "result": {"file_path": "photos/fake.png"}}')
-            return io.BytesIO(b"<html>not an image</html>")
+        with patch(
+            "urllib.request.urlopen",
+            return_value=io.BytesIO(b'{"ok": true, "result": {"file_path": "photos/fake.png"}}'),
+        ):
+            with patch(
+                "urllib.request.OpenerDirector.open",
+                autospec=True,
+                return_value=io.BytesIO(b"<html>not an image</html>"),
+            ):
+                with self.assertRaises(ValueError):
+                    client.download_file_bytes("file-html")
 
-        with patch("urllib.request.urlopen", side_effect=fake_urlopen_html):
-            with self.assertRaises(ValueError):
-                client.download_file_bytes("file-html")
+        # 5) _NoRedirectHandler blocks 3xx redirects
+        handler = _NoRedirectHandler()
+        with self.assertRaises(ValueError):
+            handler.redirect_request(
+                urllib.request.Request("https://api.telegram.org/file/bot/x.png"),
+                io.BytesIO(b""),
+                302,
+                "Found",
+                {},
+                "https://evil.example/payload.png",
+            )
 
-        # 5) Token redacted on network failure
-        def fake_urlopen_err(req: object, timeout: float = 10.0):
-            url = getattr(req, "full_url", str(req))
-            if "getFile" in url:
-                return io.BytesIO(b'{"ok": true, "result": {"file_path": "photos/err.png"}}')
-            raise urllib.error.URLError(f"failed fetching https://api.telegram.org/file/bot{token}/photos/err.png")
+        # 6) Token redacted on HTTPException / URLError
+        with patch(
+            "urllib.request.urlopen",
+            side_effect=lambda *a, **kw: io.BytesIO(b'{"ok": true, "result": {"file_path": "photos/err.png"}}'),
+        ):
+            with patch(
+                "urllib.request.OpenerDirector.open",
+                autospec=True,
+                side_effect=http.client.IncompleteRead(b"", 100),
+            ):
+                with self.assertRaises(RuntimeError):
+                    client.download_file_bytes("file-incomplete")
 
-        with patch("urllib.request.urlopen", side_effect=fake_urlopen_err):
-            with self.assertRaises(RuntimeError) as ctx:
-                client.download_file_bytes("file-err")
-        self.assertNotIn(token, str(ctx.exception))
-        self.assertIn("<REDACTED>", str(ctx.exception))
+            with patch(
+                "urllib.request.OpenerDirector.open",
+                autospec=True,
+                side_effect=urllib.error.URLError(
+                    f"failed fetching https://api.telegram.org/file/bot{token}/photos/err.png"
+                ),
+            ):
+                with self.assertRaises(RuntimeError) as ctx:
+                    client.download_file_bytes("file-err")
+            self.assertNotIn(token, str(ctx.exception))
+            self.assertIn("<REDACTED>", str(ctx.exception))
 
     def test_dropbox_bot_message_photo_cmp_and_unlabeled_chart(self) -> None:
         png_bytes = b"\x89PNG\r\n\x1a\n" + b"tg-dropbox-photo"
@@ -1101,9 +1134,23 @@ class TestAdvisorDropbox(unittest.TestCase):
                 return png_bytes, "image/png"
 
         class _VisionDropBoxLLM:
+            def __init__(self) -> None:
+                self.text_calls = 0
+
             def extract_json_with_images(
                 self, system_prompt: str, user_content: str, images: list[object], *, max_chars: int = 8000
             ) -> dict[str, object]:
+                if "quota" in user_content.lower():
+                    raise LLMQuotaExceededError("Daily LLM quota reached")
+                if "meme" in user_content.lower():
+                    return {
+                        "is_trade_signal": False,
+                        "ticker": "BTCUSDT",
+                        "direction": "LONG",
+                        "has_legible_price_axis": True,
+                        "confidence": 0.1,
+                        "notes": "non-setup meme",
+                    }
                 if "unlabeled" in user_content.lower():
                     return {
                         "is_trade_signal": False,
@@ -1126,6 +1173,10 @@ class TestAdvisorDropbox(unittest.TestCase):
                     "has_legible_price_axis": True,
                     "confidence": 0.94,
                 }
+
+            def extract_json(self, system_prompt: str, user_content: str, *, max_chars: int = 8000) -> dict[str, object]:
+                self.text_calls += 1
+                return {}
 
         class _Btc46kProvider:
             def get_symbol_context(self, symbol: str, **kwargs: object) -> SymbolMarketSnapshot:
@@ -1155,13 +1206,14 @@ class TestAdvisorDropbox(unittest.TestCase):
             db = AdvisorDB(root / "advisor.sqlite")
             try:
                 bot = _PhotoBotClient()
+                v_llm = _VisionDropBoxLLM()
                 svc = DropBoxBotService(
                     config=self._make_cfg(root),
                     db=db,
                     bot_client=bot,  # type: ignore[arg-type]
                     core_reader=_FakeCoreReader(),
                     market_provider=_Btc46kProvider(),
-                    llm_client=_VisionDropBoxLLM(),  # type: ignore[arg-type]
+                    llm_client=v_llm,  # type: ignore[arg-type]
                 )
 
                 # Case 1: Unlabeled chart photo -> INTEL_ONLY + /grade hint, zero signals/cards/positions
@@ -1186,7 +1238,45 @@ class TestAdvisorDropbox(unittest.TestCase):
                 self.assertEqual(len(db.list_open_paper_positions()), 0)
                 self.assertEqual(len(db.list_recent_signals(datetime(2026, 12, 5, 0, 0, tzinfo=timezone.utc), now)), 0)
 
-                # Case 2: @ CMP caption + Binance screenshot -> PASS card + auto-open
+                # Case 2: is_trade_signal=False meme photo with setup words -> NO fallback extract_json call, NO open
+                svc.handle_update(
+                    {
+                        "update_id": 52,
+                        "message": {
+                            "message_id": 502,
+                            "from": {"id": 123456},
+                            "chat": {"id": 123456},
+                            "caption": "BTC LONG meme joke SL 40000",
+                            "photo": [{"file_id": "photo-meme"}],
+                        },
+                    },
+                    now_utc=now,
+                )
+                self.assertEqual(len(bot.sent), 2)
+                self.assertIn("No readable trade setup in photo/caption", bot.sent[1][1])
+                self.assertEqual(v_llm.text_calls, 0)
+                self.assertEqual(len(db.list_open_paper_positions()), 0)
+
+                # Case 3: LLMQuotaExceededError on message.photo -> fails closed with /grade hint, NO auto-open
+                svc.handle_update(
+                    {
+                        "update_id": 53,
+                        "message": {
+                            "message_id": 503,
+                            "from": {"id": 123456},
+                            "chat": {"id": 123456},
+                            "caption": "Long $BTC @ CMP quota test",
+                            "photo": [{"file_id": "photo-quota"}],
+                        },
+                    },
+                    now_utc=now,
+                )
+                self.assertEqual(len(bot.sent), 3)
+                self.assertIn("Photo extraction skipped", bot.sent[2][1])
+                self.assertEqual(v_llm.text_calls, 0)
+                self.assertEqual(len(db.list_open_paper_positions()), 0)
+
+                # Case 4: @ CMP caption + Binance screenshot -> PASS card + auto-open
                 svc.handle_update(
                     {
                         "update_id": 51,
@@ -1200,10 +1290,10 @@ class TestAdvisorDropbox(unittest.TestCase):
                     },
                     now_utc=now,
                 )
-                self.assertEqual(len(bot.sent), 3)
-                self.assertIn("PASS | MANUAL EXECUTION CARD", bot.sent[1][1])
-                self.assertIn("46,880.6", bot.sent[1][1])
-                self.assertIn("OPEN BOOK | OPENED [ADVISOR]", bot.sent[2][1])
+                self.assertEqual(len(bot.sent), 5)
+                self.assertIn("PASS | MANUAL EXECUTION CARD", bot.sent[3][1])
+                self.assertIn("46,880.6", bot.sent[3][1])
+                self.assertIn("OPEN BOOK | OPENED [ADVISOR]", bot.sent[4][1])
                 self.assertEqual(len(db.list_open_paper_positions()), 1)
             finally:
                 db.close()

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import http.client
 import inspect
 import json
 import math
@@ -36,6 +37,21 @@ from advisor.market_context import MarketContextProvider
 from advisor.models import IntelItem, ManualExecutionCard, ParsedSignal
 from advisor.open_book_watcher import format_open_book_opened
 from advisor.storage import AdvisorDB, ReadOnlyCoreReader
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse HTTP redirects on Telegram file downloads so Bot tokens/fetches stay pinned."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        raise ValueError(f"Redirects are not allowed for Telegram file downloads (HTTP {code})")
 
 
 class BotNotifier(Protocol):
@@ -134,7 +150,12 @@ class TelegramBotClient:
         if not clean_id:
             raise ValueError("Missing Telegram file_id")
         meta = self._api_call("getFile", {"file_id": clean_id}, timeout=timeout)
-        file_path = str((meta or {}).get("file_path") or "").strip()
+        if not isinstance(meta, dict):
+            raise ValueError("Invalid getFile response payload")
+        declared_size = meta.get("file_size")
+        if isinstance(declared_size, int) and declared_size > max_bytes:
+            raise ValueError(f"Telegram file exceeds {max_bytes} bytes")
+        file_path = str(meta.get("file_path") or "").strip()
         if (
             not file_path
             or file_path.startswith("/")
@@ -144,10 +165,19 @@ class TelegramBotClient:
             raise ValueError("Invalid Telegram file_path")
         url = f"https://api.telegram.org/file/bot{self.bot_token}/{file_path}"
         req = urllib.request.Request(url, method="GET")
+        opener = urllib.request.build_opener(_NoRedirectHandler())
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with opener.open(req, timeout=timeout) as resp:
                 raw = resp.read(max_bytes + 1)
-        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError) as exc:
+        except ValueError:
+            raise
+        except (
+            urllib.error.HTTPError,
+            urllib.error.URLError,
+            http.client.HTTPException,
+            TimeoutError,
+            OSError,
+        ) as exc:
             raise RuntimeError(self._redact(f"Telegram file download failed: {exc}")) from None
         if len(raw) > max_bytes:
             raise ValueError(f"Telegram file exceeds {max_bytes} bytes")
@@ -590,7 +620,7 @@ class DropBoxBotService:
                 try:
                     image_bytes, mime_type = self.bot_client.download_file_bytes(file_id)  # type: ignore[attr-defined]
                 except Exception as exc:
-                    print(f"[advisor.bot] photo download degraded ({file_id}): {exc}")
+                    print(f"[advisor.bot] photo download degraded ({file_id}): {exc}", flush=True)
                     image_bytes, mime_type = None, None
 
             try:
@@ -602,18 +632,6 @@ class DropBoxBotService:
                     reraise_quota_error=True,
                 )
             except LLMQuotaExceededError as exc:
-                if passes_signal_prefilter(text):
-                    reply, card, live_px = self._grade_and_format(
-                        text, msg_id, chat_id, now, prefer_deterministic=True
-                    )
-                    self._dispatch_graded_outcome(
-                        rendered_text=reply,
-                        card=card,
-                        live_price=live_px,
-                        chat_id=chat_id,
-                        now=now,
-                    )
-                    return
                 self.bot_client.send_message(
                     chat_id,
                     f"Photo extraction skipped ({exc}). Reply with /grade <SYMBOL> <LONG|SHORT> EP: <price> SL: <price> TP: <price> to grade.",
@@ -657,17 +675,6 @@ class DropBoxBotService:
                     chat_id,
                     now,
                 )
-                self._dispatch_graded_outcome(
-                    rendered_text=reply,
-                    card=card,
-                    live_price=live_px,
-                    chat_id=chat_id,
-                    now=now,
-                )
-                return
-
-            if passes_signal_prefilter(text):
-                reply, card, live_px = self._grade_and_format(text, msg_id, chat_id, now)
                 self._dispatch_graded_outcome(
                     rendered_text=reply,
                     card=card,

@@ -334,9 +334,10 @@ class TestAdvisorTelethonListener(unittest.TestCase):
             def get_macro_evaluation(self, **kwargs: object) -> dict[str, object]:
                 return {"regime": "ALLOW", "size_multiplier": 1.0, "rationale": "OK", "next_event": None}
 
-        # 1) Prefilter & bounded in-memory photo helper
+        # 1) Prefilter & bounded in-memory photo helper (including timeout & non-image rejection)
         self.assertTrue(passes_telethon_media_prefilter("Long $BTC @ CMP", has_photo=True))
         self.assertTrue(passes_telethon_media_prefilter("", has_photo=True))
+        self.assertFalse(passes_telethon_media_prefilter("gm everyone, coffee time!", has_photo=True))
         self.assertFalse(passes_telethon_media_prefilter("gm everyone, coffee time!", has_photo=False))
 
         class _OkMsg:
@@ -351,12 +352,31 @@ class TestAdvisorTelethonListener(unittest.TestCase):
             async def download_media(self, file: object = None) -> bytes:
                 return b"\x89PNG\r\n\x1a\n" + (b"x" * (MAX_IMAGE_BYTES + 10))
 
+        class _BadMagicMsg:
+            photo = object()
+
+            async def download_media(self, file: object = None) -> bytes:
+                return b"<html>not an image</html>"
+
+        class _SlowMsg:
+            photo = object()
+
+            async def download_media(self, file: object = None) -> bytes:
+                await asyncio.sleep(0.2)
+                return png_bytes
+
         got_bytes, got_mime = asyncio.run(download_telethon_photo_bytes(_OkMsg()))
         self.assertEqual(got_bytes, png_bytes)
         self.assertEqual(got_mime, "image/png")
         bad_bytes, bad_mime = asyncio.run(download_telethon_photo_bytes(_OversizeMsg()))
         self.assertIsNone(bad_bytes)
         self.assertIsNone(bad_mime)
+        magic_bytes, magic_mime = asyncio.run(download_telethon_photo_bytes(_BadMagicMsg()))
+        self.assertIsNone(magic_bytes)
+        self.assertIsNone(magic_mime)
+        slow_bytes, slow_mime = asyncio.run(download_telethon_photo_bytes(_SlowMsg(), timeout_sec=0.01))
+        self.assertIsNone(slow_bytes)
+        self.assertIsNone(slow_mime)
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

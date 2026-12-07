@@ -359,6 +359,64 @@ class TestAdvisorSignalExtractor(unittest.TestCase):
                 reraise_quota_error=True,
             )
 
+    def test_review_hardening_fail_closed_axis_dca_at_and_no_retry_on_error(self) -> None:
+        png_bytes = b"\x89PNG\r\n\x1a\n" + b"hardening-chart"
+
+        # 1) Omitted (None) and string "false" has_legible_price_axis fail closed (no guessed prices)
+        for bad_axis in (None, "false", 0):
+            llm_bad = _FakeLLM(
+                {
+                    "is_trade_signal": True,
+                    "ticker": "BTCUSDT",
+                    "direction": "LONG",
+                    "entry_price": 46000.0,
+                    "stop_loss": 44500.0,
+                    "take_profit": 50000.0,
+                    "has_legible_price_axis": bad_axis,
+                    "confidence": 0.9,
+                }
+            )
+            res = extract_signal_from_text_and_image(
+                "Looking at $BTC setup here",
+                png_bytes,
+                "image/png",
+                llm_client=llm_bad,
+            )
+            self.assertFalse(res.is_trade_signal)
+            self.assertTrue(res.image_unpriced)
+            self.assertIsNone(res.entry_low)
+            self.assertIsNone(res.stop_loss)
+
+        # 2) "2nd EP @ 45600" masked cleanly as DCA without overwriting primary @ CMP entry
+        det_at = parse_signal_deterministic_fallback("Long $BTC @ CMP\n2nd EP @ 45600")
+        self.assertTrue(det_at.is_trade_signal)
+        self.assertIsNone(det_at.entry_low)
+        self.assertEqual(det_at.dca_levels, (45600.0,))
+
+        # 3) Non-quota vision exception degrades directly to deterministic fallback with ZERO extract_json call
+        class _VisionErrOnlyLLM:
+            def __init__(self) -> None:
+                self.text_calls = 0
+
+            def extract_json_with_images(self, *args: object, **kwargs: object) -> dict[str, object]:
+                raise RuntimeError("transient 503 error")
+
+            def extract_json(self, *args: object, **kwargs: object) -> dict[str, object]:
+                self.text_calls += 1
+                return {}
+
+        err_llm = _VisionErrOnlyLLM()
+        degraded = extract_signal_from_text_and_image(
+            "Shorting $BTC now. SL: $48.8K, TP: $38.5K",
+            png_bytes,
+            "image/png",
+            llm_client=err_llm,  # type: ignore[arg-type]
+        )
+        self.assertEqual(err_llm.text_calls, 0)
+        self.assertTrue(degraded.is_trade_signal)
+        self.assertEqual(degraded.stop_loss, 48800.0)
+        self.assertEqual(degraded.take_profit, 38500.0)
+
 
 if __name__ == "__main__":
     unittest.main()

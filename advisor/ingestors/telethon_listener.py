@@ -24,23 +24,24 @@ from advisor.storage import AdvisorDB, ReadOnlyCoreReader
 
 
 def passes_telethon_media_prefilter(text: str, *, has_photo: bool) -> bool:
-    """Allow signal-prefiltered text or short/empty-captioned chart photos from watched groups."""
+    """Allow signal-prefiltered captions or captionless chart photos from watched groups."""
     if not has_photo:
         return passes_signal_prefilter(text)
     clean = (text or "").strip()
-    return passes_signal_prefilter(clean) or len(clean) <= 200
+    return (not clean) or passes_signal_prefilter(clean)
 
 
 async def download_telethon_photo_bytes(
     message: Any,
     *,
     max_bytes: int = MAX_IMAGE_BYTES,
+    timeout_sec: float = 15.0,
 ) -> tuple[bytes | None, str | None]:
-    """Download a Telethon message photo in memory (read-only) with <=5MB & magic-byte guards."""
+    """Download a Telethon message photo in memory (read-only) with timeout, <=5MB & magic-byte guards."""
     if getattr(message, "photo", None) is None:
         return None, None
     try:
-        raw = await message.download_media(file=bytes)
+        raw = await asyncio.wait_for(message.download_media(file=bytes), timeout=timeout_sec)
         if not isinstance(raw, (bytes, bytearray)):
             return None, None
         raw_bytes = bytes(raw)
@@ -55,6 +56,9 @@ async def download_telethon_photo_bytes(
             print("[advisor.listen] photo download degraded (unsupported image magic bytes)", flush=True)
             return None, None
         return raw_bytes, mime
+    except TimeoutError:
+        print(f"[advisor.listen] photo download degraded (timeout > {timeout_sec:.0f}s)", flush=True)
+        return None, None
     except Exception as exc:
         print(f"[advisor.listen] photo download degraded ({exc})", flush=True)
         return None, None
@@ -340,6 +344,8 @@ async def run_telethon_listener(config: AdvisorConfig, processor: TelethonSignal
             getattr(chat, "title", None) or (chat_usernames[0] if chat_usernames else "") or ""
         )
         mid = str(getattr(event, "id", ""))
+        if await asyncio.to_thread(processor.db.has_signal, cid, mid):
+            return
         image_bytes: bytes | None = None
         mime_type: str | None = None
         if has_photo and passes_telethon_media_prefilter(text, has_photo=True):

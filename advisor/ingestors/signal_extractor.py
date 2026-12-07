@@ -47,7 +47,7 @@ _TICKER_TOKEN_RE = re.compile(
     r"(?i)(?:\$([A-Z0-9]{2,12})\b|\b([A-Z0-9]{2,12})(?:/USDT|USDT\.P|USDT|-PERP)\b|\b(BTC|ETH|SOL|BNB|XRP|LINK|DOGE|PEPE|1000PEPE|ZEC|AVAX|ADA|SUI)\b)"
 )
 _DCA_LEVEL_RE = re.compile(
-    rf"(?i)\b(?:2nd|3rd|4th|5th|dca|secondary|add(?:itional)?)\s*(?:ep|entry(?:\s*price)?|buy|sell|add)?\s*[:=\-\s]+\$?{_NUM_TOKEN}"
+    rf"(?i)\b(?:2nd|3rd|4th|5th|dca|secondary|add(?:itional)?)\s*(?:ep|entry(?:\s*price)?|buy|sell|add)?\s*[:=\-@\s]+\$?{_NUM_TOKEN}"
 )
 _ENTRY_RANGE_RE = re.compile(
     rf"(?i)(?:\b(?:ep|entry_price|entry(?:\s+points?)?(?:\s+at)?|enter|zone)\b|(?<![A-Za-z0-9_])@)\s*[:=\s]?\s*\$?{_NUM_TOKEN}\s*(?:-|to)\s*\$?{_NUM_TOKEN}"
@@ -217,7 +217,7 @@ def validate_signal_payload(
     raw_ticker = str(raw.get("ticker") or "").strip()
     norm_sym = normalize_symbol(raw_ticker) if raw_ticker else None
 
-    if from_image and has_legible_axis is False:
+    if from_image and has_legible_axis is not True:
         # Strict anti-hallucination: discard any guessed levels not explicitly present in caption text.
         txt_levels = extract_explicit_levels(source_text)
         has_text_price = any(v is not None for v in txt_levels.values())
@@ -271,16 +271,19 @@ def validate_signal_payload(
 
     stop_loss = _to_pos_float(raw.get("stop_loss"))
     take_profit = _to_pos_float(raw.get("take_profit"))
-    if from_image and has_legible_axis is False:
-        # Caption has explicit levels, so clear only levels absent from caption text
-        if entry_low is not None and not _number_appears_in_text(entry_low, source_text):
+    dca_vals = _parse_dca_list(raw.get("dca_levels"))
+    if from_image and has_legible_axis is not True:
+        # Caption has explicit levels, so clear levels absent from caption text (masking DCA for primary entry)
+        primary_source = _mask_dca_spans(source_text)
+        if entry_low is not None and not _number_appears_in_text(entry_low, primary_source):
             entry_low = None
-        if entry_high is not None and not _number_appears_in_text(entry_high, source_text):
+        if entry_high is not None and not _number_appears_in_text(entry_high, primary_source):
             entry_high = None
         if stop_loss is not None and not _number_appears_in_text(stop_loss, source_text):
             stop_loss = None
         if take_profit is not None and not _number_appears_in_text(take_profit, source_text):
             take_profit = None
+        dca_vals = tuple(v for v in dca_vals if _number_appears_in_text(v, source_text))
 
     return ParsedSignal(
         is_trade_signal=True,
@@ -294,7 +297,7 @@ def validate_signal_payload(
         leverage=_to_pos_float(raw.get("leverage")),
         confidence=conf,
         notes=str(raw.get("notes") or "")[:240],
-        dca_levels=_parse_dca_list(raw.get("dca_levels")),
+        dca_levels=dca_vals,
         image_unpriced=False,
     )
 
@@ -384,14 +387,15 @@ def extract_trade_signal(
                 if explicit["entry_low"] is not None:
                     e_lo, e_hi = explicit["entry_low"], explicit["entry_high"]
                 else:
+                    primary_anchor = _mask_dca_spans(anchor_text)
                     e_lo = (
                         parsed.entry_low
-                        if (parsed.entry_low is not None and _number_appears_in_text(parsed.entry_low, anchor_text))
+                        if (parsed.entry_low is not None and _number_appears_in_text(parsed.entry_low, primary_anchor))
                         else None
                     )
                     e_hi = (
                         parsed.entry_high
-                        if (parsed.entry_high is not None and _number_appears_in_text(parsed.entry_high, anchor_text))
+                        if (parsed.entry_high is not None and _number_appears_in_text(parsed.entry_high, primary_anchor))
                         else None
                     )
                 return ParsedSignal(
@@ -523,11 +527,10 @@ def extract_signal_from_text_and_image(
             if allow_deterministic_fallback
             else ParsedSignal(is_trade_signal=False, confidence=0.0)
         )
-    except Exception:
-        return extract_trade_signal(
-            caption,
-            llm_client=llm_client,
-            allow_deterministic_fallback=allow_deterministic_fallback,
-            reraise_quota_error=reraise_quota_error,
-            prefer_deterministic=prefer_deterministic,
+    except Exception as exc:
+        print(f"[advisor.extractor] multimodal extraction degraded: {exc}", flush=True)
+        return (
+            parse_signal_deterministic_fallback(caption)
+            if allow_deterministic_fallback
+            else ParsedSignal(is_trade_signal=False, confidence=0.0)
         )
