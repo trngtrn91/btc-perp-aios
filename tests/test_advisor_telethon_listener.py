@@ -10,9 +10,11 @@ from types import SimpleNamespace
 from advisor.config import AdvisorConfig
 from advisor.ingestors.telethon_listener import (
     TelethonSignalProcessor,
+    download_telethon_photo_bytes,
     extract_chat_usernames,
     find_unmatched_watch_chats,
     is_watched_chat,
+    passes_telethon_media_prefilter,
 )
 from advisor.models import CoreStateSnapshot, SymbolMarketSnapshot
 from advisor.storage import AdvisorDB
@@ -259,6 +261,163 @@ class TestAdvisorTelethonListener(unittest.TestCase):
             find_unmatched_watch_chats(dialogs, ("@alpha_desk", "@CryptoZipsy")),
             [],
         )
+
+    def test_telethon_photo_ingestion_cmp_woo_and_unlabeled_chart(self) -> None:
+        import asyncio
+        from advisor.ingestors.signal_extractor import MAX_IMAGE_BYTES
+
+        png_bytes = b"\x89PNG\r\n\x1a\n" + b"binance-card-bytes"
+        now = datetime(2026, 12, 5, 12, 0, tzinfo=timezone.utc)
+
+        class _VisionLLM:
+            def __init__(self) -> None:
+                self.vision_calls = 0
+
+            def extract_json_with_images(
+                self, system_prompt: str, user_content: str, images: list[object], *, max_chars: int = 8000
+            ) -> dict[str, object]:
+                self.vision_calls += 1
+                if "woo" in user_content.lower():
+                    return {
+                        "is_trade_signal": True,
+                        "ticker": "WOO",
+                        "direction": "LONG",
+                        "entry_price": 0.00850,
+                        "stop_loss": 0.0767,
+                        "has_legible_price_axis": True,
+                        "confidence": 0.91,
+                    }
+                if "unlabeled" in user_content.lower() or "no caption" in user_content.lower():
+                    return {
+                        "is_trade_signal": False,
+                        "ticker": "BTCUSDT",
+                        "direction": "LONG",
+                        "entry_price": 46500.0,
+                        "has_legible_price_axis": False,
+                        "confidence": 0.2,
+                        "notes": "unlabeled lines only",
+                    }
+                return {
+                    "is_trade_signal": True,
+                    "ticker": "BTCUSDT",
+                    "direction": "LONG",
+                    "entry_price": 46880.6,
+                    "dca_levels": [45600, 44500],
+                    "stop_loss": 45200.0,
+                    "take_profit": 51000.0,
+                    "leverage": 10.0,
+                    "has_legible_price_axis": True,
+                    "confidence": 0.95,
+                }
+
+        class _Btc46kContextProvider:
+            def get_symbol_context(self, symbol: str, **kwargs: object) -> SymbolMarketSnapshot:
+                px = 0.00850 if symbol == "WOOUSDT" else 46880.6
+                return SymbolMarketSnapshot(
+                    symbol=symbol,
+                    live_price=px,
+                    change_24h_pct=1.4,
+                    ema50_4h=px * 0.98,
+                    ema150_4h=px * 0.94,
+                    trend_4h="BULL",
+                    atr14_4h_pct=1.5,
+                    ema20_1h=px * 1.001,
+                    ema50_1h=px * 0.995,
+                    rsi14_1h=56.0,
+                    trend_1h="BULL",
+                    funding_rate_8h=0.0001,
+                    fr_z=0.2,
+                    oi_change_24h_pct=2.0,
+                    as_of_utc="2026-12-05T12:00:00+00:00",
+                )
+
+            def get_macro_evaluation(self, **kwargs: object) -> dict[str, object]:
+                return {"regime": "ALLOW", "size_multiplier": 1.0, "rationale": "OK", "next_event": None}
+
+        # 1) Prefilter & bounded in-memory photo helper
+        self.assertTrue(passes_telethon_media_prefilter("Long $BTC @ CMP", has_photo=True))
+        self.assertTrue(passes_telethon_media_prefilter("", has_photo=True))
+        self.assertFalse(passes_telethon_media_prefilter("gm everyone, coffee time!", has_photo=False))
+
+        class _OkMsg:
+            photo = object()
+
+            async def download_media(self, file: object = None) -> bytes:
+                return png_bytes
+
+        class _OversizeMsg:
+            photo = object()
+
+            async def download_media(self, file: object = None) -> bytes:
+                return b"\x89PNG\r\n\x1a\n" + (b"x" * (MAX_IMAGE_BYTES + 10))
+
+        got_bytes, got_mime = asyncio.run(download_telethon_photo_bytes(_OkMsg()))
+        self.assertEqual(got_bytes, png_bytes)
+        self.assertEqual(got_mime, "image/png")
+        bad_bytes, bad_mime = asyncio.run(download_telethon_photo_bytes(_OversizeMsg()))
+        self.assertIsNone(bad_bytes)
+        self.assertIsNone(bad_mime)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = AdvisorDB(root / "advisor.sqlite")
+            try:
+                cfg = self._make_config(root)
+                bot = _FakeBotNotifier()
+                llm = _VisionLLM()
+                proc = TelethonSignalProcessor(
+                    config=cfg,
+                    db=db,
+                    bot_notifier=bot,
+                    core_reader=_FakeCoreReader(),
+                    market_provider=_Btc46kContextProvider(),
+                    llm_client=llm,  # type: ignore[arg-type]
+                )
+
+                # Case A: @ CMP + DCA + Binance Futures screenshot -> PASS card DM with 46,880.6
+                res_cmp = proc.process_message(
+                    chat_id="-100111",
+                    chat_name="Alpha",
+                    message_id="m101",
+                    text="Long $BTC @ CMP\n2nd EP - 45600\n3rd EP - 44500",
+                    image_bytes=png_bytes,
+                    mime_type="image/png",
+                    now_utc=now,
+                )
+                self.assertEqual(res_cmp["grade"], "PASS")
+                self.assertEqual(len(bot.dms), 1)
+                self.assertIn("46,880.6", bot.dms[0][1])
+
+                # Case B: Out-of-scope WOO + plural Stops typo -> REJECT with both codes, zero extra DM
+                res_woo = proc.process_message(
+                    chat_id="-100111",
+                    chat_name="Alpha",
+                    message_id="m102",
+                    text="Long woo\nStops 0.0767",
+                    image_bytes=png_bytes,
+                    mime_type="image/png",
+                    now_utc=now,
+                )
+                self.assertEqual(res_woo["grade"], "REJECT")
+                self.assertIn("UNIVERSE_OUT_OF_SCOPE", res_woo["reject_reasons"])
+                self.assertIn("INVALID_STOP_SIDE", res_woo["reject_reasons"])
+                self.assertEqual(len(bot.dms), 1)
+
+                # Case C: Unlabeled chart photo -> IGNORED silently, zero DM
+                res_unpriced = proc.process_message(
+                    chat_id="-100111",
+                    chat_name="Alpha",
+                    message_id="m103",
+                    text="",
+                    image_bytes=png_bytes,
+                    mime_type="image/png",
+                    now_utc=now,
+                )
+                self.assertEqual(res_unpriced["grade"], "IGNORED")
+                self.assertIn("INTEL_ONLY", res_unpriced["reason"])
+                self.assertEqual(len(bot.dms), 1)
+            finally:
+                db.close()
 
 
 if __name__ == "__main__":

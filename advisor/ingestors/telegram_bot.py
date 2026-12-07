@@ -3,6 +3,7 @@ from __future__ import annotations
 import inspect
 import json
 import math
+import re
 import threading
 import time
 import urllib.error
@@ -23,10 +24,16 @@ from advisor.ingestors.dropbox_parser import (
     extract_urls,
     ingest_dropbox_url,
 )
-from advisor.ingestors.signal_extractor import extract_trade_signal, passes_signal_prefilter
+from advisor.ingestors.signal_extractor import (
+    MAX_IMAGE_BYTES,
+    detect_image_mime,
+    extract_signal_from_text_and_image,
+    extract_trade_signal,
+    passes_signal_prefilter,
+)
 from advisor.llm_client import LLMClient, LLMQuotaExceededError
 from advisor.market_context import MarketContextProvider
-from advisor.models import IntelItem, ManualExecutionCard
+from advisor.models import IntelItem, ManualExecutionCard, ParsedSignal
 from advisor.open_book_watcher import format_open_book_opened
 from advisor.storage import AdvisorDB, ReadOnlyCoreReader
 
@@ -114,6 +121,40 @@ class TelegramBotClient:
             payload["offset"] = offset
         res = self._api_call("getUpdates", payload, timeout=timeout_sec + 10)
         return list(res or [])
+
+    def download_file_bytes(
+        self,
+        file_id: str,
+        *,
+        max_bytes: int = MAX_IMAGE_BYTES,
+        timeout: int = 10,
+    ) -> tuple[bytes, str]:
+        """Fetch an attached Telegram file safely via getFile with strict size & magic-byte guards."""
+        clean_id = str(file_id or "").strip()
+        if not clean_id:
+            raise ValueError("Missing Telegram file_id")
+        meta = self._api_call("getFile", {"file_id": clean_id}, timeout=timeout)
+        file_path = str((meta or {}).get("file_path") or "").strip()
+        if (
+            not file_path
+            or file_path.startswith("/")
+            or ".." in file_path.split("/")
+            or not re.fullmatch(r"[A-Za-z0-9._/\-]+", file_path)
+        ):
+            raise ValueError("Invalid Telegram file_path")
+        url = f"https://api.telegram.org/file/bot{self.bot_token}/{file_path}"
+        req = urllib.request.Request(url, method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read(max_bytes + 1)
+        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError) as exc:
+            raise RuntimeError(self._redact(f"Telegram file download failed: {exc}")) from None
+        if len(raw) > max_bytes:
+            raise ValueError(f"Telegram file exceeds {max_bytes} bytes")
+        mime = detect_image_mime(raw)
+        if not mime:
+            raise ValueError("Telegram file is not a valid supported image")
+        return raw, mime
 
     def send_message(self, chat_id: str, text: str) -> str | None:
         last_msg_id: str | None = None
@@ -276,6 +317,16 @@ class DropBoxBotService:
             llm_client=self.llm_client,
             prefer_deterministic=prefer_deterministic,
         )
+        return self._grade_parsed_and_format(parsed, raw_text, msg_id, chat_id, now)
+
+    def _grade_parsed_and_format(
+        self,
+        parsed: ParsedSignal,
+        raw_text: str,
+        msg_id: str,
+        chat_id: str,
+        now: datetime,
+    ) -> tuple[str, ManualExecutionCard | None, float | None]:
         norm_sym = normalize_symbol(parsed.symbol or parsed.raw_ticker)
         market = None
         if norm_sym and parsed.is_trade_signal:
@@ -399,7 +450,9 @@ class DropBoxBotService:
         chat_id = str((msg.get("chat") or {}).get("id", ""))
         msg_id = str(msg.get("message_id", f"upd-{update_id}"))
         text = str(msg.get("text") or msg.get("caption") or "").strip()
-        if not text:
+        raw_photos = msg.get("photo")
+        photos = raw_photos if isinstance(raw_photos, list) and len(raw_photos) > 0 else None
+        if not text and not photos:
             return
 
         if text.startswith("/start") or text.startswith("/help"):
@@ -526,6 +579,108 @@ class DropBoxBotService:
                         )
                 except Exception as exc:
                     self.bot_client.send_message(chat_id, f"DROPBOX_ERROR ({url}): {exc}")
+            return
+
+        if photos:
+            image_bytes: bytes | None = None
+            mime_type: str | None = None
+            largest = photos[-1] if isinstance(photos[-1], dict) else {}
+            file_id = str(largest.get("file_id") or "").strip()
+            if file_id and hasattr(self.bot_client, "download_file_bytes"):
+                try:
+                    image_bytes, mime_type = self.bot_client.download_file_bytes(file_id)  # type: ignore[attr-defined]
+                except Exception as exc:
+                    print(f"[advisor.bot] photo download degraded ({file_id}): {exc}")
+                    image_bytes, mime_type = None, None
+
+            try:
+                parsed_photo = extract_signal_from_text_and_image(
+                    text,
+                    image_bytes,
+                    mime_type,
+                    llm_client=self.llm_client,
+                    reraise_quota_error=True,
+                )
+            except LLMQuotaExceededError as exc:
+                if passes_signal_prefilter(text):
+                    reply, card, live_px = self._grade_and_format(
+                        text, msg_id, chat_id, now, prefer_deterministic=True
+                    )
+                    self._dispatch_graded_outcome(
+                        rendered_text=reply,
+                        card=card,
+                        live_price=live_px,
+                        chat_id=chat_id,
+                        now=now,
+                    )
+                    return
+                self.bot_client.send_message(
+                    chat_id,
+                    f"Photo extraction skipped ({exc}). Reply with /grade <SYMBOL> <LONG|SHORT> EP: <price> SL: <price> TP: <price> to grade.",
+                )
+                return
+
+            if parsed_photo.image_unpriced:
+                iid, _ = self.db.record_intel_item(
+                    source_type="NOTE",
+                    source_chat_id=chat_id,
+                    source_message_id=f"{msg_id}:photo",
+                    source_url=f"tg://photo/{chat_id}/{msg_id}",
+                    ticker=parsed_photo.symbol or "MARKET",
+                    bias="NEUTRAL",
+                    key_levels=(),
+                    timeframe="N/A",
+                    summary=(parsed_photo.notes or text[:200] or "Unlabeled chart screenshot")[:240],
+                    parser_backend="telegram_photo_unpriced",
+                    raw_excerpt=(text or "(photo without caption)")[:1500],
+                    created_at_utc=now,
+                    expires_at_utc=now + timedelta(hours=24),
+                )
+                self.bot_client.send_message(
+                    chat_id,
+                    "\n".join(
+                        [
+                            f"INTEL SAVED #{iid} [NOTE/telegram_photo_unpriced/INTEL_ONLY]",
+                            f"{parsed_photo.symbol or 'MARKET'} | NEUTRAL | N/A | Levels: none",
+                            "Chart has unlabeled lines (no price axis). "
+                            "Reply with /grade <SYMBOL> <LONG|SHORT> EP: <price> SL: <price> TP: <price> to grade.",
+                        ]
+                    ),
+                )
+                return
+
+            if parsed_photo.is_trade_signal:
+                reply, card, live_px = self._grade_parsed_and_format(
+                    parsed_photo,
+                    text or "[Telegram Photo]",
+                    msg_id,
+                    chat_id,
+                    now,
+                )
+                self._dispatch_graded_outcome(
+                    rendered_text=reply,
+                    card=card,
+                    live_price=live_px,
+                    chat_id=chat_id,
+                    now=now,
+                )
+                return
+
+            if passes_signal_prefilter(text):
+                reply, card, live_px = self._grade_and_format(text, msg_id, chat_id, now)
+                self._dispatch_graded_outcome(
+                    rendered_text=reply,
+                    card=card,
+                    live_price=live_px,
+                    chat_id=chat_id,
+                    now=now,
+                )
+                return
+
+            self.bot_client.send_message(
+                chat_id,
+                "No readable trade setup in photo/caption. Send explicit levels or `/grade <signal>`.",
+            )
             return
 
         if passes_signal_prefilter(text):

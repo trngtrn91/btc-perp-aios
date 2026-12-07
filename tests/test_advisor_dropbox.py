@@ -1026,6 +1026,188 @@ class TestAdvisorDropbox(unittest.TestCase):
         self.assertEqual(q_llm.text_calls, 0)
         self.assertEqual(item_quota.chart_status, "NONE")
 
+    def test_dropbox_bot_download_file_bytes_guards_and_redaction(self) -> None:
+        import io
+        import urllib.error
+
+        token = "999888:SECRET_BOT_TOKEN_XYZ"
+        client = TelegramBotClient(token)
+        png_bytes = b"\x89PNG\r\n\x1a\n" + b"tg-photo-payload"
+
+        # 1) Happy path getFile + /file/bot<token>/<file_path>
+        def fake_urlopen_ok(req: object, timeout: float = 10.0):
+            url = getattr(req, "full_url", str(req))
+            if "getFile" in url:
+                return io.BytesIO(b'{"ok": true, "result": {"file_path": "photos/file_1.png"}}')
+            self.assertIn(f"/file/bot{token}/photos/file_1.png", url)
+            return io.BytesIO(png_bytes)
+
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen_ok):
+            got, mime = client.download_file_bytes("file-id-1")
+        self.assertEqual(got, png_bytes)
+        self.assertEqual(mime, "image/png")
+
+        # 2) Path traversal / evil file_path rejected
+        with patch(
+            "urllib.request.urlopen",
+            return_value=io.BytesIO(b'{"ok": true, "result": {"file_path": "../etc/passwd"}}'),
+        ):
+            with self.assertRaises(ValueError):
+                client.download_file_bytes("file-bad-path")
+
+        # 3) Oversized file (> MAX_IMAGE_BYTES) rejected
+        def fake_urlopen_big(req: object, timeout: float = 10.0):
+            url = getattr(req, "full_url", str(req))
+            if "getFile" in url:
+                return io.BytesIO(b'{"ok": true, "result": {"file_path": "photos/big.png"}}')
+            return io.BytesIO(b"\x89PNG\r\n\x1a\n" + (b"z" * (MAX_IMAGE_BYTES + 100)))
+
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen_big):
+            with self.assertRaises(ValueError):
+                client.download_file_bytes("file-big")
+
+        # 4) Magic-byte check rejects non-image payload
+        def fake_urlopen_html(req: object, timeout: float = 10.0):
+            url = getattr(req, "full_url", str(req))
+            if "getFile" in url:
+                return io.BytesIO(b'{"ok": true, "result": {"file_path": "photos/fake.png"}}')
+            return io.BytesIO(b"<html>not an image</html>")
+
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen_html):
+            with self.assertRaises(ValueError):
+                client.download_file_bytes("file-html")
+
+        # 5) Token redacted on network failure
+        def fake_urlopen_err(req: object, timeout: float = 10.0):
+            url = getattr(req, "full_url", str(req))
+            if "getFile" in url:
+                return io.BytesIO(b'{"ok": true, "result": {"file_path": "photos/err.png"}}')
+            raise urllib.error.URLError(f"failed fetching https://api.telegram.org/file/bot{token}/photos/err.png")
+
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen_err):
+            with self.assertRaises(RuntimeError) as ctx:
+                client.download_file_bytes("file-err")
+        self.assertNotIn(token, str(ctx.exception))
+        self.assertIn("<REDACTED>", str(ctx.exception))
+
+    def test_dropbox_bot_message_photo_cmp_and_unlabeled_chart(self) -> None:
+        png_bytes = b"\x89PNG\r\n\x1a\n" + b"tg-dropbox-photo"
+        now = datetime(2026, 12, 5, 12, 0, tzinfo=timezone.utc)
+
+        class _PhotoBotClient(_FakeBotClient):
+            def download_file_bytes(self, file_id: str, **kwargs: object) -> tuple[bytes, str]:
+                if file_id == "photo-fail":
+                    raise RuntimeError("tg cdn error")
+                return png_bytes, "image/png"
+
+        class _VisionDropBoxLLM:
+            def extract_json_with_images(
+                self, system_prompt: str, user_content: str, images: list[object], *, max_chars: int = 8000
+            ) -> dict[str, object]:
+                if "unlabeled" in user_content.lower():
+                    return {
+                        "is_trade_signal": False,
+                        "ticker": "BTCUSDT",
+                        "direction": "LONG",
+                        "entry_price": 46100.0,
+                        "has_legible_price_axis": False,
+                        "confidence": 0.2,
+                        "notes": "lines only",
+                    }
+                return {
+                    "is_trade_signal": True,
+                    "ticker": "BTCUSDT",
+                    "direction": "LONG",
+                    "entry_price": 46880.6,
+                    "dca_levels": [45600, 44500],
+                    "stop_loss": 45200.0,
+                    "take_profit": 51000.0,
+                    "leverage": 10.0,
+                    "has_legible_price_axis": True,
+                    "confidence": 0.94,
+                }
+
+        class _Btc46kProvider:
+            def get_symbol_context(self, symbol: str, **kwargs: object) -> SymbolMarketSnapshot:
+                return SymbolMarketSnapshot(
+                    symbol=symbol,
+                    live_price=46880.6,
+                    change_24h_pct=1.5,
+                    ema50_4h=45500.0,
+                    ema150_4h=44000.0,
+                    trend_4h="BULL",
+                    atr14_4h_pct=1.5,
+                    ema20_1h=46900.0,
+                    ema50_1h=46500.0,
+                    rsi14_1h=57.0,
+                    trend_1h="BULL",
+                    funding_rate_8h=0.0001,
+                    fr_z=0.2,
+                    oi_change_24h_pct=2.0,
+                    as_of_utc="2026-12-05T12:00:00+00:00",
+                )
+
+            def get_macro_evaluation(self, **kwargs: object) -> dict[str, object]:
+                return {"regime": "ALLOW", "size_multiplier": 1.0, "rationale": "OK", "next_event": None}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = AdvisorDB(root / "advisor.sqlite")
+            try:
+                bot = _PhotoBotClient()
+                svc = DropBoxBotService(
+                    config=self._make_cfg(root),
+                    db=db,
+                    bot_client=bot,  # type: ignore[arg-type]
+                    core_reader=_FakeCoreReader(),
+                    market_provider=_Btc46kProvider(),
+                    llm_client=_VisionDropBoxLLM(),  # type: ignore[arg-type]
+                )
+
+                # Case 1: Unlabeled chart photo -> INTEL_ONLY + /grade hint, zero signals/cards/positions
+                svc.handle_update(
+                    {
+                        "update_id": 50,
+                        "message": {
+                            "message_id": 500,
+                            "from": {"id": 123456},
+                            "chat": {"id": 123456},
+                            "caption": "Unlabeled BTC lines chart",
+                            "photo": [{"file_id": "small"}, {"file_id": "photo-unlabeled"}],
+                        },
+                    },
+                    now_utc=now,
+                )
+                self.assertEqual(len(bot.sent), 1)
+                self.assertIn("INTEL SAVED", bot.sent[0][1])
+                self.assertIn("/grade <SYMBOL>", bot.sent[0][1])
+                self.assertEqual(len(db.list_active_intel(now)), 1)
+                self.assertEqual(len(db.list_active_cards(now)), 0)
+                self.assertEqual(len(db.list_open_paper_positions()), 0)
+                self.assertEqual(len(db.list_recent_signals(datetime(2026, 12, 5, 0, 0, tzinfo=timezone.utc), now)), 0)
+
+                # Case 2: @ CMP caption + Binance screenshot -> PASS card + auto-open
+                svc.handle_update(
+                    {
+                        "update_id": 51,
+                        "message": {
+                            "message_id": 501,
+                            "from": {"id": 123456},
+                            "chat": {"id": 123456},
+                            "caption": "Long $BTC @ CMP\n2nd EP - 45600\n3rd EP - 44500",
+                            "photo": [{"file_id": "photo-cmp-small"}, {"file_id": "photo-cmp-large"}],
+                        },
+                    },
+                    now_utc=now,
+                )
+                self.assertEqual(len(bot.sent), 3)
+                self.assertIn("PASS | MANUAL EXECUTION CARD", bot.sent[1][1])
+                self.assertIn("46,880.6", bot.sent[1][1])
+                self.assertIn("OPEN BOOK | OPENED [ADVISOR]", bot.sent[2][1])
+                self.assertEqual(len(db.list_open_paper_positions()), 1)
+            finally:
+                db.close()
+
 
 if __name__ == "__main__":
     unittest.main()
