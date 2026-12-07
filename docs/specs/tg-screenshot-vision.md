@@ -2,7 +2,7 @@
 
 **Branch:** `feat/tg-screenshot-vision` (Worktree: `../btc-perp-tg-vision`)  
 **Base:** `main` (`e676b2d`, tag `v3.5-advisor-vision-report`)  
-**Status:** APPROVED — In Implementation (`AGENTS.md` Stage 1 `/spec` approved)  
+**Status:** IMPLEMENTED (`AGENTS.md` Stage 3 & Stage 4 verified)  
 **Constitution:** `AGENTS.md` (`spec-driven-development`, `test-driven-development`, Chaos Engineering Guardrails)
 
 ---
