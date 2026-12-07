@@ -1,7 +1,7 @@
 # Specification: Advisor Vision, Deterministic `/grade` Parser & 4-Section Multi-Playbook Brief
 
 **Branch:** `feat/advisor-vision-and-report` (Worktree: `../btc-perp-advisor-patch`)  
-**Status:** APPROVED — In Implementation (`AGENTS.md` Stage 2 `/plan` & Stage 3 `/build`)  
+**Status:** IMPLEMENTED (`AGENTS.md` Stage 4 Verification)  
 **Constitution:** `AGENTS.md` (`spec-driven-development`, `test-driven-development`, Chaos Engineering Guardrails)
 
 ---
