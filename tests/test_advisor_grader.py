@@ -50,10 +50,12 @@ def _core_state(
     open_positions: tuple[CorePositionSnapshot, ...] = (),
     week_counts: dict[str, int] | None = None,
     cb_locked: bool = False,
+    active_risk_pct: float = 5.0,
+    h1_tier: str = "NORMAL_5PCT",
 ) -> CoreStateSnapshot:
     return CoreStateSnapshot(
         source="sqlite_ro",
-        strategy_version="v3.2-cta-core",
+        strategy_version="v3.5-cta-core-h1",
         mode="PAPER",
         equity_usdt=equity_usdt,
         open_positions=open_positions,
@@ -62,6 +64,8 @@ def _core_state(
         cb_reason="DAILY_DD" if cb_locked else None,
         last_scan_utc="2026-12-02T12:00:00+00:00",
         macro_regime="ALLOW",
+        active_risk_pct=active_risk_pct,
+        h1_tier=h1_tier,
     )
 
 
@@ -115,6 +119,7 @@ class TestAdvisorGrader(unittest.TestCase):
 
     def test_pass_sizing_pyramid_and_card_footer(self) -> None:
         now = datetime(2026, 12, 2, 12, 0, tzinfo=timezone.utc)
+        # Canonical 3*ATR stop when stop_loss is omitted + H1 5.0% risk
         ev = grade_signal(
             ParsedSignal(
                 is_trade_signal=True,
@@ -123,13 +128,13 @@ class TestAdvisorGrader(unittest.TestCase):
                 direction="LONG",
                 entry_low=100.0,
                 entry_high=100.0,
-                stop_loss=96.0,
+                stop_loss=None,
                 take_profit=112.0,
                 leverage=10.0,
                 confidence=0.90,
             ),
             market=_market("SOLUSDT", live_price=100.0, atr14_4h_pct=1.5),
-            core_state=_core_state(equity_usdt=10000.0),
+            core_state=_core_state(equity_usdt=10000.0, active_risk_pct=5.0),
             macro_eval=_macro("ALLOW"),
             source_label="Alpha Desk",
             now_utc=now,
@@ -141,9 +146,9 @@ class TestAdvisorGrader(unittest.TestCase):
         self.assertAlmostEqual(card.initial_stop, 95.5, places=4)
         self.assertAlmostEqual(card.sl_distance_pct, 4.5, places=2)
         self.assertEqual(card.suggested_leverage, 10.0)
-        self.assertAlmostEqual(card.risk_usdt, 100.0, places=2)
-        # full_qty = 100 / (4.5 + 100 * 0.0013) = 100 / 4.63 = 21.598272...
-        self.assertAlmostEqual(card.full_qty, 100.0 / 4.63, places=4)
+        self.assertAlmostEqual(card.risk_usdt, 500.0, places=2)
+        # full_qty = 500 / (4.5 + 100 * 0.0013) = 500 / 4.63
+        self.assertAlmostEqual(card.full_qty, 500.0 / 4.63, places=4)
         self.assertAlmostEqual(card.leg1_qty, card.full_qty * 0.50, places=4)
         self.assertEqual([l.allocation_pct for l in card.pyramid_legs], [50, 30, 20])
         self.assertAlmostEqual(card.pyramid_legs[1].price, 100.0 + 0.80 * 4.5, places=4)
@@ -220,7 +225,7 @@ class TestAdvisorGrader(unittest.TestCase):
         ev_crowded = grade_signal(
             ParsedSignal(is_trade_signal=True, symbol="BTCUSDT", direction="LONG", confidence=0.9),
             market=_market("BTCUSDT", live_price=60000.0, ema50_4h=61000.0, ema150_4h=59000.0, fr_z=1.8),
-            core_state=_core_state(equity_usdt=10000.0),
+            core_state=_core_state(equity_usdt=10000.0, active_risk_pct=5.0),
             macro_eval=_macro("ALLOW"),
             source_label="Test",
             now_utc=now,
@@ -228,14 +233,14 @@ class TestAdvisorGrader(unittest.TestCase):
         self.assertEqual(ev_crowded.grade, "PASS")
         assert ev_crowded.card is not None
         self.assertEqual(ev_crowded.card.funding_size_mult, 0.5)
-        self.assertAlmostEqual(ev_crowded.card.risk_usdt, 50.0, places=2)
+        self.assertAlmostEqual(ev_crowded.card.risk_usdt, 250.0, places=2)
         self.assertIn("CROWDED_FUNDING_0.5X", ev_crowded.warnings)
 
         # Counter-crowding LONG when fr_z <= -1.5 -> 1.0x risk, no crowding tag
         ev_counter = grade_signal(
             ParsedSignal(is_trade_signal=True, symbol="BTCUSDT", direction="LONG", confidence=0.9),
             market=_market("BTCUSDT", live_price=60000.0, ema50_4h=61000.0, ema150_4h=59000.0, fr_z=-1.8),
-            core_state=_core_state(equity_usdt=10000.0),
+            core_state=_core_state(equity_usdt=10000.0, active_risk_pct=5.0),
             macro_eval=_macro("ALLOW"),
             source_label="Test",
             now_utc=now,
@@ -243,12 +248,12 @@ class TestAdvisorGrader(unittest.TestCase):
         self.assertEqual(ev_counter.grade, "PASS")
         assert ev_counter.card is not None
         self.assertEqual(ev_counter.card.funding_size_mult, 1.0)
-        self.assertAlmostEqual(ev_counter.card.risk_usdt, 100.0, places=2)
+        self.assertAlmostEqual(ev_counter.card.risk_usdt, 500.0, places=2)
         self.assertNotIn("CROWDED_FUNDING_0.5X", ev_counter.warnings)
 
     def test_non_short_circuit_rejects_and_portfolio_caps(self) -> None:
         now = datetime(2026, 12, 2, 12, 0, tzinfo=timezone.utc)
-        # Counter-trend + stale entry + invalid SL + macro HALT + CB locked + heat cap
+        # Counter-trend + stale entry + macro HALT + CB locked + slot cap (valid stop side so G5-G7 run)
         existing = tuple(
             CorePositionSnapshot(
                 symbol=s,
@@ -260,7 +265,7 @@ class TestAdvisorGrader(unittest.TestCase):
                 trail_stop=95.0,
                 qty=1.0,
                 notional=100.0,
-                risk_usdt=100.0,
+                risk_usdt=200.0,
                 margin_allocated_usdt=10.0,
             )
             for s in ("BTCUSDT", "ETHUSDT", "BNBUSDT")
@@ -272,7 +277,7 @@ class TestAdvisorGrader(unittest.TestCase):
                 direction="LONG",
                 entry_low=120.0,  # >5% away from 100.0
                 entry_high=120.0,
-                stop_loss=125.0,  # invalid SL > entry for LONG
+                stop_loss=114.0,  # valid stop side (< 120.0)
                 confidence=0.9,
             ),
             market=_market("SOLUSDT", live_price=100.0, ema50_4h=90.0, ema150_4h=105.0),
@@ -289,7 +294,6 @@ class TestAdvisorGrader(unittest.TestCase):
         self.assertEqual(ev.grade, "REJECT")
         for expected_code in (
             "STALE_OR_DISLOCATED_ENTRY",
-            "INVALID_SL_GEOMETRY",
             "COUNTER_TREND_4H_EMA",
             "MACRO_BLACKOUT_HALT",
             "ENGINE_CIRCUIT_BREAKER_LOCKED",
@@ -298,11 +302,11 @@ class TestAdvisorGrader(unittest.TestCase):
             self.assertIn(expected_code, ev.reject_reasons)
         self.assertIn("REJECT", format_reject_summary(ev))
 
-        # Verify 3.5% same-direction heat cap blocks a 4th priority major (burst slot ok, heat 4.0% > 3.5%)
+        # Verify dynamic H1 10.00% heat cap blocks when 3 * 200 + 500 = 1100 (11.0% > 10.0%)
         ev_heat = grade_signal(
             ParsedSignal(is_trade_signal=True, symbol="SOLUSDT", direction="LONG", confidence=0.9),
             market=_market("SOLUSDT", live_price=100.0, ema50_4h=105.0, ema150_4h=95.0),
-            core_state=_core_state(equity_usdt=10000.0, open_positions=existing),
+            core_state=_core_state(equity_usdt=10000.0, open_positions=existing, active_risk_pct=5.0),
             macro_eval=_macro("ALLOW"),
             source_label="Test",
             now_utc=now,
@@ -449,7 +453,7 @@ class TestAdvisorGrader(unittest.TestCase):
         )
         self.assertEqual(ev_burst.grade, "PASS")
 
-        # 3) Combined Core + Advisor same-dir risk_usdt > 3.5% triggers SAME_DIR_HEAT_CAP_EXCEEDED,
+        # 3) Combined Core + Advisor same-dir risk_usdt > dynamic H1 heat cap triggers SAME_DIR_HEAT_CAP_EXCEEDED,
         # while closed Advisor rows (status != 'OPEN') and opposite-direction rows are ignored.
         core_long_one = (
             CorePositionSnapshot(
@@ -462,7 +466,7 @@ class TestAdvisorGrader(unittest.TestCase):
                 trail_stop=2850.0,
                 qty=1.0,
                 notional=3000.0,
-                risk_usdt=150.0,
+                risk_usdt=250.0,
                 margin_allocated_usdt=300.0,
             ),
         )
@@ -472,7 +476,7 @@ class TestAdvisorGrader(unittest.TestCase):
                 "symbol": "BNBUSDT",
                 "direction": "LONG",
                 "status": "OPEN",
-                "risk_usdt": 150.0,
+                "risk_usdt": 300.0,
             },
             {
                 "position_id": "pos-xrp-closed",
@@ -489,11 +493,11 @@ class TestAdvisorGrader(unittest.TestCase):
                 "risk_usdt": 200.0,
             },
         ]
-        # 150 + 150 + 100 = 400 (4.00% > 3.50%) -> REJECT SAME_DIR_HEAT_CAP_EXCEEDED
+        # NORMAL_5PCT (cap 10.00% = $1000): 250 + 300 + 500 = 1050 (10.50% > 10.00%) -> REJECT
         ev_heat = grade_signal(
             ParsedSignal(is_trade_signal=True, symbol="BTCUSDT", direction="LONG", confidence=0.9),
             market=_market("BTCUSDT", live_price=60000.0, ema50_4h=61000.0, ema150_4h=59000.0),
-            core_state=_core_state(equity_usdt=10000.0, open_positions=core_long_one),
+            core_state=_core_state(equity_usdt=10000.0, open_positions=core_long_one, active_risk_pct=5.0),
             macro_eval=_macro("ALLOW"),
             source_label="Test",
             now_utc=now,
@@ -502,14 +506,14 @@ class TestAdvisorGrader(unittest.TestCase):
         self.assertEqual(ev_heat.grade, "REJECT")
         self.assertIn("SAME_DIR_HEAT_CAP_EXCEEDED", ev_heat.reject_reasons)
 
-        # If BNBUSDT LONG is only 100 risk (150 + 100 + 100 = 350 = 3.50%), BTCUSDT LONG passes
+        # If BNBUSDT LONG is only 250 risk (250 + 250 + 500 = 1000 = 10.00%), BTCUSDT LONG passes
         advisor_heat_ok = [
             {
                 "position_id": "pos-bnb-long",
                 "symbol": "BNBUSDT",
                 "direction": "LONG",
                 "status": "OPEN",
-                "risk_usdt": 100.0,
+                "risk_usdt": 250.0,
             },
             {
                 "position_id": "pos-xrp-closed",
@@ -522,13 +526,153 @@ class TestAdvisorGrader(unittest.TestCase):
         ev_heat_ok = grade_signal(
             ParsedSignal(is_trade_signal=True, symbol="BTCUSDT", direction="LONG", confidence=0.9),
             market=_market("BTCUSDT", live_price=60000.0, ema50_4h=61000.0, ema150_4h=59000.0),
-            core_state=_core_state(equity_usdt=10000.0, open_positions=core_long_one),
+            core_state=_core_state(equity_usdt=10000.0, open_positions=core_long_one, active_risk_pct=5.0),
             macro_eval=_macro("ALLOW"),
             source_label="Test",
             now_utc=now,
             advisor_open_positions=advisor_heat_ok,
         )
         self.assertEqual(ev_heat_ok.grade, "PASS")
+
+    def test_explicit_short_levels_inverted_stop_side_and_brake_heat_cap(self) -> None:
+        from advisor.ingestors.signal_extractor import extract_trade_signal
+
+        now = datetime(2026, 12, 2, 12, 0, tzinfo=timezone.utc)
+        bear_btc = _market("BTCUSDT", live_price=46600.0, ema50_4h=47000.0, ema150_4h=49000.0, atr14_4h_pct=1.4)
+
+        # 1) /grade with explicit EP, SL, TP -> SL% = (48800-46600)/46600 = 4.72% -> PASS
+        for cmd_text in (
+            "BTCUSDT SHORT EP: 46600, SL: 48800, TP: 38500",
+            "BTCUSDT SHORT entry=46600 sl=48800 tp=38500",
+            "Shorting $BTC now. SL: $48.8K, TP: $38.5K",
+        ):
+            parsed = extract_trade_signal(cmd_text)
+            ev = grade_signal(
+                parsed,
+                market=bear_btc,
+                core_state=_core_state(equity_usdt=10000.0),
+                macro_eval=_macro("ALLOW"),
+                source_label="Drop-Box",
+                now_utc=now,
+            )
+            self.assertEqual(ev.grade, "PASS", cmd_text)
+            assert ev.card is not None
+            self.assertAlmostEqual(ev.card.entry_ref, 46600.0, places=2)
+            self.assertAlmostEqual(ev.card.initial_stop, 48800.0, places=2)
+            self.assertAlmostEqual(ev.card.sl_distance_pct, 4.72, places=2)
+            self.assertAlmostEqual(ev.card.signal_tp_ref or 0.0, 38500.0, places=2)
+
+        # 2) Inverted stop: SHORT with sl=38500 <= entry=46600 -> rejects immediately with INVALID_STOP_SIDE
+        ev_inv_short = grade_signal(
+            ParsedSignal(
+                is_trade_signal=True,
+                symbol="BTCUSDT",
+                direction="SHORT",
+                entry_low=46600.0,
+                entry_high=46600.0,
+                stop_loss=38500.0,
+                confidence=0.95,
+            ),
+            market=bear_btc,
+            core_state=_core_state(equity_usdt=10000.0),
+            macro_eval=_macro("ALLOW"),
+            source_label="Drop-Box",
+            now_utc=now,
+        )
+        self.assertEqual(ev_inv_short.grade, "REJECT")
+        self.assertEqual(ev_inv_short.reject_reasons, ("INVALID_STOP_SIDE",))
+
+        # Inverted LONG stop: stop_loss >= entry_ref -> INVALID_STOP_SIDE
+        ev_inv_long = grade_signal(
+            ParsedSignal(
+                is_trade_signal=True,
+                symbol="BTCUSDT",
+                direction="LONG",
+                entry_low=46600.0,
+                entry_high=46600.0,
+                stop_loss=48800.0,
+                confidence=0.95,
+            ),
+            market=_market("BTCUSDT", live_price=46600.0, ema50_4h=47000.0, ema150_4h=45000.0),
+            core_state=_core_state(equity_usdt=10000.0),
+            macro_eval=_macro("ALLOW"),
+            source_label="Drop-Box",
+            now_utc=now,
+        )
+        self.assertEqual(ev_inv_long.grade, "REJECT")
+        self.assertEqual(ev_inv_long.reject_reasons, ("INVALID_STOP_SIDE",))
+
+        # 3) BRAKE_2_5PCT -> active_risk_pct=2.5 -> max_same_dir_heat=5.00%
+        core_brake_existing = (
+            CorePositionSnapshot(
+                symbol="ETHUSDT",
+                sleeve="CTA",
+                tier="CORE",
+                direction="SHORT",
+                leverage=10.0,
+                entry=3000.0,
+                trail_stop=3150.0,
+                qty=1.0,
+                notional=3000.0,
+                risk_usdt=300.0,  # 3.0% + 2.5% candidate = 5.5% > 5.00%
+                margin_allocated_usdt=300.0,
+            ),
+        )
+        ev_brake_rej = grade_signal(
+            ParsedSignal(is_trade_signal=True, symbol="BTCUSDT", direction="SHORT", confidence=0.9),
+            market=bear_btc,
+            core_state=_core_state(
+                equity_usdt=10000.0,
+                open_positions=core_brake_existing,
+                active_risk_pct=2.5,
+                h1_tier="BRAKE_2_5PCT",
+            ),
+            macro_eval=_macro("ALLOW"),
+            source_label="Test",
+            now_utc=now,
+        )
+        self.assertEqual(ev_brake_rej.grade, "REJECT")
+        self.assertIn("SAME_DIR_HEAT_CAP_EXCEEDED", ev_brake_rej.reject_reasons)
+        self.assertTrue(any("5.00%" in g.detail for g in ev_brake_rej.gate_results if g.gate_id == "G7_HEAT"))
+
+        # 2.5% existing + 2.5% candidate = 5.00% <= 5.00% -> PASS
+        core_brake_ok = (
+            CorePositionSnapshot(
+                symbol="ETHUSDT",
+                sleeve="CTA",
+                tier="CORE",
+                direction="SHORT",
+                leverage=10.0,
+                entry=3000.0,
+                trail_stop=3150.0,
+                qty=1.0,
+                notional=3000.0,
+                risk_usdt=250.0,
+                margin_allocated_usdt=300.0,
+            ),
+        )
+        ev_brake_pass = grade_signal(
+            ParsedSignal(is_trade_signal=True, symbol="BTCUSDT", direction="SHORT", confidence=0.9),
+            market=bear_btc,
+            core_state=_core_state(
+                equity_usdt=10000.0,
+                open_positions=core_brake_ok,
+                active_risk_pct=2.5,
+                h1_tier="BRAKE_2_5PCT",
+            ),
+            macro_eval=_macro("ALLOW"),
+            source_label="Test",
+            now_utc=now,
+        )
+        self.assertEqual(ev_brake_pass.grade, "PASS")
+        assert ev_brake_pass.card is not None
+        self.assertAlmostEqual(ev_brake_pass.card.risk_pct_applied, 2.5, places=2)
+        self.assertIn("5.00%", ev_brake_pass.card.gate_summary)
+
+        # resolve_h1_risk_and_heat handles BRAKE_2_5PCT even with default active_risk_pct=5.0
+        from advisor.grader import resolve_h1_risk_and_heat
+        r_pct, h_cap = resolve_h1_risk_and_heat(_core_state(h1_tier="BRAKE_2_5PCT"))
+        self.assertEqual((r_pct, h_cap), (2.5, 5.0))
 
 
 if __name__ == "__main__":

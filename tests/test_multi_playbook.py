@@ -832,11 +832,27 @@ class TestAdvisorMultiPlaybookAndTelegram(unittest.TestCase):
                 )
                 svc.handle_update({"update_id": 1, "message": {"message_id": 1, "from": {"id": 123456}, "chat": {"id": 123456}, "text": "report s2"}})
                 svc.handle_update({"update_id": 2, "message": {"message_id": 2, "from": {"id": 123456}, "chat": {"id": 123456}, "text": "/report h1"}})
-                self.assertEqual(len(sent), 2)
+                svc.handle_update({"update_id": 3, "message": {"message_id": 3, "from": {"id": 123456}, "chat": {"id": 123456}, "text": "REPORT"}})
+                svc.handle_update({"update_id": 4, "message": {"message_id": 4, "from": {"id": 123456}, "chat": {"id": 123456}, "text": "/report 500"}})
+                self.assertEqual(len(sent), 4)
                 self.assertIn("[CTA S2 · $500]", sent[0][1])
                 self.assertNotIn("[Core H1 · $10k]", sent[0][1])
                 self.assertIn("[Core H1 · $10k]", sent[1][1])
                 self.assertNotIn("[CTA S2 · $500]", sent[1][1])
+                for _, body in sent:
+                    self.assertIn("1. Market Analysis", body)
+                    self.assertIn("2. The Play", body)
+                    self.assertIn("3. The Plan", body)
+                    self.assertIn("4. Current Entry", body)
+                    self.assertNotIn("ACTIVE DROP-BOX INTEL", body)
+                # On-demand report MUST NOT touch advisor_briefs (persist=False)
+                self.assertIsNone(db.get_latest_brief())
+                self.assertFalse(db.has_sent_brief("2026-12-06"))
+
+                # ADVISOR_OWNER_CHAT_ID alias works when ADVISOR_ALLOWED_TELEGRAM_USER_ID is unset
+                from advisor.config import load_config
+                alias_cfg = load_config(env={"ADVISOR_OWNER_CHAT_ID": "777888"}, repo_root=repo_root)
+                self.assertEqual(alias_cfg.allowed_user_id, "777888")
             finally:
                 db.close()
 

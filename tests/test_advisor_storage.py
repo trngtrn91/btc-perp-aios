@@ -632,6 +632,63 @@ class TestAdvisorStorage(unittest.TestCase):
             )
             self.assertEqual(prov_ok.get_live_mark_price("BTCUSDT"), 62500.5)
 
+    def test_load_enabled_playbooks_and_h1_tier_snapshot_enrichment(self) -> None:
+        from advisor.storage import load_enabled_playbooks
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Fallback when config/playbooks.yaml is absent
+            fb = load_enabled_playbooks(root)
+            self.assertEqual(len(fb), 1)
+            self.assertEqual(fb[0].account_key, "v3.5-cta-core-h1")
+            self.assertEqual(fb[0].label, "Core H1 · $10k")
+            self.assertEqual(fb[0].initial_equity, 10000.0)
+
+            # Repo playbooks.yaml discovery
+            repo_pbs = load_enabled_playbooks(Path(__file__).resolve().parent.parent)
+            self.assertEqual([p.account_key for p in repo_pbs], ["v3.5-cta-core-h1", "cta-s2-500"])
+
+            state_path = root / "state.sqlite"
+            sdb = StateDB(state_path)
+            sdb.save_paper_state(
+                {
+                    "strategy_version": "v3.5-cta-core-h1",
+                    "mode": "PAPER",
+                    "equity_usdt": 8400.0,
+                    "h1_tier": "BRAKE_2_5PCT",
+                    "active_risk_pct": 2.5,
+                    "open_positions": {
+                        "BTCUSDT": {
+                            "symbol": "BTCUSDT",
+                            "sleeve": "CTA",
+                            "tier": "CORE",
+                            "direction": "SHORT",
+                            "leverage": 11.0,
+                            "margin_allocated_usdt": 143.86,
+                            "est_liq_price": 59000.0,
+                            "opened_at_ms": 1796000000000,
+                            "entry": 54255.25,
+                            "qty": 0.029,
+                            "notional": 1582.45,
+                            "risk_usdt": 210.0,
+                            "trail_stop": 56062.0,
+                            "extreme": 53000.0,
+                            "legs_filled": 3,
+                            "funding_pnl": 0.42,
+                        }
+                    },
+                },
+                account_key="v3.5-cta-core-h1",
+            )
+            sdb.close()
+
+            reader = ReadOnlyCoreReader(state_path)
+            snap = reader.load_snapshot(account_key="v3.5-cta-core-h1")
+            self.assertEqual(snap.h1_tier, "BRAKE_2_5PCT")
+            self.assertAlmostEqual(snap.active_risk_pct, 2.5)
+            self.assertEqual(snap.open_positions[0].legs_filled, 3)
+            self.assertAlmostEqual(snap.open_positions[0].funding_pnl, 0.42)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -12,6 +12,7 @@ from engine.features.causal_smc import (
     compute_rsi_series,
 )
 from engine.features.strategies import _funding_zscore
+from engine.features.volume_profile import compute_profile
 from engine.providers.binance_rest import (
     fetch_funding_history,
     fetch_klines,
@@ -155,6 +156,11 @@ class MarketContextProvider:
         live_price = float(t_info.get("last_price") or last_4h.close)
         change_24h_pct = float(t_info.get("price_change_pct_24h") or 0.0)
 
+        recent_24 = perp_4h[-24:]
+        donchian24_high = max(c.high for c in recent_24)
+        donchian24_low = min(c.low for c in recent_24)
+        vp_7d = compute_profile(perp_4h[-42:], bins=36)
+
         snap = SymbolMarketSnapshot(
             symbol=sym,
             live_price=live_price,
@@ -171,6 +177,11 @@ class MarketContextProvider:
             fr_z=round(float(fr_z), 3),
             oi_change_24h_pct=oi_change_24h_pct,
             as_of_utc=to_iso_utc(now),
+            donchian24_high=donchian24_high,
+            donchian24_low=donchian24_low,
+            vah_7d=vp_7d.vah if vp_7d is not None else None,
+            val_7d=vp_7d.val if vp_7d is not None else None,
+            poc_7d=vp_7d.poc if vp_7d is not None else None,
         )
         self._symbol_cache[sym] = (now_m, snap)
         return snap

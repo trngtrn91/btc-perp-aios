@@ -17,6 +17,7 @@ from advisor.config import AdvisorConfig, SIGNAL_TTL_HOURS
 from advisor.grader import grade_signal, normalize_symbol
 from advisor.ingestors.dropbox_parser import (
     build_intel_signal_text,
+    default_http_get_image_bytes,
     default_http_get_text,
     default_youtube_transcript_fetcher,
     extract_urls,
@@ -35,19 +36,25 @@ class BotNotifier(Protocol):
 
 
 def split_telegram_text(text: str, max_len: int = 3900) -> list[str]:
+    if max_len < 1:
+        raise ValueError("max_len must be >= 1")
     if len(text) <= max_len:
         return [text]
     chunks: list[str] = []
-    remaining = text
+    remaining = text.lstrip()
     while len(remaining) > max_len:
-        split_idx = remaining.rfind("\n", 0, max_len)
+        split_idx = remaining.rfind("\n\n", 0, max_len)
+        if split_idx <= 0:
+            split_idx = remaining.rfind("\n", 0, max_len)
         if split_idx <= 0:
             split_idx = max_len
-        chunks.append(remaining[:split_idx].rstrip())
-        remaining = remaining[split_idx:].lstrip("\n")
+        chunk = remaining[:split_idx].rstrip()
+        if chunk:
+            chunks.append(chunk)
+        remaining = remaining[split_idx:].lstrip("\n").lstrip()
     if remaining:
         chunks.append(remaining)
-    return chunks
+    return chunks or [text[:max_len]]
 
 
 class TelegramBotClient:
@@ -142,6 +149,7 @@ class DropBoxBotService:
         market_provider: MarketContextProvider,
         llm_client: LLMClient | None = None,
         http_get_text: Callable[[str], str] = default_http_get_text,
+        http_get_bytes: Callable[[str], tuple[bytes, str]] = default_http_get_image_bytes,
         transcript_fetcher: Callable[[str], str] = default_youtube_transcript_fetcher,
         brief_runner: Callable[..., str] | None = None,
     ) -> None:
@@ -152,6 +160,7 @@ class DropBoxBotService:
         self.market_provider = market_provider
         self.llm_client = llm_client
         self.http_get_text = http_get_text
+        self.http_get_bytes = http_get_bytes
         self.transcript_fetcher = transcript_fetcher
         self.brief_runner = brief_runner
 
@@ -239,15 +248,34 @@ class DropBoxBotService:
 
     def _invoke_brief_runner(self, filter_token: str | None = None) -> str:
         assert self.brief_runner is not None
-        params = list(inspect.signature(self.brief_runner).parameters.values())
-        if params:
-            return self.brief_runner(filter_token)
-        return self.brief_runner()
+        sig = inspect.signature(self.brief_runner)
+        params = list(sig.parameters.values())
+        kwargs: dict[str, Any] = {}
+        if "persist" in sig.parameters:
+            kwargs["persist"] = False
+        positional = [
+            p for p in params
+            if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+            and p.name != "persist"
+        ]
+        if positional:
+            return self.brief_runner(filter_token, **kwargs)
+        return self.brief_runner(**kwargs)
 
     def _grade_and_format(
-        self, raw_text: str, msg_id: str, chat_id: str, now: datetime
+        self,
+        raw_text: str,
+        msg_id: str,
+        chat_id: str,
+        now: datetime,
+        *,
+        prefer_deterministic: bool = False,
     ) -> tuple[str, ManualExecutionCard | None, float | None]:
-        parsed = extract_trade_signal(raw_text, llm_client=self.llm_client)
+        parsed = extract_trade_signal(
+            raw_text,
+            llm_client=self.llm_client,
+            prefer_deterministic=prefer_deterministic,
+        )
         norm_sym = normalize_symbol(parsed.symbol or parsed.raw_ticker)
         market = None
         if norm_sym and parsed.is_trade_signal:
@@ -424,7 +452,9 @@ class DropBoxBotService:
             if not body:
                 self.bot_client.send_message(chat_id, "Usage: /grade <signal text>")
                 return
-            reply, card, live_px = self._grade_and_format(body, msg_id, chat_id, now)
+            reply, card, live_px = self._grade_and_format(
+                body, msg_id, chat_id, now, prefer_deterministic=True
+            )
             self._dispatch_graded_outcome(
                 rendered_text=reply,
                 card=card,
@@ -442,6 +472,7 @@ class DropBoxBotService:
                         url,
                         llm_client=self.llm_client,
                         http_get_text=self.http_get_text,
+                        http_get_bytes=self.http_get_bytes,
                         transcript_fetcher=self.transcript_fetcher,
                         now_utc=now,
                     )
@@ -460,19 +491,28 @@ class DropBoxBotService:
                         created_at_utc=item.created_at_utc,
                         expires_at_utc=item.expires_at_utc,
                     )
-                    followup_text, card, live_px, quota_note = self._auto_grade_intel_item(
-                        item,
-                        sig_msg_id=f"{msg_id}:url:{idx}",
-                        chat_id=chat_id,
-                        now=now,
-                    )
+                    if item.chart_status == "UNPRICED_CHART":
+                        followup_text, card, live_px, quota_note = None, None, None, None
+                    else:
+                        followup_text, card, live_px, quota_note = self._auto_grade_intel_item(
+                            item,
+                            sig_msg_id=f"{msg_id}:url:{idx}",
+                            chat_id=chat_id,
+                            now=now,
+                        )
                     levels = ", ".join(item.key_levels) if item.key_levels else "none"
+                    status_tag = f"/{item.chart_status}" if item.chart_status != "NONE" else ""
                     receipt_lines = [
-                        f"INTEL SAVED #{iid} [{item.source_type}/{item.parser_backend}]",
+                        f"INTEL SAVED #{iid} [{item.source_type}/{item.parser_backend}{status_tag}]",
                         f"{item.ticker} | {item.bias} | {item.timeframe} | Levels: {levels}",
                         item.summary,
                         f"Expires: {item.expires_at_utc.strftime('%Y-%m-%d %H:%M UTC')}",
                     ]
+                    if item.chart_status == "UNPRICED_CHART":
+                        receipt_lines.append(
+                            "Chart has unlabeled lines (no price axis). "
+                            "Reply with /grade <SYMBOL> <LONG|SHORT> EP: <price> SL: <price> TP: <price> to grade."
+                        )
                     if quota_note:
                         receipt_lines.append(quota_note)
                     self.bot_client.send_message(chat_id, "\n".join(receipt_lines))

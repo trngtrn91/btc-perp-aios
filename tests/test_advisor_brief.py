@@ -40,6 +40,11 @@ class _FakeContextProvider:
             fr_z=0.45,
             oi_change_24h_pct=3.1,
             as_of_utc="2026-12-02T12:15:00+00:00",
+            donchian24_high=62400.0 if symbol == "BTCUSDT" else 104.0,
+            donchian24_low=59200.0 if symbol == "BTCUSDT" else 96.0,
+            vah_7d=61800.0 if symbol == "BTCUSDT" else 102.5,
+            val_7d=59800.0 if symbol == "BTCUSDT" else 97.5,
+            poc_7d=60800.0 if symbol == "BTCUSDT" else 100.0,
         )
 
     def get_macro_evaluation(self, **kwargs: object) -> dict[str, object]:
@@ -57,13 +62,14 @@ class _FakeContextProvider:
 
 
 class _FakeCoreReader:
-    def load_snapshot(self) -> CoreStateSnapshot:
-        return CoreStateSnapshot(
-            source="sqlite_ro",
-            strategy_version="v3.2-cta-core",
-            mode="PAPER",
-            equity_usdt=10250.0,
-            open_positions=(
+    def __init__(self, *, active_risk_pct: float = 5.0, h1_tier: str = "NORMAL_5PCT") -> None:
+        self.active_risk_pct = active_risk_pct
+        self.h1_tier = h1_tier
+
+    def load_snapshot(self, account_key: str = "v3.5-cta-core-h1", **kwargs: object) -> CoreStateSnapshot:
+        is_primary = account_key in ("default", "v3.5-cta-core-h1")
+        positions = (
+            (
                 CorePositionSnapshot(
                     symbol="BTCUSDT",
                     sleeve="CTA",
@@ -71,19 +77,33 @@ class _FakeCoreReader:
                     direction="LONG",
                     leverage=15.0,
                     entry=60000.0,
-                    trail_stop=58800.0,
+                    trail_stop=60400.0,
                     qty=0.03,
                     notional=1800.0,
                     risk_usdt=102.5,
                     margin_allocated_usdt=120.0,
                     unrealized_pnl_usdt=30.0,
+                    legs_filled=2,
+                    funding_pnl=1.25,
+                    mark_price=61000.0,
                 ),
-            ),
+            )
+            if is_primary
+            else ()
+        )
+        return CoreStateSnapshot(
+            source="sqlite_ro",
+            strategy_version="v3.5-cta-core-h1" if is_primary else account_key,
+            mode="PAPER",
+            equity_usdt=10250.0 if is_primary else 500.0,
+            open_positions=positions,
             week_counts={},
             cb_locked=False,
             cb_reason=None,
             last_scan_utc="2026-12-02T12:00:00+00:00",
             macro_regime="ALLOW",
+            active_risk_pct=self.active_risk_pct if is_primary else 1.5,
+            h1_tier=self.h1_tier,
             positioning={
                 "total_open_interest_usd": 12_500_000_000.0,
                 "oi_weighted_funding_8h": 0.0001,
@@ -187,29 +207,101 @@ class TestAdvisorBrief(unittest.TestCase):
 
                 builder = PreNycBriefBuilder(
                     db=db,
-                    core_reader=_FakeCoreReader(),
+                    core_reader=_FakeCoreReader(active_risk_pct=5.0, h1_tier="NORMAL_5PCT"),
                     market_provider=_FakeContextProvider(fail_symbols={"LINKUSDT"}),
+                    repo_root=Path(__file__).resolve().parent.parent,
                 )
-                payload = builder.build(now_utc=now)
+                payload = builder.build(now_utc=now, persist=False)
                 self.assertEqual(payload.brief_date_ict, "2026-12-02")
                 self.assertIn("PRE-NYC SESSION BRIEF", payload.rendered_text)
                 self.assertIn("19:15 ICT", payload.rendered_text)
-                self.assertIn("BTCUSDT", payload.rendered_text)
-                self.assertIn("LINKUSDT: unavailable", payload.rendered_text)
-                self.assertIn("Fresh active SOL intel.", payload.rendered_text)
+                # Exact 4 sections, zero Section 5 DROP-BOX INTEL
+                self.assertIn("1. Market Analysis", payload.rendered_text)
+                self.assertIn("2. The Play", payload.rendered_text)
+                self.assertIn("3. The Plan", payload.rendered_text)
+                self.assertIn("4. Current Entry", payload.rendered_text)
+                self.assertNotIn("ACTIVE DROP-BOX INTEL", payload.rendered_text)
+                self.assertNotIn("Fresh active SOL intel.", payload.rendered_text)
                 self.assertNotIn("Expired stale ETH intel.", payload.rendered_text)
+
+                self.assertIn("US NFP", payload.rendered_text)
+                self.assertIn("LINKUSDT: unavailable", payload.rendered_text)
+                self.assertIn("PASS=1 | REJECT=1", payload.rendered_text)
                 self.assertIn("UNIVERSE_OUT_OF_SCOPE", payload.rendered_text)
+                self.assertIn("SHORT Entry Watch", payload.rendered_text)
+                self.assertIn("LONG Entry Watch", payload.rendered_text)
+                self.assertIn("10.00%", payload.rendered_text)
+                self.assertIn("15m", payload.rendered_text)
+                self.assertIn("65 bps", payload.rendered_text)
+                self.assertIn("Funding", payload.rendered_text)
+                self.assertIn("Locked", payload.rendered_text)
+                self.assertIn("Flat", payload.rendered_text)
+                self.assertIsNone(db.get_latest_brief())
+
+                # BRAKE_2_5PCT switches H1 heat cap display from 10.00% to 5.00%
+                builder_brake = PreNycBriefBuilder(
+                    db=db,
+                    core_reader=_FakeCoreReader(active_risk_pct=2.5, h1_tier="BRAKE_2_5PCT"),
+                    market_provider=_FakeContextProvider(),
+                    repo_root=Path(__file__).resolve().parent.parent,
+                )
+                brake_text = builder_brake.build(now_utc=now, persist=False).rendered_text
+                self.assertIn("5.00%", brake_text)
+                self.assertNotIn("10.00%", brake_text)
+
                 for chunk in payload.chunks:
-                    self.assertLessEqual(len(chunk), 3900)
+                    self.assertLessEqual(len(chunk), 4096)
             finally:
                 db.close()
 
-    def test_split_telegram_message_respects_max_len(self) -> None:
-        long_text = "\n".join(f"Line {i:03d} " + ("x" * 60) for i in range(120))
+    def test_split_telegram_message_prefers_double_newline_and_caps_under_4096(self) -> None:
+        paragraphs = [f"Paragraph {i:02d}\n" + ("x" * 900) for i in range(8)]
+        long_text = "\n\n".join(paragraphs)
         chunks = split_telegram_message(long_text, max_len=3900)
         self.assertGreater(len(chunks), 1)
         for ch in chunks:
             self.assertLessEqual(len(ch), 3900)
+            self.assertFalse(ch.endswith("Paragraph"))
+
+        # Leading whitespace before \n\n must not emit empty chunks, and max_len < 1 raises ValueError
+        ws_chunks = split_telegram_message("   \n\n" + ("a" * 4000), max_len=3900)
+        self.assertTrue(all(len(c) > 0 for c in ws_chunks))
+        with self.assertRaises(ValueError):
+            split_telegram_message("hello", max_len=0)
+
+    def test_market_context_computes_4h_donchian_and_7d_vp_levels(self) -> None:
+        from advisor.market_context import MarketContextProvider
+        from engine.models import Candle, FundingPoint, OpenInterestPoint
+
+        now_ms = 1_796_200_000_000
+        step_4h = 4 * 3600 * 1000
+        candles_4h = [
+            Candle(
+                open_time_ms=now_ms - (170 - i) * step_4h,
+                close_time_ms=now_ms - (170 - i) * step_4h + step_4h - 1,
+                open=45000.0 + i * 10.0,
+                high=45100.0 + i * 10.0,
+                low=44900.0 + i * 10.0,
+                close=45050.0 + i * 10.0,
+                volume=1000.0 + i,
+                taker_buy_volume=500.0,
+            )
+            for i in range(170)
+        ]
+        prov = MarketContextProvider(
+            Path(__file__).resolve().parent.parent / "config" / "macro_calendar.json",
+            klines_fetcher=lambda sym, interval, **kw: candles_4h if interval == "4h" else candles_4h[-60:],
+            funding_fetcher=lambda sym, **kw: [FundingPoint(funding_time_ms=now_ms, funding_rate=0.0001)],
+            oi_fetcher=lambda sym, **kw: [OpenInterestPoint(timestamp_ms=now_ms, open_interest=100.0, open_interest_value=1e6)],
+            tickers_fetcher=lambda syms=None: {"BTCUSDT": {"last_price": 46700.0, "price_change_pct_24h": 1.2}},
+        )
+        snap = prov.get_symbol_context("BTCUSDT", now_utc=datetime(2026, 12, 2, 12, 0, tzinfo=timezone.utc))
+        self.assertIsNotNone(snap.donchian24_high)
+        self.assertIsNotNone(snap.donchian24_low)
+        self.assertIsNotNone(snap.vah_7d)
+        self.assertIsNotNone(snap.val_7d)
+        self.assertGreater(snap.donchian24_high or 0.0, snap.donchian24_low or 0.0)
+        self.assertGreaterEqual(snap.vah_7d or 0.0, snap.val_7d or 0.0)
 
     def test_scheduler_due_window_and_once_per_day_idempotency(self) -> None:
         # 12:14 UTC = 19:14 ICT -> not due
@@ -237,6 +329,24 @@ class TestAdvisorBrief(unittest.TestCase):
                 )
                 bot = _FakeBotClient()
                 now = datetime(2026, 12, 2, 12, 15, tzinfo=timezone.utc)
+
+                # Dry-run with persist=False leaves advisor_briefs completely empty
+                r_nopersist = run_brief_once(
+                    builder, db, bot, allowed_user_id="123456", send=False, now_utc=now, persist=False
+                )
+                self.assertEqual(r_nopersist["status"], "EPHEMERAL")
+                self.assertIsNone(db.get_latest_brief())
+                self.assertFalse(db.has_sent_brief("2026-12-02"))
+
+                # send=True with persist=False sends DM without writing advisor_briefs
+                r_send_nopersist = run_brief_once(
+                    builder, db, bot, allowed_user_id="123456", send=True, now_utc=now, persist=False
+                )
+                self.assertEqual(r_send_nopersist["status"], "SENT")
+                self.assertEqual(len(bot.sent), 1)
+                self.assertIsNone(db.get_latest_brief())
+                self.assertFalse(db.has_sent_brief("2026-12-02"))
+                bot.sent.clear()
 
                 # Dry-run does not send DM and allows send later
                 r_dry = run_brief_once(builder, db, bot, allowed_user_id="123456", send=False, now_utc=now)

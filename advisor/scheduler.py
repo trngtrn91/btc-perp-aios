@@ -37,15 +37,23 @@ def run_brief_once(
     send: bool,
     now_utc: datetime | None = None,
     force: bool = False,
+    persist: bool = True,
 ) -> dict[str, Any]:
     now = (now_utc or datetime.now(tz=timezone.utc)).astimezone(timezone.utc)
     brief_date_ict = now.astimezone(ict_tz()).strftime("%Y-%m-%d")
 
-    if send and not force and db.has_sent_brief(brief_date_ict):
+    if send and persist and not force and db.has_sent_brief(brief_date_ict):
         return {"status": "ALREADY_SENT", "brief_date_ict": brief_date_ict}
 
-    payload = builder.build(now_utc=now)
+    payload = builder.build(now_utc=now, persist=persist)
     if not send:
+        if not persist:
+            return {
+                "status": "EPHEMERAL",
+                "brief_date_ict": payload.brief_date_ict,
+                "rendered_text": payload.rendered_text,
+                "chunks": payload.chunks,
+            }
         db.record_brief(
             brief_date_ict=payload.brief_date_ict,
             scheduled_for_utc=now,
@@ -69,18 +77,19 @@ def run_brief_once(
 
     try:
         msg_id = bot_client.send_message(allowed_user_id, payload.rendered_text)
-        db.record_brief(
-            brief_date_ict=payload.brief_date_ict,
-            scheduled_for_utc=now,
-            sent_at_utc=now,
-            status="SENT",
-            market_snapshot=payload.market_snapshot,
-            engine_snapshot=payload.engine_snapshot,
-            included_signal_ids=payload.included_signal_ids,
-            included_intel_ids=payload.included_intel_ids,
-            rendered_text=payload.rendered_text,
-            telegram_message_id=msg_id,
-        )
+        if persist:
+            db.record_brief(
+                brief_date_ict=payload.brief_date_ict,
+                scheduled_for_utc=now,
+                sent_at_utc=now,
+                status="SENT",
+                market_snapshot=payload.market_snapshot,
+                engine_snapshot=payload.engine_snapshot,
+                included_signal_ids=payload.included_signal_ids,
+                included_intel_ids=payload.included_intel_ids,
+                rendered_text=payload.rendered_text,
+                telegram_message_id=msg_id,
+            )
         return {
             "status": "SENT",
             "brief_date_ict": payload.brief_date_ict,
@@ -88,18 +97,19 @@ def run_brief_once(
             "rendered_text": payload.rendered_text,
         }
     except Exception as exc:
-        db.record_brief(
-            brief_date_ict=payload.brief_date_ict,
-            scheduled_for_utc=now,
-            sent_at_utc=None,
-            status="FAILED",
-            market_snapshot=payload.market_snapshot,
-            engine_snapshot=payload.engine_snapshot,
-            included_signal_ids=payload.included_signal_ids,
-            included_intel_ids=payload.included_intel_ids,
-            rendered_text=payload.rendered_text,
-            error_text=str(exc),
-        )
+        if persist:
+            db.record_brief(
+                brief_date_ict=payload.brief_date_ict,
+                scheduled_for_utc=now,
+                sent_at_utc=None,
+                status="FAILED",
+                market_snapshot=payload.market_snapshot,
+                engine_snapshot=payload.engine_snapshot,
+                included_signal_ids=payload.included_signal_ids,
+                included_intel_ids=payload.included_intel_ids,
+                rendered_text=payload.rendered_text,
+                error_text=str(exc),
+            )
         raise
 
 

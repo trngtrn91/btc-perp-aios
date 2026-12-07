@@ -134,6 +134,12 @@ class IntelItem:
     raw_excerpt: str
     created_at_utc: datetime
     expires_at_utc: datetime
+    chart_image_urls: tuple[str, ...] = ()
+    chart_status: Literal["NONE", "PRICED_CHART", "UNPRICED_CHART"] = "NONE"
+    extracted_direction: Direction | None = None
+    extracted_entry: float | None = None
+    extracted_stop_loss: float | None = None
+    extracted_take_profit: float | None = None
 
 
 @dataclass(frozen=True)
@@ -152,6 +158,9 @@ class CorePositionSnapshot:
     risk_usdt: float
     margin_allocated_usdt: float
     unrealized_pnl_usdt: float | None = None
+    legs_filled: int = 1
+    funding_pnl: float = 0.0
+    mark_price: float | None = None
 
 
 @dataclass(frozen=True)
@@ -170,6 +179,8 @@ class CoreStateSnapshot:
     macro_regime: str
     positioning: dict[str, Any] = field(default_factory=dict)
     macro_sentinel_override: dict[str, Any] | None = None
+    active_risk_pct: float = 5.0
+    h1_tier: str = "NORMAL_5PCT"
 
 
 @dataclass(frozen=True)
@@ -191,6 +202,11 @@ class SymbolMarketSnapshot:
     fr_z: float
     oi_change_24h_pct: float | None
     as_of_utc: str
+    donchian24_high: float | None = None
+    donchian24_low: float | None = None
+    vah_7d: float | None = None
+    val_7d: float | None = None
+    poc_7d: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

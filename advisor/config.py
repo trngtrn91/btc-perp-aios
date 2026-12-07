@@ -127,6 +127,10 @@ def load_config(
         max(MIN_OPEN_BOOK_POLL_SEC, int(poll_raw)) if poll_raw.isdigit() else DEFAULT_OPEN_BOOK_POLL_SEC
     )
 
+    allowed_user_id = (
+        merged.get("ADVISOR_ALLOWED_TELEGRAM_USER_ID", "").strip()
+        or merged.get("ADVISOR_OWNER_CHAT_ID", "").strip()
+    )
     return AdvisorConfig(
         repo_root=base,
         advisor_db_path=_resolve_path(advisor_db_raw, base),
@@ -134,7 +138,7 @@ def load_config(
         core_data_dir=core_data_dir,
         calendar_path=base / "config" / "macro_calendar.json",
         bot_token=merged.get("ADVISOR_BOT_TOKEN", "").strip(),
-        allowed_user_id=merged.get("ADVISOR_ALLOWED_TELEGRAM_USER_ID", "").strip(),
+        allowed_user_id=allowed_user_id,
         gemini_api_key=merged.get("GEMINI_API_KEY", "").strip(),
         llm_model=merged.get("ADVISOR_LLM_MODEL", "").strip() or DEFAULT_LLM_MODEL,
         llm_daily_cap=max(1, llm_daily_cap),

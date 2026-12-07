@@ -56,7 +56,7 @@ def cmd_grade(args: argparse.Namespace, config: AdvisorConfig) -> int:
     db = AdvisorDB(config.advisor_db_path)
     try:
         core_reader, provider, llm, _ = _build_services(config, db)
-        parsed = extract_trade_signal(args.text, llm_client=llm)
+        parsed = extract_trade_signal(args.text, llm_client=llm, prefer_deterministic=True)
         norm_sym = normalize_symbol(parsed.symbol or parsed.raw_ticker)
         market = None
         if norm_sym and parsed.is_trade_signal:
@@ -132,7 +132,7 @@ def cmd_bot(config: AdvisorConfig) -> int:
             core_reader=core_reader,
             market_provider=market_provider,
             llm_client=llm_client,
-            brief_runner=lambda flt=None: brief_builder.build(playbook_filter=flt).rendered_text,
+            brief_runner=lambda flt=None: brief_builder.build(playbook_filter=flt, persist=False).rendered_text,
         )
         print("[advisor.bot] Listening for private Drop-Box messages...", flush=True)
         svc.run_forever()
@@ -270,7 +270,7 @@ async def _run_daemon_async(config: AdvisorConfig) -> None:
             core_reader=core_reader,
             market_provider=market_provider,
             llm_client=llm_client,
-            brief_runner=lambda flt=None: brief_builder.build(playbook_filter=flt).rendered_text,
+            brief_runner=lambda flt=None: brief_builder.build(playbook_filter=flt, persist=False).rendered_text,
         )
         watcher = OpenBookWatcher(
             db=db,
