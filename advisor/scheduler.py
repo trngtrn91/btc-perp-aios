@@ -37,6 +37,7 @@ def run_brief_once(
     send: bool,
     now_utc: datetime | None = None,
     force: bool = False,
+    persist: bool = True,
 ) -> dict[str, Any]:
     now = (now_utc or datetime.now(tz=timezone.utc)).astimezone(timezone.utc)
     brief_date_ict = now.astimezone(ict_tz()).strftime("%Y-%m-%d")
@@ -44,8 +45,15 @@ def run_brief_once(
     if send and not force and db.has_sent_brief(brief_date_ict):
         return {"status": "ALREADY_SENT", "brief_date_ict": brief_date_ict}
 
-    payload = builder.build(now_utc=now)
+    payload = builder.build(now_utc=now, persist=persist)
     if not send:
+        if not persist:
+            return {
+                "status": "EPHEMERAL",
+                "brief_date_ict": payload.brief_date_ict,
+                "rendered_text": payload.rendered_text,
+                "chunks": payload.chunks,
+            }
         db.record_brief(
             brief_date_ict=payload.brief_date_ict,
             scheduled_for_utc=now,

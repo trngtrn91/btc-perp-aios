@@ -41,7 +41,9 @@ def split_telegram_text(text: str, max_len: int = 3900) -> list[str]:
     chunks: list[str] = []
     remaining = text
     while len(remaining) > max_len:
-        split_idx = remaining.rfind("\n", 0, max_len)
+        split_idx = remaining.rfind("\n\n", 0, max_len)
+        if split_idx <= 0:
+            split_idx = remaining.rfind("\n", 0, max_len)
         if split_idx <= 0:
             split_idx = max_len
         chunks.append(remaining[:split_idx].rstrip())
@@ -242,10 +244,19 @@ class DropBoxBotService:
 
     def _invoke_brief_runner(self, filter_token: str | None = None) -> str:
         assert self.brief_runner is not None
-        params = list(inspect.signature(self.brief_runner).parameters.values())
-        if params:
-            return self.brief_runner(filter_token)
-        return self.brief_runner()
+        sig = inspect.signature(self.brief_runner)
+        params = list(sig.parameters.values())
+        kwargs: dict[str, Any] = {}
+        if "persist" in sig.parameters:
+            kwargs["persist"] = False
+        positional = [
+            p for p in params
+            if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+            and p.name != "persist"
+        ]
+        if positional:
+            return self.brief_runner(filter_token, **kwargs)
+        return self.brief_runner(**kwargs)
 
     def _grade_and_format(
         self, raw_text: str, msg_id: str, chat_id: str, now: datetime

@@ -132,7 +132,7 @@ def cmd_bot(config: AdvisorConfig) -> int:
             core_reader=core_reader,
             market_provider=market_provider,
             llm_client=llm_client,
-            brief_runner=lambda flt=None: brief_builder.build(playbook_filter=flt).rendered_text,
+            brief_runner=lambda flt=None: brief_builder.build(playbook_filter=flt, persist=False).rendered_text,
         )
         print("[advisor.bot] Listening for private Drop-Box messages...", flush=True)
         svc.run_forever()
@@ -270,7 +270,7 @@ async def _run_daemon_async(config: AdvisorConfig) -> None:
             core_reader=core_reader,
             market_provider=market_provider,
             llm_client=llm_client,
-            brief_runner=lambda flt=None: brief_builder.build(playbook_filter=flt).rendered_text,
+            brief_runner=lambda flt=None: brief_builder.build(playbook_filter=flt, persist=False).rendered_text,
         )
         watcher = OpenBookWatcher(
             db=db,
