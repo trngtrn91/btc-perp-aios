@@ -649,7 +649,7 @@ class TestAdvisorOpenBookWatcher(unittest.TestCase):
                 self.assertEqual(watcher.poll_once(), [])
                 self.assertEqual(bot.sent, [])
 
-                # New STALE_BAR_MISSED_CLOSE arrives -> alerts once
+                # New STALE_BAR_MISSED_CLOSE & ADVERSE_QUOTE_DRIFT_SKIP arrive -> logged in SQLite KV ONLY, ZERO DMs
                 scan_path.write_text(
                     json.dumps(
                         {
@@ -663,19 +663,26 @@ class TestAdvisorOpenBookWatcher(unittest.TestCase):
                                     "bar_close_ms": 1796515199999,
                                     "blocking_reason": "STALE_BAR_MISSED_CLOSE (90m old)",
                                 },
+                                "SOLUSDT": {
+                                    "bar_close_ms": 1796515199999,
+                                    "blocking_reason": "ADVERSE_QUOTE_DRIFT_SKIP (+80 bps)",
+                                },
                             },
                         }
                     ),
                     encoding="utf-8",
                 )
-                watcher.poll_once()
-                self.assertEqual(len(bot.sent), 1)
-                self.assertIn("STALE BAR SKIPPED", bot.sent[0][1])
-                self.assertIn("BTCUSDT", bot.sent[0][1])
+                events = watcher.poll_once()
+                self.assertEqual(events, [])
+                self.assertEqual(bot.sent, [])
+                kv = db.get_kv(OPEN_BOOK_WATCHER_KV_KEY)
+                alerted = set(kv.get("stale_bar_alerted_keys") or [])
+                self.assertIn("v3.5-cta-core-h1:BTCUSDT:1796515199999", alerted)
+                self.assertIn("v3.5-cta-core-h1:SOLUSDT:1796515199999", alerted)
 
-                # Re-poll same scan -> no duplicate alert
-                watcher.poll_once()
-                self.assertEqual(len(bot.sent), 1)
+                # Re-poll same scan -> still zero DMs
+                self.assertEqual(watcher.poll_once(), [])
+                self.assertEqual(bot.sent, [])
             finally:
                 db.close()
 

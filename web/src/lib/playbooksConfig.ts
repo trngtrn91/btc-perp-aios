@@ -311,6 +311,18 @@ export interface PlaybookEquityPoint {
   is_sample: boolean;
 }
 
+export interface SharedPoolBreakdown {
+  core_mtm_equity_usdt: number;
+  core_closed_equity_usdt: number;
+  core_used_margin_usdt: number;
+  advisor_realized_pnl_usdt: number;
+  advisor_unrealized_pnl_usdt: number;
+  advisor_net_pnl_usdt: number;
+  advisor_used_margin_usdt: number;
+  combined_mtm_equity_usdt: number;
+  combined_free_margin_usdt: number;
+}
+
 export interface PlaybookSummary {
   account_key: string;
   label: string;
@@ -322,6 +334,9 @@ export interface PlaybookSummary {
   start_equity_usdt: number;
   equity_usdt: number;
   mtm_equity_usdt: number;
+  combined_mtm_equity_usdt?: number;
+  combined_free_margin_usdt?: number;
+  shared_pool?: SharedPoolBreakdown | null;
   net_return_pct: number;
   mtm_dd_pct: number;
   h1_tier: string | null;

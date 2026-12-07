@@ -468,6 +468,354 @@ class TestAdvisorAutoBook(unittest.TestCase):
             finally:
                 db.close()
 
+    def test_needs_sl_interactive_reply_grades_and_auto_opens_and_expires_ttl(self) -> None:
+        from unittest.mock import patch
+        from advisor.ingestors.telegram_bot import TelegramBotClient
+        from advisor.storage import pending_grade_kv_key
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = AdvisorDB(root / "advisor.sqlite")
+            try:
+                bot = _FakeBotClient()
+                watcher = OpenBookWatcher(
+                    db=db,
+                    core_reader=ReadOnlyCoreReader(root / "state.sqlite"),
+                    bot_client=bot,
+                    allowed_user_id="123456",
+                )
+                watcher.poll_once()
+
+                class _MissingSlLLM:
+                    def extract_json(self, system_prompt: str, user_content: str, *, max_chars: int = 8000) -> dict[str, object]:
+                        if "signal parser" in system_prompt:
+                            if "AAVE" in user_content:
+                                return {
+                                    "is_trade_signal": True,
+                                    "ticker": "AAVEUSDT",
+                                    "direction": "LONG",
+                                    "entry_low": 100.0,
+                                    "entry_high": 100.0,
+                                    "stop_loss": 95.0,
+                                    "take_profit": 120.0,
+                                    "confidence": 0.92,
+                                }
+                            if "ETH" in user_content:
+                                return {
+                                    "is_trade_signal": True,
+                                    "ticker": "ETHUSDT",
+                                    "direction": "LONG",
+                                    "entry_low": 61000.0,
+                                    "entry_high": 61000.0,
+                                    "stop_loss": None,
+                                    "take_profit": 65000.0,
+                                    "leverage": 10.0,
+                                    "confidence": 0.92,
+                                }
+                            if "SOL" in user_content:
+                                return {
+                                    "is_trade_signal": True,
+                                    "ticker": "SOLUSDT",
+                                    "direction": "LONG",
+                                    "entry_low": 200.0,
+                                    "entry_high": 200.0,
+                                    "stop_loss": 190.0,
+                                    "take_profit": 230.0,
+                                    "leverage": 10.0,
+                                    "confidence": 0.94,
+                                }
+                            if "46880.6" in user_content:
+                                return {
+                                    "is_trade_signal": True,
+                                    "ticker": "BTCUSDT",
+                                    "direction": "LONG",
+                                    "entry_low": 46880.6,
+                                    "entry_high": 46880.6,
+                                    "stop_loss": None,
+                                    "take_profit": None,
+                                    "leverage": 10.0,
+                                    "confidence": 0.92,
+                                }
+                            return {
+                                "is_trade_signal": True,
+                                "ticker": "BTCUSDT",
+                                "direction": "LONG",
+                                "entry_low": 61000.0,
+                                "entry_high": 61000.0,
+                                "stop_loss": None,
+                                "take_profit": 65000.0,
+                                "leverage": 10.0,
+                                "confidence": 0.92,
+                            }
+                        return {
+                            "ticker": "BTCUSDT",
+                            "bias": "BULLISH",
+                            "key_levels": ["46880.6"],
+                            "timeframe": "4H",
+                            "summary": "Long BTC @ CMP",
+                            "ttl_hours": 24,
+                        }
+
+                    def extract_json_with_images(
+                        self, system_prompt: str, user_content: str, images: list[object], *, max_chars: int = 8000
+                    ) -> dict[str, object]:
+                        return {
+                            "ticker": "BTCUSDT",
+                            "bias": "BULLISH",
+                            "key_levels": ["46880.6"],
+                            "timeframe": "4H",
+                            "summary": "Binance Futures LONG BTC @ 46,880.6",
+                            "ttl_hours": 24,
+                            "has_legible_price_axis": True,
+                            "direction": "LONG",
+                            "entry_price": 46880.6,
+                            "stop_loss": None,
+                            "take_profit": None,
+                        }
+
+                svc = DropBoxBotService(
+                    config=_make_cfg(root),
+                    db=db,
+                    bot_client=bot,
+                    core_reader=_FakeCoreReader(root / "state.sqlite"),
+                    market_provider=_FakeContextProvider(live_price=61000.0),
+                    llm_client=_MissingSlLLM(),
+                )
+                now = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+
+                # 1) Signal without SL -> saves Intel, stores pending_grade:<chat_id>, replies NEEDS STOP-LOSS
+                svc.handle_update(
+                    {
+                        "update_id": 1,
+                        "message": {
+                            "message_id": 300,
+                            "from": {"id": 123456},
+                            "chat": {"id": 123456},
+                            "text": "BTCUSDT LONG EP: 61000 TP: 65000",
+                        },
+                    },
+                    now_utc=now,
+                )
+                self.assertEqual(len(bot.sent), 1)
+                self.assertIn("INTEL SAVED #", bot.sent[0][1])
+                self.assertIn("NEEDS STOP-LOSS | BTCUSDT LONG @ $61,000.00 (TP: $65,000.00)", bot.sent[0][1])
+                self.assertIn("Reply with SL: <price> (optional TP: <price>) within 30m", bot.sent[0][1])
+                self.assertEqual(len(db.list_open_paper_positions()), 0)
+                self.assertIsNotNone(db.get_pending_grade("123456", now_utc=now))
+
+                # 2) New full signal while pending_grade is active does not hijack pending_grade as an SL reply
+                svc_sol = DropBoxBotService(
+                    config=_make_cfg(root),
+                    db=db,
+                    bot_client=bot,
+                    core_reader=_FakeCoreReader(root / "state.sqlite"),
+                    market_provider=_FakeContextProvider(live_price=200.0),
+                    llm_client=_MissingSlLLM(),
+                )
+                svc_sol.handle_update(
+                    {
+                        "update_id": 2,
+                        "message": {
+                            "message_id": 301,
+                            "from": {"id": 123456},
+                            "chat": {"id": 123456},
+                            "text": "SOLUSDT LONG EP: 200 SL: 190 TP: 230",
+                        },
+                    },
+                    now_utc=now + timedelta(minutes=1),
+                )
+                self.assertEqual(len(db.list_open_paper_positions()), 1)
+                self.assertEqual(db.list_open_paper_positions()[0]["symbol"], "SOLUSDT")
+                self.assertIsNotNone(db.get_pending_grade("123456", now_utc=now + timedelta(minutes=1)))
+
+                # 3) Owner replies with SL: 59500 TP: 66000 within 30m -> PASS + auto-open LEG1_50 BTCUSDT
+                sent_before = len(bot.sent)
+                svc.handle_update(
+                    {
+                        "update_id": 3,
+                        "message": {
+                            "message_id": 302,
+                            "from": {"id": 123456},
+                            "chat": {"id": 123456},
+                            "text": "SL: 59500 TP: 66000",
+                        },
+                    },
+                    now_utc=now + timedelta(minutes=5),
+                )
+                self.assertEqual(len(bot.sent), sent_before + 2)
+                self.assertIn("PASS | MANUAL EXECUTION CARD", bot.sent[-2][1])
+                self.assertIn("$66,000.00", bot.sent[-2][1])
+                self.assertIn("OPEN BOOK | OPENED [ADVISOR]", bot.sent[-1][1])
+                self.assertIsNone(db.get_kv(pending_grade_kv_key("123456")))
+                open_pos = db.list_open_paper_positions()
+                self.assertEqual(len(open_pos), 2)
+                btc_pos = next(p for p in open_pos if p["symbol"] == "BTCUSDT")
+                self.assertEqual(btc_pos["legs_filled"], 1)
+                self.assertAlmostEqual(btc_pos["take_profit"] or 0.0, 66000.0)
+                self.assertEqual(watcher.poll_once(now_utc=now + timedelta(minutes=5)), [])
+
+                # 4) Expired pending_grade (>30m) fails cleanly without opening position
+                svc.handle_update(
+                    {
+                        "update_id": 4,
+                        "message": {
+                            "message_id": 303,
+                            "from": {"id": 123456},
+                            "chat": {"id": 123456},
+                            "text": "ETHUSDT LONG EP: 61000 TP: 65000",
+                        },
+                    },
+                    now_utc=now + timedelta(minutes=10),
+                )
+                svc.handle_update(
+                    {
+                        "update_id": 5,
+                        "message": {
+                            "message_id": 304,
+                            "from": {"id": 123456},
+                            "chat": {"id": 123456},
+                            "text": "SL: 59500",
+                        },
+                    },
+                    now_utc=now + timedelta(minutes=45),
+                )
+                self.assertIn("expired", bot.sent[-1][1].lower())
+                self.assertEqual(len(db.list_open_paper_positions()), 2)
+
+                # 5) X URL + Binance screenshot without SL -> INTEL SAVED + NEEDS STOP-LOSS @ $46,880.60
+                png_bytes = b"\x89PNG\r\n\x1a\n" + b"binance-card"
+                svc_x = DropBoxBotService(
+                    config=_make_cfg(root),
+                    db=db,
+                    bot_client=bot,
+                    core_reader=_FakeCoreReader(root / "state.sqlite"),
+                    market_provider=_FakeContextProvider(live_price=46900.0),
+                    llm_client=_MissingSlLLM(),
+                    http_get_text=lambda url: (
+                        '{"html": "<blockquote>Long $BTC @ CMP '
+                        '<img src=\\"https://pbs.twimg.com/media/cmp.png\\"></blockquote>"}'
+                    ),
+                    http_get_bytes=lambda url: (png_bytes, "image/png"),
+                )
+                svc_x.handle_update(
+                    {
+                        "update_id": 6,
+                        "message": {
+                            "message_id": 305,
+                            "from": {"id": 123456},
+                            "chat": {"id": 123456},
+                            "text": "https://x.com/desk/status/305",
+                        },
+                    },
+                    now_utc=now + timedelta(minutes=50),
+                )
+                self.assertIn("INTEL SAVED #", bot.sent[-2][1])
+                self.assertIn("NEEDS STOP-LOSS | BTCUSDT LONG @ $46,880.60 (TP: none)", bot.sent[-1][1])
+
+                # 6) Bare non-listed ticker setup while pending_grade is active MUST NOT hijack pending_grade
+                svc.handle_update(
+                    {
+                        "update_id": 7,
+                        "message": {
+                            "message_id": 306,
+                            "from": {"id": 123456},
+                            "chat": {"id": 123456},
+                            "text": "Long AAVE entry 100 SL 95 TP 120",
+                        },
+                    },
+                    now_utc=now + timedelta(minutes=51),
+                )
+                # BTCUSDT pending_grade must still be intact, and AAVEUSDT must be REJECTed as UNIVERSE_OUT_OF_SCOPE
+                self.assertIsNotNone(db.get_pending_grade("123456", now_utc=now + timedelta(minutes=51)))
+                self.assertIn("UNIVERSE_OUT_OF_SCOPE", bot.sent[-1][1])
+                self.assertEqual(len(db.list_open_paper_positions()), 2)
+
+                # 7) Transient MARKET_DATA_UNAVAILABLE on SL reply restores pending_grade for retry; duplicate SL after success does not double-open
+                class _FlakyMarketProvider(_FakeContextProvider):
+                    def __init__(self) -> None:
+                        super().__init__(live_price=46900.0)
+                        self.fail = True
+
+                    def get_symbol_context(self, symbol: str, **kwargs: object) -> SymbolMarketSnapshot:
+                        if self.fail:
+                            raise RuntimeError("Transient Binance timeout")
+                        return super().get_symbol_context(symbol, **kwargs)
+
+                flaky_mkt = _FlakyMarketProvider()
+                svc_flaky = DropBoxBotService(
+                    config=_make_cfg(root),
+                    db=db,
+                    bot_client=bot,
+                    core_reader=_FakeCoreReader(root / "state.sqlite"),
+                    market_provider=flaky_mkt,
+                    llm_client=_MissingSlLLM(),
+                )
+                svc_flaky.handle_update(
+                    {
+                        "update_id": 8,
+                        "message": {
+                            "message_id": 307,
+                            "from": {"id": 123456},
+                            "chat": {"id": 123456},
+                            "text": "SL: 44500",
+                        },
+                    },
+                    now_utc=now + timedelta(minutes=52),
+                )
+                self.assertIn("MARKET_DATA_UNAVAILABLE", bot.sent[-1][1])
+                self.assertIsNotNone(db.get_pending_grade("123456", now_utc=now + timedelta(minutes=52)))
+
+                # Duplicate SL reply while no active pending (after closing BTCUSDT first so duplicate symbol doesn't block)
+                btc_open = next(p for p in db.list_open_paper_positions() if p["symbol"] == "BTCUSDT")
+                db.close_paper_position(btc_open["position_id"], exit_price=62000.0, closed_at_utc=now + timedelta(minutes=53))
+                flaky_mkt.fail = False
+                svc_flaky.handle_update(
+                    {
+                        "update_id": 9,
+                        "message": {
+                            "message_id": 308,
+                            "from": {"id": 123456},
+                            "chat": {"id": 123456},
+                            "text": "SL: 44500",
+                        },
+                    },
+                    now_utc=now + timedelta(minutes=54),
+                )
+                self.assertIn("OPEN BOOK | OPENED [ADVISOR]", bot.sent[-1][1])
+                self.assertEqual(len(db.list_open_paper_positions()), 2)
+
+                # Duplicate SL reply must NOT open a second position
+                svc_flaky.handle_update(
+                    {
+                        "update_id": 10,
+                        "message": {
+                            "message_id": 309,
+                            "from": {"id": 123456},
+                            "chat": {"id": 123456},
+                            "text": "SL: 44500",
+                        },
+                    },
+                    now_utc=now + timedelta(minutes=55),
+                )
+                self.assertIn("No active pending setup", bot.sent[-1][1])
+                self.assertEqual(len(db.list_open_paper_positions()), 2)
+
+                # 8) TelegramBotClient silences diagnostic alerts ONLY, never normal INTEL SAVED / PASS DMs
+                from advisor.ingestors.telegram_bot import is_silenced_diagnostic_message
+                self.assertTrue(is_silenced_diagnostic_message("[Core H1] CORE SCAN | STALE BAR SKIPPED\nBTCUSDT | STALE_BAR_MISSED_CLOSE"))
+                self.assertTrue(is_silenced_diagnostic_message("BTCUSDT | STALE_BAR_MISSED_CLOSE (90m old)"))
+                self.assertTrue(is_silenced_diagnostic_message("BTCUSDT | ADVERSE_QUOTE_DRIFT_SKIP (+80 bps)"))
+                self.assertFalse(is_silenced_diagnostic_message("INTEL SAVED #1 [X/x_oembed]\nDiscusses STALE_BAR_MISSED_CLOSE"))
+
+                tg_client = TelegramBotClient("dummy-token")
+                with patch("advisor.ingestors.telegram_bot.urllib.request.urlopen") as mock_urlopen:
+                    self.assertIsNone(tg_client.send_message("123456", "[Core H1] CORE SCAN | STALE BAR SKIPPED"))
+                    self.assertIsNone(tg_client.send_message("123456", "BTCUSDT | STALE_BAR_MISSED_CLOSE (90m old)"))
+                    self.assertIsNone(tg_client.send_message("123456", "BTCUSDT | ADVERSE_QUOTE_DRIFT_SKIP (+80 bps)"))
+                    mock_urlopen.assert_not_called()
+            finally:
+                db.close()
+
 
 if __name__ == "__main__":
     unittest.main()

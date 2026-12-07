@@ -119,7 +119,7 @@ class TestAdvisorGrader(unittest.TestCase):
 
     def test_pass_sizing_pyramid_and_card_footer(self) -> None:
         now = datetime(2026, 12, 2, 12, 0, tzinfo=timezone.utc)
-        # Canonical 3*ATR stop when stop_loss is omitted + H1 5.0% risk
+        # Explicit SL 95.5 (4.5%) + H1 5.0% risk
         ev = grade_signal(
             ParsedSignal(
                 is_trade_signal=True,
@@ -128,7 +128,7 @@ class TestAdvisorGrader(unittest.TestCase):
                 direction="LONG",
                 entry_low=100.0,
                 entry_high=100.0,
-                stop_loss=None,
+                stop_loss=95.5,
                 take_profit=112.0,
                 leverage=10.0,
                 confidence=0.90,
@@ -167,6 +167,7 @@ class TestAdvisorGrader(unittest.TestCase):
                 is_trade_signal=True,
                 symbol="SOLUSDT",
                 direction="LONG",
+                stop_loss=95.5,
                 leverage=20.0,
                 confidence=0.90,
             ),
@@ -187,6 +188,7 @@ class TestAdvisorGrader(unittest.TestCase):
                 is_trade_signal=True,
                 symbol="SOLUSDT",
                 direction="LONG",
+                stop_loss=95.5,
                 leverage=50.0,
                 confidence=0.90,
             ),
@@ -201,12 +203,13 @@ class TestAdvisorGrader(unittest.TestCase):
         self.assertEqual(ev_oob.card.suggested_leverage, 14.0)
         self.assertTrue(any("CALLER_LEVERAGE_IGNORED" in w for w in ev_oob.warnings))
 
-        # 3) Wide ATR where 3*ATR14 = 15% >= 13.72% -> REJECT STOP_EXCEEDS_5X_LIQ_BUFFER
+        # 3) Wide explicit SL 15% >= 13.72% -> REJECT STOP_EXCEEDS_5X_LIQ_BUFFER
         ev_wide = grade_signal(
             ParsedSignal(
                 is_trade_signal=True,
                 symbol="SOLUSDT",
                 direction="LONG",
+                stop_loss=85.0,
                 leverage=5.0,
                 confidence=0.90,
             ),
@@ -223,7 +226,7 @@ class TestAdvisorGrader(unittest.TestCase):
         now = datetime(2026, 12, 2, 12, 0, tzinfo=timezone.utc)
         # Same-direction crowded LONG (fr_z >= +1.5) -> PASS with 0.5x risk and tag
         ev_crowded = grade_signal(
-            ParsedSignal(is_trade_signal=True, symbol="BTCUSDT", direction="LONG", confidence=0.9),
+            ParsedSignal(is_trade_signal=True, symbol="BTCUSDT", direction="LONG", stop_loss=57300.0, confidence=0.9),
             market=_market("BTCUSDT", live_price=60000.0, ema50_4h=61000.0, ema150_4h=59000.0, fr_z=1.8),
             core_state=_core_state(equity_usdt=10000.0, active_risk_pct=5.0),
             macro_eval=_macro("ALLOW"),
@@ -238,7 +241,7 @@ class TestAdvisorGrader(unittest.TestCase):
 
         # Counter-crowding LONG when fr_z <= -1.5 -> 1.0x risk, no crowding tag
         ev_counter = grade_signal(
-            ParsedSignal(is_trade_signal=True, symbol="BTCUSDT", direction="LONG", confidence=0.9),
+            ParsedSignal(is_trade_signal=True, symbol="BTCUSDT", direction="LONG", stop_loss=57300.0, confidence=0.9),
             market=_market("BTCUSDT", live_price=60000.0, ema50_4h=61000.0, ema150_4h=59000.0, fr_z=-1.8),
             core_state=_core_state(equity_usdt=10000.0, active_risk_pct=5.0),
             macro_eval=_macro("ALLOW"),
@@ -304,7 +307,7 @@ class TestAdvisorGrader(unittest.TestCase):
 
         # Verify dynamic H1 10.00% heat cap blocks when 3 * 200 + 500 = 1100 (11.0% > 10.0%)
         ev_heat = grade_signal(
-            ParsedSignal(is_trade_signal=True, symbol="SOLUSDT", direction="LONG", confidence=0.9),
+            ParsedSignal(is_trade_signal=True, symbol="SOLUSDT", direction="LONG", stop_loss=95.5, confidence=0.9),
             market=_market("SOLUSDT", live_price=100.0, ema50_4h=105.0, ema150_4h=95.0),
             core_state=_core_state(equity_usdt=10000.0, open_positions=existing, active_risk_pct=5.0),
             macro_eval=_macro("ALLOW"),
@@ -392,7 +395,7 @@ class TestAdvisorGrader(unittest.TestCase):
             }
         ]
         ev_dup = grade_signal(
-            ParsedSignal(is_trade_signal=True, symbol="BTCUSDT", direction="LONG", confidence=0.9),
+            ParsedSignal(is_trade_signal=True, symbol="BTCUSDT", direction="LONG", stop_loss=57300.0, confidence=0.9),
             market=_market("BTCUSDT", live_price=60000.0, ema50_4h=61000.0, ema150_4h=59000.0),
             core_state=_core_state(equity_usdt=10000.0),
             macro_eval=_macro("ALLOW"),
@@ -430,7 +433,7 @@ class TestAdvisorGrader(unittest.TestCase):
             }
         ]
         ev_slot = grade_signal(
-            ParsedSignal(is_trade_signal=True, symbol="SOLUSDT", direction="LONG", confidence=0.9),
+            ParsedSignal(is_trade_signal=True, symbol="SOLUSDT", direction="LONG", stop_loss=95.5, confidence=0.9),
             market=_market("SOLUSDT", live_price=100.0, ema50_4h=105.0, ema150_4h=95.0),
             core_state=_core_state(equity_usdt=10000.0, open_positions=core_two),
             macro_eval=_macro("ALLOW"),
@@ -443,7 +446,7 @@ class TestAdvisorGrader(unittest.TestCase):
 
         # Priority major BTCUSDT still gets burst slot (+1 -> 4) when total open_core=3 and opposite-dir heat=0
         ev_burst = grade_signal(
-            ParsedSignal(is_trade_signal=True, symbol="BTCUSDT", direction="LONG", confidence=0.9),
+            ParsedSignal(is_trade_signal=True, symbol="BTCUSDT", direction="LONG", stop_loss=57300.0, confidence=0.9),
             market=_market("BTCUSDT", live_price=60000.0, ema50_4h=61000.0, ema150_4h=59000.0),
             core_state=_core_state(equity_usdt=10000.0, open_positions=core_two),
             macro_eval=_macro("ALLOW"),
@@ -495,7 +498,7 @@ class TestAdvisorGrader(unittest.TestCase):
         ]
         # NORMAL_5PCT (cap 10.00% = $1000): 250 + 300 + 500 = 1050 (10.50% > 10.00%) -> REJECT
         ev_heat = grade_signal(
-            ParsedSignal(is_trade_signal=True, symbol="BTCUSDT", direction="LONG", confidence=0.9),
+            ParsedSignal(is_trade_signal=True, symbol="BTCUSDT", direction="LONG", stop_loss=57300.0, confidence=0.9),
             market=_market("BTCUSDT", live_price=60000.0, ema50_4h=61000.0, ema150_4h=59000.0),
             core_state=_core_state(equity_usdt=10000.0, open_positions=core_long_one, active_risk_pct=5.0),
             macro_eval=_macro("ALLOW"),
@@ -524,7 +527,7 @@ class TestAdvisorGrader(unittest.TestCase):
             },
         ]
         ev_heat_ok = grade_signal(
-            ParsedSignal(is_trade_signal=True, symbol="BTCUSDT", direction="LONG", confidence=0.9),
+            ParsedSignal(is_trade_signal=True, symbol="BTCUSDT", direction="LONG", stop_loss=57300.0, confidence=0.9),
             market=_market("BTCUSDT", live_price=60000.0, ema50_4h=61000.0, ema150_4h=59000.0),
             core_state=_core_state(equity_usdt=10000.0, open_positions=core_long_one, active_risk_pct=5.0),
             macro_eval=_macro("ALLOW"),
@@ -619,7 +622,7 @@ class TestAdvisorGrader(unittest.TestCase):
             ),
         )
         ev_brake_rej = grade_signal(
-            ParsedSignal(is_trade_signal=True, symbol="BTCUSDT", direction="SHORT", confidence=0.9),
+            ParsedSignal(is_trade_signal=True, symbol="BTCUSDT", direction="SHORT", stop_loss=48800.0, confidence=0.9),
             market=bear_btc,
             core_state=_core_state(
                 equity_usdt=10000.0,
@@ -652,7 +655,7 @@ class TestAdvisorGrader(unittest.TestCase):
             ),
         )
         ev_brake_pass = grade_signal(
-            ParsedSignal(is_trade_signal=True, symbol="BTCUSDT", direction="SHORT", confidence=0.9),
+            ParsedSignal(is_trade_signal=True, symbol="BTCUSDT", direction="SHORT", stop_loss=48800.0, confidence=0.9),
             market=bear_btc,
             core_state=_core_state(
                 equity_usdt=10000.0,
@@ -732,6 +735,122 @@ class TestAdvisorGrader(unittest.TestCase):
         self.assertEqual(ev_short.grade, "PASS")
         assert ev_short.card is not None
         self.assertAlmostEqual(ev_short.card.sl_distance_pct, 4.72, places=2)
+
+    def test_mandatory_sl_noise_floor_optional_tp_and_notional_cap(self) -> None:
+        now = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+
+        # 1) Omitted or non-positive SL -> NEEDS_SL (MISSING_STOP_LOSS), never 3*ATR fallback
+        for bad_sl in (None, 0.0, -10.0):
+            ev_missing = grade_signal(
+                ParsedSignal(
+                    is_trade_signal=True,
+                    symbol="SOLUSDT",
+                    direction="LONG",
+                    entry_low=100.0,
+                    entry_high=100.0,
+                    stop_loss=bad_sl,
+                    take_profit=115.0,
+                    confidence=0.92,
+                ),
+                market=_market("SOLUSDT", live_price=100.0, atr14_4h_pct=1.5),
+                core_state=_core_state(equity_usdt=10000.0),
+                macro_eval=_macro("ALLOW"),
+                source_label="Drop-Box",
+                now_utc=now,
+            )
+            self.assertEqual(ev_missing.grade, "NEEDS_SL")
+            self.assertEqual(ev_missing.reject_reasons, ("MISSING_STOP_LOSS",))
+            self.assertIsNone(ev_missing.card)
+
+        # 2) Noise floor: 1.13% SL in 15.42% ATR volatility -> REJECT STOP_TOO_TIGHT_NOISE
+        ev_atr_noise = grade_signal(
+            ParsedSignal(
+                is_trade_signal=True,
+                symbol="SOLUSDT",
+                direction="LONG",
+                entry_low=100.0,
+                entry_high=100.0,
+                stop_loss=98.87,
+                confidence=0.92,
+            ),
+            market=_market("SOLUSDT", live_price=100.0, atr14_4h_pct=15.42),
+            core_state=_core_state(equity_usdt=10000.0),
+            macro_eval=_macro("ALLOW"),
+            source_label="Drop-Box",
+            now_utc=now,
+        )
+        self.assertEqual(ev_atr_noise.grade, "REJECT")
+        self.assertIn("STOP_TOO_TIGHT_NOISE", ev_atr_noise.reject_reasons)
+
+        # 1.0% SL in 1.5% ATR (< 1.50% floor) -> REJECT STOP_TOO_TIGHT_NOISE
+        ev_min_noise = grade_signal(
+            ParsedSignal(
+                is_trade_signal=True,
+                symbol="SOLUSDT",
+                direction="LONG",
+                entry_low=100.0,
+                entry_high=100.0,
+                stop_loss=99.0,
+                confidence=0.92,
+            ),
+            market=_market("SOLUSDT", live_price=100.0, atr14_4h_pct=1.5),
+            core_state=_core_state(equity_usdt=10000.0),
+            macro_eval=_macro("ALLOW"),
+            source_label="Drop-Box",
+            now_utc=now,
+        )
+        self.assertEqual(ev_min_noise.grade, "REJECT")
+        self.assertIn("STOP_TOO_TIGHT_NOISE", ev_min_noise.reject_reasons)
+
+        # 3) 2.0% SL in 1.5% ATR with take_profit=None -> PASS + NO_TP_TRAILING_ONLY warning + <=1.5x equity notional cap
+        ev_cap = grade_signal(
+            ParsedSignal(
+                is_trade_signal=True,
+                symbol="SOLUSDT",
+                direction="LONG",
+                entry_low=100.0,
+                entry_high=100.0,
+                stop_loss=98.0,
+                take_profit=None,
+                confidence=0.92,
+            ),
+            market=_market("SOLUSDT", live_price=100.0, atr14_4h_pct=1.5),
+            core_state=_core_state(equity_usdt=10000.0, active_risk_pct=5.0),
+            macro_eval=_macro("ALLOW"),
+            source_label="Drop-Box",
+            now_utc=now,
+        )
+        self.assertEqual(ev_cap.grade, "PASS")
+        self.assertIn("NO_TP_TRAILING_ONLY", ev_cap.warnings)
+        assert ev_cap.card is not None
+        self.assertIsNone(ev_cap.card.signal_tp_ref)
+        self.assertIn("NO_TP_TRAILING_ONLY", ev_cap.card.warnings)
+        self.assertLessEqual(ev_cap.card.full_notional_usdt, 15000.0)
+        self.assertLessEqual(ev_cap.card.leg1_notional_usdt, 7500.0)
+        self.assertAlmostEqual(ev_cap.card.full_notional_usdt, 15000.0, places=2)
+        self.assertAlmostEqual(ev_cap.card.leg1_notional_usdt, 7500.0, places=2)
+
+        # 4) Missing SL when G2 (stale/dislocated entry) or G3 (counter-trend 4H EMA) already failed -> REJECT (not NEEDS_SL)
+        ev_counter_missing_sl = grade_signal(
+            ParsedSignal(
+                is_trade_signal=True,
+                symbol="SOLUSDT",
+                direction="SHORT",
+                entry_low=110.0,  # >5% from live 100.0 (G2 fail) + counter-trend vs BULL 4H EMA (G3 fail)
+                entry_high=110.0,
+                stop_loss=None,
+                confidence=0.92,
+            ),
+            market=_market("SOLUSDT", live_price=100.0, ema50_4h=105.0, ema150_4h=95.0, atr14_4h_pct=1.5),
+            core_state=_core_state(equity_usdt=10000.0),
+            macro_eval=_macro("ALLOW"),
+            source_label="Drop-Box",
+            now_utc=now,
+        )
+        self.assertEqual(ev_counter_missing_sl.grade, "REJECT")
+        self.assertIn("STALE_OR_DISLOCATED_ENTRY", ev_counter_missing_sl.reject_reasons)
+        self.assertIn("COUNTER_TREND_4H_EMA", ev_counter_missing_sl.reject_reasons)
+        self.assertIn("MISSING_STOP_LOSS", ev_counter_missing_sl.reject_reasons)
 
 
 if __name__ == "__main__":

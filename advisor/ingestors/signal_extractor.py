@@ -59,6 +59,12 @@ _SL_RE = re.compile(rf"(?i)\b(?:sl|stop_loss|stoploss|stop\s+loss|stops?)\b\s*[:
 _TP_RE = re.compile(rf"(?i)\b(?:tp1?|take_profit|take\s+profit|target)\b\s*[:=\s]?\s*\$?{_NUM_TOKEN}")
 _PLAIN_NUM_RE = re.compile(rf"(?i)(?<![A-Za-z0-9_.])\$?{_NUM_TOKEN}")
 _LEV_RE = re.compile(r"(?i)(?:lev(?:erage)?\s*[:=]?\s*)?([0-9]{1,3})\s*x\b")
+_PENDING_SL_CLAUSE = rf"(?:sl|stop_loss|stoploss|stop\s+loss|stops?)\s*[:=\s]?\s*\$?{_NUM_TOKEN}"
+_PENDING_TP_CLAUSE = rf"(?:tp1?|take_profit|take\s+profit|target)\s*[:=\s]?\s*\$?{_NUM_TOKEN}"
+_PENDING_SEP = r"(?:\s*[,;|]\s*|\s+)"
+_PENDING_SL_ONLY_RE = re.compile(
+    rf"(?i)^(?:{_PENDING_SL_CLAUSE}(?:{_PENDING_SEP}{_PENDING_TP_CLAUSE})?|{_PENDING_TP_CLAUSE}{_PENDING_SEP}{_PENDING_SL_CLAUSE})[.!]?$"
+)
 
 
 def passes_signal_prefilter(text: str) -> bool:
@@ -371,8 +377,7 @@ def extract_trade_signal(
         should_short_circuit
         and allow_deterministic_fallback
         and not reraise_quota_error
-        and explicit["entry_low"] is not None
-        and explicit["stop_loss"] is not None
+        and has_explicit_levels
     ):
         det = parse_signal_deterministic_fallback(anchor_text)
         if det.is_trade_signal and det.symbol and det.direction:
@@ -398,6 +403,16 @@ def extract_trade_signal(
                         if (parsed.entry_high is not None and _number_appears_in_text(parsed.entry_high, primary_anchor))
                         else None
                     )
+                anchored_sl = explicit["stop_loss"]
+                if (
+                    anchored_sl is None
+                    and parsed.stop_loss is not None
+                    and _number_appears_in_text(parsed.stop_loss, anchor_text)
+                    and parsed.stop_loss != explicit["take_profit"]
+                    and parsed.stop_loss != explicit["entry_low"]
+                    and parsed.stop_loss != explicit["entry_high"]
+                ):
+                    anchored_sl = parsed.stop_loss
                 return ParsedSignal(
                     is_trade_signal=parsed.is_trade_signal,
                     raw_ticker=parsed.raw_ticker,
@@ -405,7 +420,7 @@ def extract_trade_signal(
                     direction=parsed.direction,
                     entry_low=e_lo,
                     entry_high=e_hi,
-                    stop_loss=explicit["stop_loss"] if explicit["stop_loss"] is not None else parsed.stop_loss,
+                    stop_loss=anchored_sl,
                     take_profit=explicit["take_profit"] if explicit["take_profit"] is not None else parsed.take_profit,
                     leverage=parsed.leverage,
                     confidence=parsed.confidence,
@@ -534,3 +549,15 @@ def extract_signal_from_text_and_image(
             if allow_deterministic_fallback
             else ParsedSignal(is_trade_signal=False, confidence=0.0)
         )
+
+
+def parse_pending_sl_reply(text: str) -> tuple[float, float | None] | None:
+    """Parse a strict `SL: <price>` (optional `TP: <price>`) reply to a pending NEEDS_SL setup."""
+    clean = str(text or "").strip()
+    if not clean or not _PENDING_SL_ONLY_RE.fullmatch(clean):
+        return None
+    levels = extract_explicit_levels(clean)
+    sl_val = levels["stop_loss"]
+    if sl_val is None:
+        return None
+    return sl_val, levels["take_profit"]

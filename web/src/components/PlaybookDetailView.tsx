@@ -3,13 +3,15 @@
 import { Activity, ShieldAlert, ShieldCheck, Sparkles } from "lucide-react";
 import { StatusBadge, TechBracketBox, TechStatCard } from "@/components/ui/TechPrimitives";
 import type { PlaybookDetailResponse } from "@/lib/playbooksConfig";
-import { formatUsd, formatUtcShort } from "@/lib/format";
+import { formatSignedUsd, formatUsd, formatUtcShort } from "@/lib/format";
 import { NormalizedReturnChart } from "./NormalizedReturnChart";
 
 export function PlaybookDetailView({ detail }: { detail: PlaybookDetailResponse }) {
   const { summary, config, state, latest_audit, equity_series } = detail;
   const openList = Object.values(state.open_positions ?? {});
   const closedTrades = state.closed_trades ?? [];
+  const closedNetPnl = closedTrades.reduce((acc, t) => acc + Number(t.net_pnl ?? 0), 0);
+  const sharedPool = summary.shared_advisor_pool ? summary.shared_pool ?? null : null;
   const diagnostics = latest_audit?.diagnostics ?? {};
   const filterSkips = Object.entries(latest_audit?.filter_skips ?? {});
   const allocatedMargin = openList.reduce((acc, p) => acc + (p.margin_allocated_usdt ?? 0), 0);
@@ -174,10 +176,14 @@ export function PlaybookDetailView({ detail }: { detail: PlaybookDetailResponse 
       {/* 4 Playbook KPI Cards */}
       <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
         <TechStatCard
-          label="MTM EQUITY · RETURN"
-          value={formatUsd(summary.mtm_equity_usdt)}
-          hint={`Start ${formatUsd(summary.start_equity_usdt)} · Net ${summary.net_return_pct >= 0 ? "+" : ""}${summary.net_return_pct.toFixed(2)}%`}
-          accent="violet"
+          label={sharedPool ? "MTM EQUITY · FREE MARGIN" : "MTM EQUITY · RETURN"}
+          value={formatUsd(sharedPool ? sharedPool.combined_mtm_equity_usdt : summary.mtm_equity_usdt)}
+          hint={
+            sharedPool
+              ? `Core ${formatUsd(sharedPool.core_mtm_equity_usdt)} · Advisor ${formatSignedUsd(sharedPool.advisor_net_pnl_usdt)} · Free ${formatUsd(sharedPool.combined_free_margin_usdt)}`
+              : `Start ${formatUsd(summary.start_equity_usdt)} · Net ${summary.net_return_pct >= 0 ? "+" : ""}${summary.net_return_pct.toFixed(2)}%`
+          }
+          accent={sharedPool ? "cyan" : "violet"}
         />
         <TechStatCard
           label="MTM DRAWDOWN · PEAK"
@@ -391,15 +397,30 @@ export function PlaybookDetailView({ detail }: { detail: PlaybookDetailResponse 
 
       {/* Closed Paper Trades */}
       <TechBracketBox className="overflow-hidden">
-        <div className="flex items-center justify-between border-b border-[#dde1e7] bg-white px-5 py-3.5">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#dde1e7] bg-white px-5 py-3.5">
           <div>
             <div className="font-mono-tech text-[10px] tracking-[0.18em] text-[#5c6370] uppercase">
               // ACCOUNT EXECUTION LEDGER · {summary.account_key}
             </div>
             <h3 className="text-base font-bold text-[#0b0c0f]">
-              Closed Trades ({closedTrades.length})
+              Closed Paper Trades ({closedTrades.length})
             </h3>
           </div>
+          {closedTrades.length > 0 ? (
+            <span
+              className={`font-mono-tech tabular-nums border px-2 py-0.5 text-[10px] font-medium ${
+                closedNetPnl > -0.005
+                  ? "border-emerald-300 bg-emerald-50 text-[#059669]"
+                  : "border-rose-300 bg-rose-50 text-[#e11d48]"
+              }`}
+            >
+              NET {formatSignedUsd(closedNetPnl)}
+            </span>
+          ) : (
+            <span className="font-mono-tech tabular-nums border border-[#dde1e7] bg-[#f4f5f7] px-2 py-0.5 text-[10px] font-medium text-[#5c6370]">
+              —
+            </span>
+          )}
         </div>
         <div className="w-full overflow-x-auto">
           <table className="w-full border-collapse text-left text-[11px]">

@@ -4,7 +4,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Literal
 
-GradeStatus = Literal["PASS", "REJECT", "IGNORED"]
+GradeStatus = Literal["PASS", "REJECT", "IGNORED", "NEEDS_SL"]
 Direction = Literal["LONG", "SHORT"]
 IntelSourceType = Literal["X", "YOUTUBE", "NOTE"]
 IntelBias = Literal["BULLISH", "BEARISH", "NEUTRAL", "MIXED"]

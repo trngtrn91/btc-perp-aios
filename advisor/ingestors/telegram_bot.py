@@ -30,13 +30,80 @@ from advisor.ingestors.signal_extractor import (
     detect_image_mime,
     extract_signal_from_text_and_image,
     extract_trade_signal,
+    parse_pending_sl_reply,
     passes_signal_prefilter,
 )
 from advisor.llm_client import LLMClient, LLMQuotaExceededError
 from advisor.market_context import MarketContextProvider
-from advisor.models import IntelItem, ManualExecutionCard, ParsedSignal
+from advisor.models import IntelItem, ManualExecutionCard, ParsedSignal, SymbolMarketSnapshot
 from advisor.open_book_watcher import format_open_book_opened
-from advisor.storage import AdvisorDB, ReadOnlyCoreReader
+from advisor.storage import AdvisorDB, PENDING_GRADE_TTL_MINUTES, ReadOnlyCoreReader
+
+
+_SAFE_USER_MESSAGE_PREFIXES = (
+    "INTEL SAVED",
+    "PASS | MANUAL EXECUTION CARD",
+    "REJECT |",
+    "NEEDS STOP-LOSS |",
+    "PRE-NYC SESSION BRIEF",
+    "STATUS |",
+    "OPEN BOOK |",
+)
+_SILENCED_DIAGNOSTIC_HEADER_RE = re.compile(
+    r"^(?:\[[^\]]+\]\s*)?(?:CORE SCAN\s*\|\s*STALE BAR SKIPPED|[A-Z0-9]{2,20}\s*\|\s*(?:STALE_BAR_MISSED_CLOSE|ADVERSE_QUOTE_DRIFT_SKIP)\b)",
+    re.IGNORECASE,
+)
+
+
+def is_silenced_diagnostic_message(text: str) -> bool:
+    clean = str(text or "").strip()
+    if not clean:
+        return False
+    if clean.upper().startswith(_SAFE_USER_MESSAGE_PREFIXES):
+        return False
+    first_line = clean.splitlines()[0].strip()
+    return bool(_SILENCED_DIAGNOSTIC_HEADER_RE.match(first_line))
+
+
+def _fmt_needs_sl_price(px: float) -> str:
+    if px >= 10:
+        return f"{px:,.2f}"
+    return f"{px:,.4f}"
+
+
+def _format_needs_sl_prompt(
+    symbol: str,
+    direction: str,
+    ref_entry: float,
+    take_profit: float | None,
+) -> str:
+    tp_txt = (
+        f"${_fmt_needs_sl_price(take_profit)}"
+        if (take_profit is not None and math.isfinite(take_profit) and take_profit > 0.0)
+        else "none"
+    )
+    return (
+        f"NEEDS STOP-LOSS | {symbol} {direction} @ ${_fmt_needs_sl_price(ref_entry)} (TP: {tp_txt})\n"
+        f"Reply with SL: <price> (optional TP: <price>) within {PENDING_GRADE_TTL_MINUTES}m "
+        "to grade & auto-open, or ignore to keep as Intel only."
+    )
+
+
+def _compute_ref_entry(parsed: ParsedSignal, market: SymbolMarketSnapshot | None) -> float | None:
+    if (
+        parsed.entry_low is not None
+        and parsed.entry_high is not None
+        and parsed.entry_low > 0
+        and parsed.entry_high > 0
+    ):
+        return (float(parsed.entry_low) + float(parsed.entry_high)) / 2.0
+    if parsed.entry_low is not None and parsed.entry_low > 0:
+        return float(parsed.entry_low)
+    if parsed.entry_high is not None and parsed.entry_high > 0:
+        return float(parsed.entry_high)
+    if market is not None and market.live_price > 0:
+        return float(market.live_price)
+    return None
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -187,6 +254,10 @@ class TelegramBotClient:
         return raw, mime
 
     def send_message(self, chat_id: str, text: str) -> str | None:
+        if is_silenced_diagnostic_message(text):
+            first_line = str(text or "").splitlines()[0][:120] if text else ""
+            print(f"[advisor.bot] silenced diagnostic DM: {first_line}", flush=True)
+            return None
         last_msg_id: str | None = None
         with self._send_lock:
             for chunk in split_telegram_text(text):
@@ -349,6 +420,66 @@ class DropBoxBotService:
         )
         return self._grade_parsed_and_format(parsed, raw_text, msg_id, chat_id, now)
 
+    def _register_pending_needs_sl(
+        self,
+        *,
+        parsed: ParsedSignal,
+        symbol: str,
+        direction: str,
+        ref_entry: float,
+        signal_id: int,
+        raw_text: str,
+        source_label: str,
+        msg_id: str,
+        chat_id: str,
+        now: datetime,
+        existing_intel_id: int | None = None,
+    ) -> tuple[int, str]:
+        if existing_intel_id is not None:
+            intel_id = existing_intel_id
+        else:
+            levels: list[str] = [f"EP {_fmt_needs_sl_price(ref_entry)}"]
+            if parsed.take_profit is not None and parsed.take_profit > 0:
+                levels.append(f"TP {_fmt_needs_sl_price(float(parsed.take_profit))}")
+            intel_id, _ = self.db.record_intel_item(
+                source_type="NOTE",
+                source_chat_id=chat_id,
+                source_message_id=f"{msg_id}:needs_sl",
+                source_url=f"tg://dropbox/{chat_id}/{msg_id}",
+                ticker=symbol,
+                bias="BULLISH" if direction == "LONG" else "BEARISH",
+                key_levels=tuple(levels),
+                timeframe="4H",
+                summary=f"{symbol} {direction} @ ${_fmt_needs_sl_price(ref_entry)} (awaiting SL)"[:240],
+                parser_backend="needs_sl_pending",
+                raw_excerpt=(raw_text or f"{symbol} {direction}")[:1500],
+                created_at_utc=now,
+                expires_at_utc=now + timedelta(hours=SIGNAL_TTL_HOURS),
+            )
+        self.db.set_pending_grade(
+            chat_id,
+            {
+                "intel_id": intel_id,
+                "signal_id": signal_id,
+                "symbol": symbol,
+                "raw_ticker": parsed.raw_ticker or symbol,
+                "direction": direction,
+                "entry_low": parsed.entry_low,
+                "entry_high": parsed.entry_high,
+                "ref_entry": ref_entry,
+                "take_profit": parsed.take_profit,
+                "leverage": parsed.leverage,
+                "confidence": parsed.confidence,
+                "notes": parsed.notes,
+                "dca_levels": list(parsed.dca_levels),
+                "source_label": source_label,
+                "raw_text": raw_text[:2000],
+            },
+            now_utc=now,
+            ttl_minutes=PENDING_GRADE_TTL_MINUTES,
+        )
+        return intel_id, _format_needs_sl_prompt(symbol, direction, ref_entry, parsed.take_profit)
+
     def _grade_parsed_and_format(
         self,
         parsed: ParsedSignal,
@@ -356,6 +487,8 @@ class DropBoxBotService:
         msg_id: str,
         chat_id: str,
         now: datetime,
+        *,
+        source_label_override: str | None = None,
     ) -> tuple[str, ManualExecutionCard | None, float | None]:
         norm_sym = normalize_symbol(parsed.symbol or parsed.raw_ticker)
         market = None
@@ -370,12 +503,13 @@ class DropBoxBotService:
         macro_eval = self.market_provider.get_macro_evaluation(
             now_utc=now, sentinel_override=core_state.macro_sentinel_override
         )
+        source_label = source_label_override or f"Drop-Box ({msg_id})"
         evaluation = grade_signal(
             parsed,
             market=market,
             core_state=core_state,
             macro_eval=macro_eval,
-            source_label=f"Drop-Box ({msg_id})",
+            source_label=source_label,
             now_utc=now,
             advisor_open_positions=advisor_open,
         )
@@ -397,6 +531,26 @@ class DropBoxBotService:
             rendered = format_manual_card(evaluation.card)
             self.db.record_manual_card(evaluation.card, sig_id, rendered)
             return rendered, evaluation.card, live_px
+        if (
+            evaluation.grade == "NEEDS_SL"
+            and evaluation.symbol
+            and evaluation.direction in ("LONG", "SHORT")
+        ):
+            ref_entry = _compute_ref_entry(parsed, market)
+            if ref_entry is not None and ref_entry > 0:
+                iid, prompt = self._register_pending_needs_sl(
+                    parsed=parsed,
+                    symbol=evaluation.symbol,
+                    direction=evaluation.direction,
+                    ref_entry=ref_entry,
+                    signal_id=sig_id,
+                    raw_text=raw_text,
+                    source_label=source_label,
+                    msg_id=msg_id,
+                    chat_id=chat_id,
+                    now=now,
+                )
+                return f"INTEL SAVED #{iid} [NOTE/needs_sl]\n{prompt}", None, live_px
         return format_reject_summary(evaluation), None, live_px
 
     def _auto_grade_intel_item(
@@ -406,6 +560,7 @@ class DropBoxBotService:
         sig_msg_id: str,
         chat_id: str,
         now: datetime,
+        intel_id: int | None = None,
     ) -> tuple[str | None, ManualExecutionCard | None, float | None, str | None]:
         """Extract and grade an actionable trade setup from a distilled Drop-Box IntelItem."""
         candidate_text = build_intel_signal_text(item)
@@ -435,12 +590,13 @@ class DropBoxBotService:
         macro_eval = self.market_provider.get_macro_evaluation(
             now_utc=now, sentinel_override=core_state.macro_sentinel_override
         )
+        source_label = f"Drop-Box {item.source_type} ({item.source_url})"
         evaluation = grade_signal(
             parsed,
             market=market,
             core_state=core_state,
             macro_eval=macro_eval,
-            source_label=f"Drop-Box {item.source_type} ({item.source_url})",
+            source_label=source_label,
             now_utc=now,
             advisor_open_positions=advisor_open,
         )
@@ -465,6 +621,27 @@ class DropBoxBotService:
             rendered = format_manual_card(evaluation.card)
             self.db.record_manual_card(evaluation.card, sig_id, rendered)
             return rendered, evaluation.card, live_px, None
+        if (
+            evaluation.grade == "NEEDS_SL"
+            and evaluation.symbol
+            and evaluation.direction in ("LONG", "SHORT")
+        ):
+            ref_entry = _compute_ref_entry(parsed, market)
+            if ref_entry is not None and ref_entry > 0:
+                _, prompt = self._register_pending_needs_sl(
+                    parsed=parsed,
+                    symbol=evaluation.symbol,
+                    direction=evaluation.direction,
+                    ref_entry=ref_entry,
+                    signal_id=sig_id,
+                    raw_text=candidate_text[:2000],
+                    source_label=source_label,
+                    msg_id=sig_msg_id,
+                    chat_id=chat_id,
+                    now=now,
+                    existing_intel_id=intel_id,
+                )
+                return prompt, None, live_px, None
         return format_reject_summary(evaluation), None, live_px, None
 
     def handle_update(self, update: dict[str, Any], *, now_utc: datetime | None = None) -> None:
@@ -547,6 +724,60 @@ class DropBoxBotService:
             )
             return
 
+        if not photos:
+            sl_reply = parse_pending_sl_reply(text)
+            if sl_reply is not None:
+                sl_val, tp_override = sl_reply
+                pending, was_expired = self.db.consume_pending_grade(chat_id, now_utc=now)
+                if pending is None:
+                    if was_expired:
+                        self.bot_client.send_message(
+                            chat_id,
+                            f"Pending setup expired (>{PENDING_GRADE_TTL_MINUTES}m TTL) and remains saved as Intel only. "
+                            "Send a new setup or /grade <SYMBOL> <LONG|SHORT> EP: <price> SL: <price>.",
+                        )
+                    else:
+                        self.bot_client.send_message(
+                            chat_id,
+                            "No active pending setup awaiting SL. Send a setup or /grade <SYMBOL> <LONG|SHORT> EP: <price> SL: <price>.",
+                        )
+                    return
+
+                merged_tp = tp_override if tp_override is not None else pending.get("take_profit")
+                merged_parsed = ParsedSignal(
+                    is_trade_signal=True,
+                    raw_ticker=pending.get("raw_ticker"),
+                    symbol=pending.get("symbol"),
+                    direction=pending.get("direction"),
+                    entry_low=pending.get("entry_low"),
+                    entry_high=pending.get("entry_high"),
+                    stop_loss=sl_val,
+                    take_profit=merged_tp,
+                    leverage=pending.get("leverage"),
+                    confidence=float(pending.get("confidence", 0.9)),
+                    notes=str(pending.get("notes") or "pending_sl_reply"),
+                    dca_levels=tuple(float(x) for x in (pending.get("dca_levels") or ())),
+                )
+                merged_raw = f"{pending.get('raw_text', '')}\n[Owner SL Reply: {text}]".strip()
+                reply, card, live_px = self._grade_parsed_and_format(
+                    merged_parsed,
+                    merged_raw,
+                    msg_id,
+                    chat_id,
+                    now,
+                    source_label_override=str(pending.get("source_label") or f"Drop-Box ({msg_id})"),
+                )
+                if card is None and "MARKET_DATA_UNAVAILABLE" in reply:
+                    self.db.restore_pending_grade(chat_id, pending, now_utc=now)
+                self._dispatch_graded_outcome(
+                    rendered_text=reply,
+                    card=card,
+                    live_price=live_px,
+                    chat_id=chat_id,
+                    now=now,
+                )
+                return
+
         urls = extract_urls(text)
         if urls:
             for idx, url in enumerate(urls):
@@ -582,6 +813,7 @@ class DropBoxBotService:
                             sig_msg_id=f"{msg_id}:url:{idx}",
                             chat_id=chat_id,
                             now=now,
+                            intel_id=iid,
                         )
                     levels = ", ".join(item.key_levels) if item.key_levels else "none"
                     status_tag = f"/{item.chart_status}" if item.chart_status != "NONE" else ""

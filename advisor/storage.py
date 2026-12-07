@@ -8,7 +8,7 @@ import sqlite3
 import threading
 import uuid
 from collections.abc import Callable, Mapping, Sequence
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -20,12 +20,18 @@ from advisor.models import (
     CoreStateSnapshot,
     ManualExecutionCard,
     ParsedSignal,
+    parse_iso_utc,
     to_iso_utc,
 )
 
 ADVISOR_SIDE_FRICTION = 0.0006  # 0.04% taker fee + 0.02% slippage matching core paper loop
 OPEN_BOOK_WATCHER_KV_KEY = "open_book_watcher_state_v1"
 TELETHON_WATCH_CHATS_KV_KEY = "telethon_watch_chats_v1"
+PENDING_GRADE_TTL_MINUTES = 30
+
+
+def pending_grade_kv_key(chat_id: str) -> str:
+    return f"pending_grade:{str(chat_id).strip()}"
 
 
 def load_enabled_playbooks(
@@ -47,7 +53,7 @@ CREATE TABLE IF NOT EXISTS advisor_signals (
     parsed_json TEXT NOT NULL,
     symbol TEXT,
     direction TEXT CHECK (direction IN ('LONG', 'SHORT') OR direction IS NULL),
-    grade TEXT NOT NULL CHECK (grade IN ('PASS', 'REJECT', 'IGNORED')),
+    grade TEXT NOT NULL CHECK (grade IN ('PASS', 'REJECT', 'IGNORED', 'NEEDS_SL')),
     reject_reasons_json TEXT NOT NULL DEFAULT '[]',
     market_snapshot_json TEXT NOT NULL DEFAULT '{}',
     confidence REAL NOT NULL DEFAULT 0.0,
@@ -191,6 +197,88 @@ class AdvisorDB:
             self.conn.execute("PRAGMA synchronous=NORMAL;")
             self.conn.executescript(ADVISOR_SCHEMA_SQL)
             self.conn.commit()
+            self._migrate_signals_grade_check()
+
+    def _migrate_signals_grade_check(self) -> None:
+        row = self.conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'advisor_signals'"
+        ).fetchone()
+        if row is None or "'NEEDS_SL'" in str(row["sql"] or ""):
+            return
+        self.conn.commit()
+        self.conn.execute("PRAGMA foreign_keys = OFF;")
+        try:
+            self.conn.execute("BEGIN IMMEDIATE")
+            inner_row = self.conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'advisor_signals'"
+            ).fetchone()
+            if inner_row is None or "'NEEDS_SL'" in str(inner_row["sql"] or ""):
+                self.conn.commit()
+                return
+            self.conn.execute(
+                """
+                CREATE TABLE advisor_signals_new (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    source_type TEXT NOT NULL CHECK (source_type IN ('TELETHON', 'DROPBOX', 'CLI')),
+                    source_chat_id TEXT NOT NULL,
+                    source_chat_name TEXT NOT NULL DEFAULT '',
+                    source_message_id TEXT NOT NULL,
+                    raw_text TEXT NOT NULL,
+                    parsed_json TEXT NOT NULL,
+                    symbol TEXT,
+                    direction TEXT CHECK (direction IN ('LONG', 'SHORT') OR direction IS NULL),
+                    grade TEXT NOT NULL CHECK (grade IN ('PASS', 'REJECT', 'IGNORED', 'NEEDS_SL')),
+                    reject_reasons_json TEXT NOT NULL DEFAULT '[]',
+                    market_snapshot_json TEXT NOT NULL DEFAULT '{}',
+                    confidence REAL NOT NULL DEFAULT 0.0,
+                    created_at_utc TEXT NOT NULL,
+                    expires_at_utc TEXT NOT NULL,
+                    UNIQUE (source_chat_id, source_message_id)
+                )
+                """
+            )
+            self.conn.execute(
+                """
+                INSERT INTO advisor_signals_new (
+                    id, source_type, source_chat_id, source_chat_name, source_message_id,
+                    raw_text, parsed_json, symbol, direction, grade,
+                    reject_reasons_json, market_snapshot_json, confidence,
+                    created_at_utc, expires_at_utc
+                )
+                SELECT
+                    id, source_type, source_chat_id, source_chat_name, source_message_id,
+                    raw_text, parsed_json, symbol, direction, grade,
+                    reject_reasons_json, market_snapshot_json, confidence,
+                    created_at_utc, expires_at_utc
+                FROM advisor_signals
+                """
+            )
+            self.conn.execute("DROP TABLE advisor_signals")
+            self.conn.execute("ALTER TABLE advisor_signals_new RENAME TO advisor_signals")
+            self.conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_advisor_signals_created
+                    ON advisor_signals (created_at_utc DESC)
+                """
+            )
+            self.conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_advisor_signals_grade_exp
+                    ON advisor_signals (grade, expires_at_utc)
+                """
+            )
+            self.conn.commit()
+        except Exception:
+            if self.conn.in_transaction:
+                self.conn.rollback()
+            raise
+        finally:
+            self.conn.execute("PRAGMA foreign_keys = ON;")
+        fk_violations = self.conn.execute("PRAGMA foreign_key_check").fetchall()
+        if fk_violations:
+            raise sqlite3.IntegrityError(
+                f"Foreign key check failed after advisor_signals migration: {fk_violations}"
+            )
 
     def close(self) -> None:
         with self._lock:
@@ -526,6 +614,126 @@ class AdvisorDB:
                 """,
                 (key, json.dumps(value), to_iso_utc(now_utc)),
             )
+
+    def delete_kv(self, key: str) -> None:
+        with self._lock, self.conn:
+            self.conn.execute("DELETE FROM advisor_kv_state WHERE key = ?", (key,))
+
+    def set_pending_grade(
+        self,
+        chat_id: str,
+        payload: Mapping[str, Any],
+        *,
+        now_utc: datetime,
+        ttl_minutes: int = PENDING_GRADE_TTL_MINUTES,
+    ) -> dict[str, Any]:
+        ts = now_utc.astimezone(timezone.utc)
+        expires = ts + timedelta(minutes=max(1, int(ttl_minutes)))
+        record = dict(payload)
+        record["created_at_utc"] = to_iso_utc(ts)
+        record["expires_at_utc"] = to_iso_utc(expires)
+        self.set_kv(pending_grade_kv_key(chat_id), record, ts)
+        return record
+
+    def get_pending_grade_status(
+        self,
+        chat_id: str,
+        *,
+        now_utc: datetime,
+    ) -> tuple[dict[str, Any] | None, bool]:
+        """Return (active_payload, was_expired) for pending_grade:<chat_id>."""
+        key = pending_grade_kv_key(chat_id)
+        with self._lock:
+            raw = self.get_kv(key)
+            if not isinstance(raw, dict):
+                return None, False
+            exp_raw = raw.get("expires_at_utc")
+            if not exp_raw:
+                self.delete_kv(key)
+                return None, False
+            try:
+                exp_dt = parse_iso_utc(str(exp_raw))
+            except ValueError:
+                self.delete_kv(key)
+                return None, False
+            if exp_dt <= now_utc.astimezone(timezone.utc):
+                self.delete_kv(key)
+                return None, True
+            return dict(raw), False
+
+    def get_pending_grade(self, chat_id: str, *, now_utc: datetime) -> dict[str, Any] | None:
+        payload, _ = self.get_pending_grade_status(chat_id, now_utc=now_utc)
+        return payload
+
+    def consume_pending_grade(
+        self,
+        chat_id: str,
+        *,
+        now_utc: datetime,
+    ) -> tuple[dict[str, Any] | None, bool]:
+        """Atomically read, expiry-check, and delete pending_grade:<chat_id> in BEGIN IMMEDIATE."""
+        key = pending_grade_kv_key(chat_id)
+        now_dt = now_utc.astimezone(timezone.utc)
+        with self._lock:
+            self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = self.conn.execute(
+                    "SELECT value_json FROM advisor_kv_state WHERE key = ?",
+                    (key,),
+                ).fetchone()
+                if row is None:
+                    self.conn.commit()
+                    return None, False
+                try:
+                    raw = json.loads(row["value_json"])
+                except Exception:
+                    self.conn.execute("DELETE FROM advisor_kv_state WHERE key = ?", (key,))
+                    self.conn.commit()
+                    return None, False
+                self.conn.execute("DELETE FROM advisor_kv_state WHERE key = ?", (key,))
+                if not isinstance(raw, dict):
+                    self.conn.commit()
+                    return None, False
+                exp_raw = raw.get("expires_at_utc")
+                if not exp_raw:
+                    self.conn.commit()
+                    return None, False
+                try:
+                    exp_dt = parse_iso_utc(str(exp_raw))
+                except ValueError:
+                    self.conn.commit()
+                    return None, False
+                if exp_dt <= now_dt:
+                    self.conn.commit()
+                    return None, True
+                self.conn.commit()
+                return dict(raw), False
+            except Exception:
+                if self.conn.in_transaction:
+                    self.conn.rollback()
+                raise
+
+    def restore_pending_grade(
+        self,
+        chat_id: str,
+        record: Mapping[str, Any],
+        *,
+        now_utc: datetime,
+    ) -> None:
+        """Restore a consumed pending_grade:<chat_id> record without overwriting a newer one."""
+        key = pending_grade_kv_key(chat_id)
+        ts = now_utc.astimezone(timezone.utc)
+        with self._lock, self.conn:
+            self.conn.execute(
+                """
+                INSERT OR IGNORE INTO advisor_kv_state (key, value_json, updated_at_utc)
+                VALUES (?, ?, ?)
+                """,
+                (key, json.dumps(dict(record)), to_iso_utc(ts)),
+            )
+
+    def clear_pending_grade(self, chat_id: str) -> None:
+        self.delete_kv(pending_grade_kv_key(chat_id))
 
     def update_kv_atomic(
         self,
@@ -1656,7 +1864,9 @@ class ReadOnlyCoreReader:
                                 if not isinstance(diag, dict):
                                     continue
                                 reason = str(diag.get("blocking_reason") or "")
-                                if not reason.startswith("STALE_BAR_MISSED_CLOSE"):
+                                if not reason.startswith(
+                                    ("STALE_BAR_MISSED_CLOSE", "ADVERSE_QUOTE_DRIFT_SKIP")
+                                ):
                                     continue
                                 bar_close_ms = int(diag.get("bar_close_ms") or 0)
                                 if bar_close_ms <= 0:
@@ -1695,7 +1905,7 @@ class ReadOnlyCoreReader:
             if not isinstance(diag, dict):
                 continue
             reason = str(diag.get("blocking_reason") or "")
-            if not reason.startswith("STALE_BAR_MISSED_CLOSE"):
+            if not reason.startswith(("STALE_BAR_MISSED_CLOSE", "ADVERSE_QUOTE_DRIFT_SKIP")):
                 continue
             try:
                 bar_close_ms = int(diag.get("bar_close_ms") or 0)

@@ -13,6 +13,16 @@ export function formatUsd(n: number): string {
   })}`;
 }
 
+export function formatSignedUsd(n: number): string {
+  const finite = Number.isFinite(n) ? n : 0;
+  const safe = Math.abs(finite) < 0.005 ? 0 : finite;
+  const sign = safe >= 0 ? "+" : "-";
+  return `${sign}$${Math.abs(safe).toLocaleString("en-US", {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  })}`;
+}
+
 export function formatBillions(n: number): string {
   if (Math.abs(n) >= 1e9) return `$${(n / 1e9).toFixed(2)}B`;
   if (Math.abs(n) >= 1e6) return `$${(n / 1e6).toFixed(1)}M`;

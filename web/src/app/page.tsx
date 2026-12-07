@@ -27,7 +27,7 @@ import type {
   PlaybookDetailResponse,
   PlaybooksCompareResponse,
 } from "@/lib/playbooksConfig";
-import { formatBillions, formatUsd, formatUtcShort } from "@/lib/format";
+import { formatBillions, formatSignedUsd, formatUsd, formatUtcShort } from "@/lib/format";
 
 const POLL_INTERVAL_MS = 15_000;
 
@@ -408,9 +408,29 @@ export default function LivePaperDashboardPage() {
   const openCta = openList.filter((p) => (p.sleeve ?? "CTA") === "CTA").length;
   const openWick = openList.filter((p) => p.sleeve === "WICK").length;
   const allocatedMargin = openList.reduce((acc, p) => acc + (p.margin_allocated_usdt ?? 0), 0);
-  const freeMargin = Math.max(0, equity - allocatedMargin);
   const closedTrades = effectivePaperState?.closed_trades ?? [];
+  const closedCoreNetPnl = closedTrades.reduce((acc, t) => acc + Number(t.net_pnl ?? 0), 0);
   const openAdvisorPositions = advisor.data?.open_paper_positions ?? [];
+  const advisorRealizedPnl = advisor.data?.status.advisor_realized_pnl_usdt ?? 0;
+  const advisorUnrealizedPnl = openAdvisorPositions.reduce(
+    (acc, p) => acc + (typeof p.unrealized_pnl_usdt === "number" ? p.unrealized_pnl_usdt : 0),
+    0,
+  );
+  const advisorUsedMargin = openAdvisorPositions.reduce(
+    (acc, p) => acc + (p.margin_allocated_usdt ?? 0),
+    0,
+  );
+  const sharedPool = primaryDetail?.summary.shared_pool ?? null;
+  const coreMtmEquity = sharedPool ? sharedPool.core_mtm_equity_usdt : mtmEquity;
+  const advisorNetPnl = sharedPool
+    ? sharedPool.advisor_net_pnl_usdt
+    : advisorRealizedPnl + advisorUnrealizedPnl;
+  const combinedMtmEquity = sharedPool
+    ? sharedPool.combined_mtm_equity_usdt
+    : coreMtmEquity + advisorNetPnl;
+  const combinedFreeMargin = sharedPool
+    ? sharedPool.combined_free_margin_usdt
+    : Math.max(0, equity + advisorRealizedPnl - allocatedMargin - advisorUsedMargin);
   const totalOpenBookCount = openList.length + openAdvisorPositions.length;
   const wins = closedTrades.filter((t) => t.net_pnl > 0).length;
   const winRate = closedTrades.length > 0 ? ((wins / closedTrades.length) * 100).toFixed(1) : "—";
@@ -806,8 +826,8 @@ export default function LivePaperDashboardPage() {
           <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
             <TechStatCard
               label="MTM EQUITY · FREE MARGIN"
-              value={formatUsd(mtmEquity)}
-              hint={`Realized ${formatUsd(equity)} · Free ${formatUsd(freeMargin)}`}
+              value={formatUsd(combinedMtmEquity)}
+              hint={`Core ${formatUsd(coreMtmEquity)} · Advisor ${formatSignedUsd(advisorNetPnl)} · Free ${formatUsd(combinedFreeMargin)}`}
               accent="cyan"
             />
             <TechStatCard
@@ -968,8 +988,20 @@ export default function LivePaperDashboardPage() {
                         pos={advPos}
                         fallbackMarkPrice={scanPrice}
                         isBusy={advisor.busyPositionId === advPos.position_id}
-                        onAddLeg={(pid, expectedLeg) => void advisor.addLeg(pid, expectedLeg)}
-                        onClose={(pid) => void advisor.closePosition(pid)}
+                        onAddLeg={(pid, expectedLeg) => {
+                          void advisor.addLeg(pid, expectedLeg).then(() => {
+                            if (activeTab !== "compare" && activeTab !== "advisor") {
+                              void fetchPlaybookDetail(activeTab).catch(() => undefined);
+                            }
+                          });
+                        }}
+                        onClose={(pid) => {
+                          void advisor.closePosition(pid).then(() => {
+                            if (activeTab !== "compare" && activeTab !== "advisor") {
+                              void fetchPlaybookDetail(activeTab).catch(() => undefined);
+                            }
+                          });
+                        }}
                       />
                     );
                   })}
@@ -1241,7 +1273,7 @@ export default function LivePaperDashboardPage() {
           {/* Live Closed PAPER Trades + Closed Advisor Paper Trades */}
           <div className="grid grid-cols-1 gap-6 xl:grid-cols-2">
             <section className="min-w-0 space-y-3">
-              <div className="flex items-end justify-between border-b border-[#dde1e7] pb-2">
+              <div className="flex flex-wrap items-end justify-between gap-2 border-b border-[#dde1e7] pb-2">
                 <div>
                   <div className="font-mono-tech text-[10px] tracking-[0.18em] text-[#5c6370] uppercase">
                     // LIVE PAPER EXECUTION LEDGER (NO BACKTEST DATA)
@@ -1250,6 +1282,21 @@ export default function LivePaperDashboardPage() {
                     Closed Paper Trades ({closedTrades.length})
                   </h2>
                 </div>
+                {closedTrades.length > 0 ? (
+                  <span
+                    className={`font-mono-tech tabular-nums border px-2 py-0.5 text-[10px] font-medium ${
+                      closedCoreNetPnl > -0.005
+                        ? "border-emerald-300 bg-emerald-50 text-[#059669]"
+                        : "border-rose-300 bg-rose-50 text-[#e11d48]"
+                    }`}
+                  >
+                    NET {formatSignedUsd(closedCoreNetPnl)}
+                  </span>
+                ) : (
+                  <span className="font-mono-tech tabular-nums border border-[#dde1e7] bg-[#f4f5f7] px-2 py-0.5 text-[10px] font-medium text-[#5c6370]">
+                    —
+                  </span>
+                )}
               </div>
 
               <TechBracketBox className="overflow-hidden">

@@ -6,6 +6,7 @@ from advisor.ingestors.signal_extractor import (
     extract_explicit_levels,
     extract_signal_from_text_and_image,
     extract_trade_signal,
+    parse_pending_sl_reply,
     parse_signal_deterministic_fallback,
     passes_signal_prefilter,
 )
@@ -416,6 +417,56 @@ class TestAdvisorSignalExtractor(unittest.TestCase):
         self.assertTrue(degraded.is_trade_signal)
         self.assertEqual(degraded.stop_loss, 48800.0)
         self.assertEqual(degraded.take_profit, 38500.0)
+
+    def test_grade_missing_sl_never_swaps_tp_and_parse_pending_sl_reply(self) -> None:
+        # 1) /grade with EP and TP but omitted SL -> stop_loss MUST stay None (never swapped with TP)
+        exploding_llm = _FakeLLM(raise_err=True)
+        parsed_grade = extract_trade_signal(
+            "/grade BTCUSDT LONG EP: 61000 TP: 65000",
+            llm_client=exploding_llm,
+        )
+        self.assertEqual(exploding_llm.prompts, [])
+        self.assertTrue(parsed_grade.is_trade_signal)
+        self.assertEqual(parsed_grade.symbol, "BTCUSDT")
+        self.assertEqual(parsed_grade.direction, "LONG")
+        self.assertEqual(parsed_grade.entry_low, 61000.0)
+        self.assertIsNone(parsed_grade.stop_loss)
+        self.assertEqual(parsed_grade.take_profit, 65000.0)
+
+        # 2) LLM mistakenly copies TP into SL when text only specifies TP -> discarded to None
+        swapping_llm = _FakeLLM(
+            {
+                "is_trade_signal": True,
+                "ticker": "BTCUSDT",
+                "direction": "LONG",
+                "entry_low": 61000.0,
+                "entry_high": 61000.0,
+                "stop_loss": 65000.0,
+                "take_profit": 65000.0,
+                "confidence": 0.92,
+            }
+        )
+        parsed_swap = extract_trade_signal(
+            "Long $BTC EP: 61000 TP: 65000",
+            llm_client=swapping_llm,
+        )
+        self.assertTrue(parsed_swap.is_trade_signal)
+        self.assertIsNone(parsed_swap.stop_loss)
+        self.assertEqual(parsed_swap.take_profit, 65000.0)
+
+        # 3) parse_pending_sl_reply handles SL: / sl= / K-suffix / optional TP (either order), rejects full signals & prose
+        self.assertEqual(parse_pending_sl_reply("SL: 44500"), (44500.0, None))
+        self.assertEqual(parse_pending_sl_reply("SL: 44.5K TP: 52K"), (44500.0, 52000.0))
+        self.assertEqual(parse_pending_sl_reply("sl=59,500 tp=64,500"), (59500.0, 64500.0))
+        self.assertEqual(parse_pending_sl_reply("TP: 52k, SL: 44.5k"), (44500.0, 52000.0))
+        self.assertEqual(parse_pending_sl_reply("stop 59500"), (59500.0, None))
+        self.assertIsNone(parse_pending_sl_reply("BTCUSDT LONG EP: 61000 SL: 59500 TP: 64500"))
+        self.assertIsNone(parse_pending_sl_reply("Long AAVE entry 100 SL 95 TP 120"))
+        self.assertIsNone(parse_pending_sl_reply("Long woo\nStops 0.0767"))
+        self.assertIsNone(parse_pending_sl_reply("SL: 59500 for BTC"))
+        self.assertIsNone(parse_pending_sl_reply("https://x.com/trader/status/123"))
+        self.assertIsNone(parse_pending_sl_reply("/grade BTCUSDT LONG SL: 59500"))
+        self.assertIsNone(parse_pending_sl_reply("looks good!"))
 
 
 if __name__ == "__main__":

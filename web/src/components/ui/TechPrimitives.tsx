@@ -109,6 +109,7 @@ const BADGE_MAP: Record<string, string> = {
   TIME_STOP: "border-amber-300 bg-amber-50 text-amber-800",
   PASS: "border-emerald-300 bg-emerald-50 text-emerald-800",
   HOLD: "border-amber-300 bg-amber-50 text-amber-800",
+  NEEDS_SL: "border-amber-300 bg-amber-50 text-amber-800",
   REJECT: "border-rose-300 bg-rose-50 text-rose-800",
   IGNORED: "border-[#dde1e7] bg-[#f4f5f7] text-[#5c6370]",
   BULLISH: "border-emerald-300 bg-emerald-50 text-emerald-800",
