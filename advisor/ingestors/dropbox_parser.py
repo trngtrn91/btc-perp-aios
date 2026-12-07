@@ -19,7 +19,7 @@ from advisor.config import (
     YT_INTEL_TTL_HOURS,
 )
 from advisor.grader import normalize_symbol
-from advisor.ingestors.signal_extractor import extract_explicit_levels
+from advisor.ingestors.signal_extractor import _to_pos_float, extract_explicit_levels
 from advisor.llm_client import LLMClient, LLMQuotaExceededError
 from advisor.models import Direction, IntelBias, IntelItem, IntelSourceType
 
@@ -31,7 +31,7 @@ MAX_IMAGE_BYTES = 5 * 1024 * 1024
 IMAGE_FETCH_TIMEOUT_SEC = 10
 
 _URL_RE = re.compile(r"https?://[^\s<>'\"]+")
-_TWIMG_URL_RE = re.compile(r"https://(?:pbs|ton)\.twimg\.com/[^\s<>'\"\)\]]+")
+_TWIMG_URL_RE = re.compile(r"https://(?:pbs\.twimg\.com/media/|ton\.twimg\.com/)[^\s<>'\"\)\]]+")
 _MEDIA_HINT_RE = re.compile(r"(?i)https?://(?:pic\.twitter\.com|pic\.x\.com|t\.co)/")
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
 
@@ -133,9 +133,6 @@ def extract_x_image_urls(raw_text: str) -> list[str]:
     seen: list[str] = []
     for match in _TWIMG_URL_RE.finditer(unescaped):
         candidate = match.group(0).rstrip(".,);\"'\\")
-        low = candidate.lower()
-        if "/profile_images/" in low or "/emoji/" in low:
-            continue
         if candidate not in seen:
             seen.append(candidate)
         if len(seen) >= 4:
@@ -144,6 +141,7 @@ def extract_x_image_urls(raw_text: str) -> list[str]:
 
 
 def _detect_image_mime(data: bytes, content_type: str = "") -> str | None:
+    _ = content_type  # Strictly validate magic bytes; never trust untrusted HTTP Content-Type
     if data.startswith(b"\x89PNG\r\n\x1a\n"):
         return "image/png"
     if data.startswith(b"\xff\xd8\xff"):
@@ -152,9 +150,6 @@ def _detect_image_mime(data: bytes, content_type: str = "") -> str | None:
         return "image/webp"
     if data.startswith((b"GIF87a", b"GIF89a")):
         return "image/gif"
-    ctype = (content_type or "").split(";", 1)[0].strip().lower()
-    if ctype in ("image/png", "image/jpeg", "image/webp", "image/gif"):
-        return ctype
     return None
 
 
@@ -236,26 +231,6 @@ def _validate_intel_json(
     return ticker, bias, key_levels, timeframe, summary, ttl
 
 
-def _to_pos_level(val: Any) -> float | None:
-    if val is None or isinstance(val, bool):
-        return None
-    try:
-        if isinstance(val, str):
-            cleaned = val.strip().lstrip("$").replace(",", "")
-            mult = 1.0
-            if cleaned.lower().endswith("k"):
-                mult = 1000.0
-                cleaned = cleaned[:-1].strip()
-            if not cleaned:
-                return None
-            num = float(cleaned) * mult
-        else:
-            num = float(val)
-        return num if num > 0.0 and num == num else None
-    except (TypeError, ValueError):
-        return None
-
-
 def _build_image_parts_for_llm(images: list[tuple[bytes, str]]) -> list[Any]:
     """Wrap image bytes as google.genai.types.Part.from_bytes when installed, else (bytes, mime) tuples."""
     try:
@@ -326,10 +301,12 @@ def ingest_dropbox_url(
                 img_bytes, img_mime = http_get_bytes(img_url)
                 if img_bytes:
                     fetched_images.append((img_bytes, img_mime))
-            except Exception:
+            except Exception as exc:
+                print(f"[advisor.dropbox] image fetch degraded ({img_url}): {exc}", flush=True)
                 continue
 
         vision_used = False
+        quota_exhausted = False
         if llm_client is not None:
             if fetched_images and hasattr(llm_client, "extract_json_with_images"):
                 try:
@@ -341,15 +318,19 @@ def ingest_dropbox_url(
                         max_chars=8000,
                     )
                     vision_used = True
-                except LLMQuotaExceededError:
+                except LLMQuotaExceededError as exc:
+                    print(f"[advisor.dropbox] vision skipped ({exc})", flush=True)
+                    quota_exhausted = True
                     distilled = None
-                except Exception:
+                except Exception as exc:
+                    print(f"[advisor.dropbox] vision degraded to text-only: {exc}", flush=True)
                     distilled = None
 
-            if distilled is None:
+            if distilled is None and not quota_exhausted:
                 try:
                     distilled = llm_client.extract_json(_INTEL_SYSTEM_PROMPT, raw_excerpt, max_chars=8000)
-                except LLMQuotaExceededError:
+                except LLMQuotaExceededError as exc:
+                    print(f"[advisor.dropbox] text extraction skipped ({exc})", flush=True)
                     distilled = None
 
         if distilled is None:
@@ -368,9 +349,13 @@ def ingest_dropbox_url(
         text_sl = text_levels["stop_loss"]
         text_tp = text_levels["take_profit"]
 
-        vis_ep = _to_pos_level(distilled.get("entry_price"))
-        vis_sl = _to_pos_level(distilled.get("stop_loss"))
-        vis_tp = _to_pos_level(distilled.get("take_profit"))
+        axis_legible = distilled.get("has_legible_price_axis")
+        if vision_used and axis_legible is not True:
+            vis_ep = vis_sl = vis_tp = None
+        else:
+            vis_ep = _to_pos_float(distilled.get("entry_price"))
+            vis_sl = _to_pos_float(distilled.get("stop_loss"))
+            vis_tp = _to_pos_float(distilled.get("take_profit"))
 
         extracted_entry = text_ep if text_ep is not None else vis_ep
         extracted_stop_loss = text_sl if text_sl is not None else vis_sl

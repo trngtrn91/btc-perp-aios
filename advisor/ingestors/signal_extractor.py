@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import re
 from typing import Any
 
@@ -22,18 +23,20 @@ _SIGNAL_SYSTEM_PROMPT = (
     "If the text is not a concrete crypto perpetual trade setup, set is_trade_signal=false and confidence=0.0."
 )
 
+_NUM_TOKEN = r"([0-9]+(?:,[0-9]{3})*(?:\.[0-9]+)?k?)(?![A-Za-z0-9_%])"
 _DIR_RE = re.compile(r"(?i)\b(long(?:ing)?|short(?:ing)?|buy(?:ing)?|sell(?:ing)?)\b")
 _TICKER_TOKEN_RE = re.compile(
     r"(?i)(?:\$([A-Z0-9]{2,12})\b|\b([A-Z0-9]{2,12})(?:/USDT|USDT\.P|USDT|-PERP)\b|\b(BTC|ETH|SOL|BNB|XRP|LINK|DOGE|PEPE|1000PEPE|ZEC|AVAX|ADA|SUI)\b)"
 )
 _ENTRY_RANGE_RE = re.compile(
-    r"(?i)(?:\b(?:ep|entry_price|entry(?:\s+points?)?(?:\s+at)?|enter|zone)\b|@)\s*[:=\s]?\s*\$?([0-9][0-9.,]*k?)\s*(?:-|to)\s*\$?([0-9][0-9.,]*k?)"
+    rf"(?i)(?:\b(?:ep|entry_price|entry(?:\s+points?)?(?:\s+at)?|enter|zone)\b|(?<![A-Za-z0-9_])@)\s*[:=\s]?\s*\$?{_NUM_TOKEN}\s*(?:-|to)\s*\$?{_NUM_TOKEN}"
 )
 _ENTRY_SINGLE_RE = re.compile(
-    r"(?i)(?:\b(?:ep|entry_price|entry(?:\s+points?)?(?:\s+at)?|enter)\b|@)\s*[:=\s]?\s*\$?([0-9][0-9.,]*k?)"
+    rf"(?i)(?:\b(?:ep|entry_price|entry(?:\s+points?)?(?:\s+at)?|enter)\b|(?<![A-Za-z0-9_])@)\s*[:=\s]?\s*\$?{_NUM_TOKEN}"
 )
-_SL_RE = re.compile(r"(?i)\b(?:sl|stop_loss|stoploss|stop\s+loss|stop)\b\s*[:=\s]?\s*\$?([0-9][0-9.,]*k?)")
-_TP_RE = re.compile(r"(?i)\b(?:tp1?|take_profit|take\s+profit|target)\b\s*[:=\s]?\s*\$?([0-9][0-9.,]*k?)")
+_SL_RE = re.compile(rf"(?i)\b(?:sl|stop_loss|stoploss|stop\s+loss|stop)\b\s*[:=\s]?\s*\$?{_NUM_TOKEN}")
+_TP_RE = re.compile(rf"(?i)\b(?:tp1?|take_profit|take\s+profit|target)\b\s*[:=\s]?\s*\$?{_NUM_TOKEN}")
+_PLAIN_NUM_RE = re.compile(rf"(?i)(?<![A-Za-z0-9_.])\$?{_NUM_TOKEN}")
 _LEV_RE = re.compile(r"(?i)(?:lev(?:erage)?\s*[:=]?\s*)?([0-9]{1,3})\s*x\b")
 
 
@@ -49,7 +52,7 @@ def _to_pos_float(val: Any) -> float | None:
         return None
     try:
         if isinstance(val, str):
-            cleaned = val.strip().lstrip("$").replace(",", "")
+            cleaned = val.strip().lstrip("$").rstrip(".,").replace(",", "")
             mult = 1.0
             if cleaned.lower().endswith("k"):
                 mult = 1000.0
@@ -59,35 +62,53 @@ def _to_pos_float(val: Any) -> float | None:
             num = float(cleaned) * mult
         else:
             num = float(val)
-        return num if num > 0.0 and num == num else None
+        return num if math.isfinite(num) and num > 0.0 else None
     except (TypeError, ValueError):
         return None
+
+
+def _number_appears_in_text(val: float, text: str) -> bool:
+    for match in _PLAIN_NUM_RE.finditer(text or ""):
+        parsed = _to_pos_float(match.group(1))
+        if parsed is not None and abs(parsed - val) <= max(1e-9, 1e-6 * max(abs(val), abs(parsed))):
+            return True
+    return False
 
 
 def extract_explicit_levels(text: str) -> dict[str, float | None]:
     """Deterministically parse explicit EP/SL/TP labels (case-insensitive, commas and k/K suffixes)."""
     entry_low: float | None = None
     entry_high: float | None = None
-    er_m = _ENTRY_RANGE_RE.search(text)
-    if er_m:
+    for er_m in _ENTRY_RANGE_RE.finditer(text):
         a = _to_pos_float(er_m.group(1))
         b = _to_pos_float(er_m.group(2))
         if a is not None and b is not None:
             entry_low, entry_high = min(a, b), max(a, b)
-    else:
-        es_m = _ENTRY_SINGLE_RE.search(text)
-        if es_m:
+            break
+    if entry_low is None:
+        for es_m in _ENTRY_SINGLE_RE.finditer(text):
             v = _to_pos_float(es_m.group(1))
             if v is not None:
                 entry_low = entry_high = v
+                break
 
-    sl_m = _SL_RE.search(text)
-    tp_m = _TP_RE.search(text)
+    sl_val: float | None = None
+    for sl_m in _SL_RE.finditer(text):
+        sl_val = _to_pos_float(sl_m.group(1))
+        if sl_val is not None:
+            break
+
+    tp_val: float | None = None
+    for tp_m in _TP_RE.finditer(text):
+        tp_val = _to_pos_float(tp_m.group(1))
+        if tp_val is not None:
+            break
+
     return {
         "entry_low": entry_low,
         "entry_high": entry_high,
-        "stop_loss": _to_pos_float(sl_m.group(1)) if sl_m else None,
-        "take_profit": _to_pos_float(tp_m.group(1)) if tp_m else None,
+        "stop_loss": sl_val,
+        "take_profit": tp_val,
     }
 
 
@@ -187,6 +208,7 @@ def extract_trade_signal(
     llm_client: LLMClient | None = None,
     allow_deterministic_fallback: bool = True,
     reraise_quota_error: bool = False,
+    prefer_deterministic: bool = False,
 ) -> ParsedSignal:
     """Extract and validate a structured trade signal from raw Telegram/CLI text."""
     if not passes_signal_prefilter(text):
@@ -196,18 +218,38 @@ def extract_trade_signal(
     explicit = extract_explicit_levels(anchor_text)
     has_explicit_levels = any(v is not None for v in explicit.values())
 
+    # Short-circuit explicit /grade or prefer_deterministic commands before calling LLM
+    should_short_circuit = prefer_deterministic or text.lstrip().lower().startswith("/grade")
+    if (
+        should_short_circuit
+        and allow_deterministic_fallback
+        and not reraise_quota_error
+        and explicit["entry_low"] is not None
+        and explicit["stop_loss"] is not None
+    ):
+        det = parse_signal_deterministic_fallback(anchor_text)
+        if det.is_trade_signal and det.symbol and det.direction:
+            return det
+
     if llm_client is not None:
         try:
             raw = llm_client.extract_json(_SIGNAL_SYSTEM_PROMPT, text, max_chars=2000)
             parsed = validate_signal_payload(raw)
             if parsed.is_trade_signal and has_explicit_levels:
-                # Anchor explicit labeled prices deterministically so LLM never swaps SL/TP or invents omitted EP
-                e_lo = explicit["entry_low"] if explicit["entry_low"] is not None else (
-                    None if (explicit["stop_loss"] is not None or explicit["take_profit"] is not None) else parsed.entry_low
-                )
-                e_hi = explicit["entry_high"] if explicit["entry_high"] is not None else (
-                    None if (explicit["stop_loss"] is not None or explicit["take_profit"] is not None) else parsed.entry_high
-                )
+                # Anchor explicit labeled prices deterministically; keep LLM entry only if present in anchor_text
+                if explicit["entry_low"] is not None:
+                    e_lo, e_hi = explicit["entry_low"], explicit["entry_high"]
+                else:
+                    e_lo = (
+                        parsed.entry_low
+                        if (parsed.entry_low is not None and _number_appears_in_text(parsed.entry_low, anchor_text))
+                        else None
+                    )
+                    e_hi = (
+                        parsed.entry_high
+                        if (parsed.entry_high is not None and _number_appears_in_text(parsed.entry_high, anchor_text))
+                        else None
+                    )
                 return ParsedSignal(
                     is_trade_signal=parsed.is_trade_signal,
                     raw_ticker=parsed.raw_ticker,

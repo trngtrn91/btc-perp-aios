@@ -36,21 +36,25 @@ class BotNotifier(Protocol):
 
 
 def split_telegram_text(text: str, max_len: int = 3900) -> list[str]:
+    if max_len < 1:
+        raise ValueError("max_len must be >= 1")
     if len(text) <= max_len:
         return [text]
     chunks: list[str] = []
-    remaining = text
+    remaining = text.lstrip()
     while len(remaining) > max_len:
         split_idx = remaining.rfind("\n\n", 0, max_len)
         if split_idx <= 0:
             split_idx = remaining.rfind("\n", 0, max_len)
         if split_idx <= 0:
             split_idx = max_len
-        chunks.append(remaining[:split_idx].rstrip())
-        remaining = remaining[split_idx:].lstrip("\n")
+        chunk = remaining[:split_idx].rstrip()
+        if chunk:
+            chunks.append(chunk)
+        remaining = remaining[split_idx:].lstrip("\n").lstrip()
     if remaining:
         chunks.append(remaining)
-    return chunks
+    return chunks or [text[:max_len]]
 
 
 class TelegramBotClient:
@@ -259,9 +263,19 @@ class DropBoxBotService:
         return self.brief_runner(**kwargs)
 
     def _grade_and_format(
-        self, raw_text: str, msg_id: str, chat_id: str, now: datetime
+        self,
+        raw_text: str,
+        msg_id: str,
+        chat_id: str,
+        now: datetime,
+        *,
+        prefer_deterministic: bool = False,
     ) -> tuple[str, ManualExecutionCard | None, float | None]:
-        parsed = extract_trade_signal(raw_text, llm_client=self.llm_client)
+        parsed = extract_trade_signal(
+            raw_text,
+            llm_client=self.llm_client,
+            prefer_deterministic=prefer_deterministic,
+        )
         norm_sym = normalize_symbol(parsed.symbol or parsed.raw_ticker)
         market = None
         if norm_sym and parsed.is_trade_signal:
@@ -438,7 +452,9 @@ class DropBoxBotService:
             if not body:
                 self.bot_client.send_message(chat_id, "Usage: /grade <signal text>")
                 return
-            reply, card, live_px = self._grade_and_format(body, msg_id, chat_id, now)
+            reply, card, live_px = self._grade_and_format(
+                body, msg_id, chat_id, now, prefer_deterministic=True
+            )
             self._dispatch_graded_outcome(
                 rendered_text=reply,
                 card=card,

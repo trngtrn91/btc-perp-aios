@@ -65,6 +65,8 @@ class TestAdvisorSignalExtractor(unittest.TestCase):
         self.assertTrue(sig.is_trade_signal)
         self.assertEqual(sig.symbol, "ETHUSDT")
         self.assertEqual(sig.direction, "SHORT")
+        self.assertEqual(sig.entry_low, 1700.0)
+        self.assertEqual(sig.entry_high, 1720.0)
         self.assertEqual(sig.leverage, 12.0)
 
         # Prompt injection / malformed enum fails closed to is_trade_signal=False
@@ -155,6 +157,55 @@ class TestAdvisorSignalExtractor(unittest.TestCase):
         self.assertIsNone(p4.entry_high)
         self.assertEqual(p4.stop_loss, 48800.0)
         self.assertEqual(p4.take_profit, 38500.0)
+
+    def test_review_regressions_handles_units_ellipsis_inf_and_short_circuit(self) -> None:
+        # 1) Twitter @handle starting with digits must NEVER parse as EP
+        p_handle = extract_trade_signal("@100trillionUSD says Shorting $BTC now. SL: $48.8K, TP: $38.5K")
+        self.assertTrue(p_handle.is_trade_signal)
+        self.assertIsNone(p_handle.entry_low)
+        self.assertIsNone(p_handle.entry_high)
+        self.assertEqual(p_handle.stop_loss, 48800.0)
+        self.assertEqual(p_handle.take_profit, 38500.0)
+
+        # 2) @0xfoobar early handle must NOT mask real EP later in tweet
+        p_hex = extract_trade_signal("@0xfoobar BTCUSDT SHORT EP: 46600, SL: 48800, TP: 38500")
+        self.assertTrue(p_hex.is_trade_signal)
+        self.assertEqual(p_hex.entry_low, 46600.0)
+        self.assertEqual(p_hex.stop_loss, 48800.0)
+
+        # 3) Percentage / R-multiple / ordinal suffixes must NOT parse as prices
+        lvls_units = extract_explicit_levels("BTC SHORT stop 5% target 3R enter 1st leg")
+        self.assertIsNone(lvls_units["entry_low"])
+        self.assertIsNone(lvls_units["stop_loss"])
+        self.assertIsNone(lvls_units["take_profit"])
+
+        # 4) Ellipsis / trailing punctuation must not break extraction
+        lvls_dots = extract_explicit_levels("BTCUSDT SHORT EP: 46600..., SL: 48,800.., TP: 38500.")
+        self.assertEqual(lvls_dots["entry_low"], 46600.0)
+        self.assertEqual(lvls_dots["stop_loss"], 48800.0)
+        self.assertEqual(lvls_dots["take_profit"], 38500.0)
+
+        # 5) Non-finite "inf" rejected
+        from advisor.ingestors.signal_extractor import _to_pos_float
+        self.assertIsNone(_to_pos_float("inf"))
+        self.assertIsNone(_to_pos_float(float("inf")))
+
+        # 6) Explicit structured /grade command or prefer_deterministic short-circuits BEFORE calling LLM
+        exploding_llm = _FakeLLM(raise_err=True)
+        for cmd in (
+            "/grade BTCUSDT SHORT EP: 46600, SL: 48800, TP: 38500",
+            "BTCUSDT SHORT EP: 46600, SL: 48800, TP: 38500",
+        ):
+            p_fast = extract_trade_signal(
+                cmd,
+                llm_client=exploding_llm,
+                prefer_deterministic=not cmd.startswith("/grade"),
+            )
+            self.assertTrue(p_fast.is_trade_signal)
+            self.assertEqual(p_fast.entry_low, 46600.0)
+            self.assertEqual(p_fast.stop_loss, 48800.0)
+            self.assertEqual(p_fast.take_profit, 38500.0)
+        self.assertEqual(exploding_llm.prompts, [])
 
 
 if __name__ == "__main__":

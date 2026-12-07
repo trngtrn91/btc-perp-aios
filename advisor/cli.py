@@ -56,7 +56,7 @@ def cmd_grade(args: argparse.Namespace, config: AdvisorConfig) -> int:
     db = AdvisorDB(config.advisor_db_path)
     try:
         core_reader, provider, llm, _ = _build_services(config, db)
-        parsed = extract_trade_signal(args.text, llm_client=llm)
+        parsed = extract_trade_signal(args.text, llm_client=llm, prefer_deterministic=True)
         norm_sym = normalize_symbol(parsed.symbol or parsed.raw_ticker)
         market = None
         if norm_sym and parsed.is_trade_signal:

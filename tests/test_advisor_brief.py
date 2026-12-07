@@ -263,6 +263,12 @@ class TestAdvisorBrief(unittest.TestCase):
             self.assertLessEqual(len(ch), 3900)
             self.assertFalse(ch.endswith("Paragraph"))
 
+        # Leading whitespace before \n\n must not emit empty chunks, and max_len < 1 raises ValueError
+        ws_chunks = split_telegram_message("   \n\n" + ("a" * 4000), max_len=3900)
+        self.assertTrue(all(len(c) > 0 for c in ws_chunks))
+        with self.assertRaises(ValueError):
+            split_telegram_message("hello", max_len=0)
+
     def test_market_context_computes_4h_donchian_and_7d_vp_levels(self) -> None:
         from advisor.market_context import MarketContextProvider
         from engine.models import Candle, FundingPoint, OpenInterestPoint
@@ -331,6 +337,16 @@ class TestAdvisorBrief(unittest.TestCase):
                 self.assertEqual(r_nopersist["status"], "EPHEMERAL")
                 self.assertIsNone(db.get_latest_brief())
                 self.assertFalse(db.has_sent_brief("2026-12-02"))
+
+                # send=True with persist=False sends DM without writing advisor_briefs
+                r_send_nopersist = run_brief_once(
+                    builder, db, bot, allowed_user_id="123456", send=True, now_utc=now, persist=False
+                )
+                self.assertEqual(r_send_nopersist["status"], "SENT")
+                self.assertEqual(len(bot.sent), 1)
+                self.assertIsNone(db.get_latest_brief())
+                self.assertFalse(db.has_sent_brief("2026-12-02"))
+                bot.sent.clear()
 
                 # Dry-run does not send DM and allows send later
                 r_dry = run_brief_once(builder, db, bot, allowed_user_id="123456", send=False, now_utc=now)

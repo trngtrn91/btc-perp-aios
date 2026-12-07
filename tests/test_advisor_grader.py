@@ -669,6 +669,11 @@ class TestAdvisorGrader(unittest.TestCase):
         self.assertAlmostEqual(ev_brake_pass.card.risk_pct_applied, 2.5, places=2)
         self.assertIn("5.00%", ev_brake_pass.card.gate_summary)
 
+        # resolve_h1_risk_and_heat handles BRAKE_2_5PCT even with default active_risk_pct=5.0
+        from advisor.grader import resolve_h1_risk_and_heat
+        r_pct, h_cap = resolve_h1_risk_and_heat(_core_state(h1_tier="BRAKE_2_5PCT"))
+        self.assertEqual((r_pct, h_cap), (2.5, 5.0))
+
 
 if __name__ == "__main__":
     unittest.main()

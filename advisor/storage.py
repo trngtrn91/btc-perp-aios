@@ -15,6 +15,14 @@ from typing import Any
 from engine.strategy.playbooks import PlaybookConfig, load_enabled_playbooks as _engine_load_enabled_playbooks
 from engine.strategy.profiles import ACTIVE_PAPER_PROFILE
 
+from advisor.models import (
+    CorePositionSnapshot,
+    CoreStateSnapshot,
+    ManualExecutionCard,
+    ParsedSignal,
+    to_iso_utc,
+)
+
 ADVISOR_SIDE_FRICTION = 0.0006  # 0.04% taker fee + 0.02% slippage matching core paper loop
 OPEN_BOOK_WATCHER_KV_KEY = "open_book_watcher_state_v1"
 TELETHON_WATCH_CHATS_KV_KEY = "telethon_watch_chats_v1"
@@ -27,14 +35,6 @@ def load_enabled_playbooks(
 ) -> tuple[PlaybookConfig, ...]:
     """Load enabled playbooks from `config/playbooks.yaml` with `[v3.5-cta-core-h1]` fallback."""
     return _engine_load_enabled_playbooks(repo_root, config_path=config_path)
-
-from advisor.models import (
-    CorePositionSnapshot,
-    CoreStateSnapshot,
-    ManualExecutionCard,
-    ParsedSignal,
-    to_iso_utc,
-)
 
 ADVISOR_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS advisor_signals (
@@ -1361,8 +1361,17 @@ class ReadOnlyCoreReader:
                 )
             json_tier = str(paper_json.get("h1_tier") or "NORMAL_5PCT")
             json_risk_raw = paper_json.get("active_risk_pct")
-            if json_risk_raw is not None and float(json_risk_raw) > 0.0:
-                json_risk = float(json_risk_raw)
+            parsed_json_risk = float(json_risk_raw) if json_risk_raw is not None else None
+            json_strategy_ver = str(paper_json.get("strategy_version", account_key))
+            if is_primary_req or json_strategy_ver == ACTIVE_PAPER_PROFILE:
+                if json_tier == "BRAKE_2_5PCT" and (parsed_json_risk is None or parsed_json_risk <= 0.0 or parsed_json_risk == 1.0):
+                    json_risk = 2.5
+                elif parsed_json_risk is None or parsed_json_risk <= 0.0 or (json_tier == "NORMAL_5PCT" and parsed_json_risk == 1.0):
+                    json_risk = 5.0
+                else:
+                    json_risk = parsed_json_risk
+            elif parsed_json_risk is not None and parsed_json_risk > 0.0:
+                json_risk = parsed_json_risk
             else:
                 json_risk = 2.5 if json_tier == "BRAKE_2_5PCT" else 5.0
             return CoreStateSnapshot(

@@ -330,7 +330,10 @@ class PreNycBriefBuilder:
                     mkt_px = (market_snapshots.get(p.symbol) or {}).get("live_price")
                     mark_px = float(mkt_px) if mkt_px is not None else float(p.mark_price or p.entry)
                     funding_pnl = float(getattr(p, "funding_pnl", 0.0) or 0.0)
-                    if p.unrealized_pnl_usdt is not None:
+                    if mkt_px is not None:
+                        gross_u = (mark_px - p.entry) * p.qty if p.direction == "LONG" else (p.entry - mark_px) * p.qty
+                        upnl = gross_u - (p.notional * pb.fee_rt) + funding_pnl
+                    elif p.unrealized_pnl_usdt is not None:
                         upnl = float(p.unrealized_pnl_usdt)
                     else:
                         gross_u = (mark_px - p.entry) * p.qty if p.direction == "LONG" else (p.entry - mark_px) * p.qty

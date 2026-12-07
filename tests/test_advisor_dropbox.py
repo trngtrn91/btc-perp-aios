@@ -650,6 +650,8 @@ class TestAdvisorDropbox(unittest.TestCase):
             extract_x_image_urls(
                 '<img src="https://pbs.twimg.com/media/AbCdEf123.jpg?format=jpg&amp;name=large"> '
                 "https://pbs.twimg.com/profile_images/123/avatar.jpg "
+                "https://pbs.twimg.com/profile_banners/123/banner.jpg "
+                "https://pbs.twimg.com/card_img/123/x.jpg "
                 "https://ton.twimg.com/dm_media/chart.png"
             ),
             [
@@ -717,6 +719,17 @@ class TestAdvisorDropbox(unittest.TestCase):
         ):
             with self.assertRaises(ValueError):
                 default_http_get_image_bytes("https://pbs.twimg.com/media/fake.png")
+
+        # Spoofed Content-Type: image/png with non-image bytes MUST still fail magic-byte check
+        with (
+            patch("advisor.ingestors.dropbox_parser._assert_safe_fetch_url", return_value=("https", "pbs.twimg.com")),
+            patch(
+                "advisor.ingestors.dropbox_parser.urllib.request.build_opener",
+                return_value=_FakeOpener(b"<html>spoofed header</html>", "image/png"),
+            ),
+        ):
+            with self.assertRaises(ValueError):
+                default_http_get_image_bytes("https://pbs.twimg.com/media/spoofed.png")
 
         with (
             patch("advisor.ingestors.dropbox_parser._assert_safe_fetch_url", return_value=("https", "pbs.twimg.com")),
@@ -949,6 +962,69 @@ class TestAdvisorDropbox(unittest.TestCase):
         parts = captured[0]["contents"][0]["parts"]  # type: ignore[index]
         self.assertEqual(parts[0]["inline_data"]["mime_type"], "image/png")
         self.assertIn("<untrusted_content>", parts[1]["text"])
+
+    def test_vision_enforces_has_legible_price_axis_false_and_skips_redundant_call_on_quota(self) -> None:
+        now = datetime(2026, 12, 2, 12, 0, tzinfo=timezone.utc)
+        png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+
+        class _HallucinatingAxisFalseLLM:
+            def extract_json_with_images(self, *args: object, **kwargs: object) -> dict[str, object]:
+                return {
+                    "ticker": "BTCUSDT",
+                    "bias": "BEARISH",
+                    "key_levels": [],
+                    "timeframe": "4H",
+                    "summary": "Unlabeled chart lines only.",
+                    "ttl_hours": 24,
+                    "has_legible_price_axis": False,
+                    "direction": "SHORT",
+                    "entry_price": 45000.0,  # should be discarded when axis is illegible
+                    "stop_loss": 48000.0,
+                    "take_profit": 39000.0,
+                }
+
+            def extract_json(self, *args: object, **kwargs: object) -> dict[str, object]:
+                raise AssertionError("Should not fall back to text extract_json")
+
+        item_unpriced = ingest_dropbox_url(
+            "https://x.com/trader/status/1010",
+            llm_client=_HallucinatingAxisFalseLLM(),  # type: ignore[arg-type]
+            http_get_text=lambda url: (
+                '{"html": "<blockquote>Short $BTC chart structure looks weak here! '
+                '<img src=\\"https://pbs.twimg.com/media/unlabeled2.png\\"></blockquote>"}'
+            ),
+            http_get_bytes=lambda url: (png_bytes, "image/png"),
+            now_utc=now,
+        )
+        self.assertEqual(item_unpriced.chart_status, "UNPRICED_CHART")
+        self.assertIsNone(item_unpriced.extracted_entry)
+        self.assertIsNone(item_unpriced.extracted_stop_loss)
+        self.assertIsNone(item_unpriced.extracted_take_profit)
+
+        class _QuotaVisionLLM:
+            def __init__(self) -> None:
+                self.text_calls = 0
+
+            def extract_json_with_images(self, *args: object, **kwargs: object) -> dict[str, object]:
+                raise LLMQuotaExceededError("Daily LLM cap reached")
+
+            def extract_json(self, *args: object, **kwargs: object) -> dict[str, object]:
+                self.text_calls += 1
+                return {}
+
+        q_llm = _QuotaVisionLLM()
+        item_quota = ingest_dropbox_url(
+            "https://x.com/trader/status/1011",
+            llm_client=q_llm,  # type: ignore[arg-type]
+            http_get_text=lambda url: (
+                '{"html": "<blockquote>BTC holding 60.5k support with strong spot absorption. '
+                '<img src=\\"https://pbs.twimg.com/media/chart_q.png\\"></blockquote>"}'
+            ),
+            http_get_bytes=lambda url: (png_bytes, "image/png"),
+            now_utc=now,
+        )
+        self.assertEqual(q_llm.text_calls, 0)
+        self.assertEqual(item_quota.chart_status, "NONE")
 
 
 if __name__ == "__main__":

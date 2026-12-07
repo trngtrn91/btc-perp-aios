@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import re
 import uuid
 from collections.abc import Mapping, Sequence
@@ -57,10 +58,13 @@ def resolve_h1_risk_and_heat(core_state: CoreStateSnapshot) -> tuple[float, floa
     """Return dynamic H1 (active_risk_pct, same_dir_heat_cap_pct = 2.0 * active_risk_pct)."""
     tier = str(getattr(core_state, "h1_tier", "NORMAL_5PCT") or "NORMAL_5PCT").upper()
     raw_risk = getattr(core_state, "active_risk_pct", None)
-    if raw_risk is not None and float(raw_risk) > 0.0:
-        active_risk_pct = float(raw_risk)
-    elif tier == "BRAKE_2_5PCT":
+    parsed_risk = float(raw_risk) if (raw_risk is not None and not isinstance(raw_risk, bool)) else None
+    if tier == "BRAKE_2_5PCT" and (
+        parsed_risk is None or not math.isfinite(parsed_risk) or parsed_risk <= 0.0 or parsed_risk == 5.0
+    ):
         active_risk_pct = 2.5
+    elif parsed_risk is not None and math.isfinite(parsed_risk) and parsed_risk > 0.0:
+        active_risk_pct = parsed_risk
     else:
         active_risk_pct = 5.0
     same_dir_heat_cap_pct = 2.0 * active_risk_pct
@@ -228,7 +232,7 @@ def grade_signal(
                 symbol=norm_sym,
                 direction=direction,
                 gate_results=tuple(gates),
-                reject_reasons=("INVALID_STOP_SIDE",),
+                reject_reasons=tuple(dict.fromkeys([*rejects, "INVALID_STOP_SIDE"])),
                 warnings=tuple(warnings),
                 card=None,
                 market_snapshot=market.to_dict(),
