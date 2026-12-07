@@ -988,8 +988,20 @@ export default function LivePaperDashboardPage() {
                         pos={advPos}
                         fallbackMarkPrice={scanPrice}
                         isBusy={advisor.busyPositionId === advPos.position_id}
-                        onAddLeg={(pid, expectedLeg) => void advisor.addLeg(pid, expectedLeg)}
-                        onClose={(pid) => void advisor.closePosition(pid)}
+                        onAddLeg={(pid, expectedLeg) => {
+                          void advisor.addLeg(pid, expectedLeg).then(() => {
+                            if (activeTab !== "compare" && activeTab !== "advisor") {
+                              void fetchPlaybookDetail(activeTab).catch(() => undefined);
+                            }
+                          });
+                        }}
+                        onClose={(pid) => {
+                          void advisor.closePosition(pid).then(() => {
+                            if (activeTab !== "compare" && activeTab !== "advisor") {
+                              void fetchPlaybookDetail(activeTab).catch(() => undefined);
+                            }
+                          });
+                        }}
                       />
                     );
                   })}
@@ -1273,7 +1285,7 @@ export default function LivePaperDashboardPage() {
                 {closedTrades.length > 0 ? (
                   <span
                     className={`font-mono-tech tabular-nums border px-2 py-0.5 text-[10px] font-medium ${
-                      closedCoreNetPnl >= 0
+                      closedCoreNetPnl > -0.005
                         ? "border-emerald-300 bg-emerald-50 text-[#059669]"
                         : "border-rose-300 bg-rose-50 text-[#e11d48]"
                     }`}

@@ -830,6 +830,28 @@ class TestAdvisorGrader(unittest.TestCase):
         self.assertAlmostEqual(ev_cap.card.full_notional_usdt, 15000.0, places=2)
         self.assertAlmostEqual(ev_cap.card.leg1_notional_usdt, 7500.0, places=2)
 
+        # 4) Missing SL when G2 (stale/dislocated entry) or G3 (counter-trend 4H EMA) already failed -> REJECT (not NEEDS_SL)
+        ev_counter_missing_sl = grade_signal(
+            ParsedSignal(
+                is_trade_signal=True,
+                symbol="SOLUSDT",
+                direction="SHORT",
+                entry_low=110.0,  # >5% from live 100.0 (G2 fail) + counter-trend vs BULL 4H EMA (G3 fail)
+                entry_high=110.0,
+                stop_loss=None,
+                confidence=0.92,
+            ),
+            market=_market("SOLUSDT", live_price=100.0, ema50_4h=105.0, ema150_4h=95.0, atr14_4h_pct=1.5),
+            core_state=_core_state(equity_usdt=10000.0),
+            macro_eval=_macro("ALLOW"),
+            source_label="Drop-Box",
+            now_utc=now,
+        )
+        self.assertEqual(ev_counter_missing_sl.grade, "REJECT")
+        self.assertIn("STALE_OR_DISLOCATED_ENTRY", ev_counter_missing_sl.reject_reasons)
+        self.assertIn("COUNTER_TREND_4H_EMA", ev_counter_missing_sl.reject_reasons)
+        self.assertIn("MISSING_STOP_LOSS", ev_counter_missing_sl.reject_reasons)
+
 
 if __name__ == "__main__":
     unittest.main()

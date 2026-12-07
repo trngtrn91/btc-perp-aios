@@ -454,11 +454,16 @@ class TestAdvisorSignalExtractor(unittest.TestCase):
         self.assertIsNone(parsed_swap.stop_loss)
         self.assertEqual(parsed_swap.take_profit, 65000.0)
 
-        # 3) parse_pending_sl_reply handles SL: / sl= / K-suffix / optional TP, ignores full signals & URLs
+        # 3) parse_pending_sl_reply handles SL: / sl= / K-suffix / optional TP (either order), rejects full signals & prose
         self.assertEqual(parse_pending_sl_reply("SL: 44500"), (44500.0, None))
         self.assertEqual(parse_pending_sl_reply("SL: 44.5K TP: 52K"), (44500.0, 52000.0))
         self.assertEqual(parse_pending_sl_reply("sl=59,500 tp=64,500"), (59500.0, 64500.0))
+        self.assertEqual(parse_pending_sl_reply("TP: 52k, SL: 44.5k"), (44500.0, 52000.0))
+        self.assertEqual(parse_pending_sl_reply("stop 59500"), (59500.0, None))
         self.assertIsNone(parse_pending_sl_reply("BTCUSDT LONG EP: 61000 SL: 59500 TP: 64500"))
+        self.assertIsNone(parse_pending_sl_reply("Long AAVE entry 100 SL 95 TP 120"))
+        self.assertIsNone(parse_pending_sl_reply("Long woo\nStops 0.0767"))
+        self.assertIsNone(parse_pending_sl_reply("SL: 59500 for BTC"))
         self.assertIsNone(parse_pending_sl_reply("https://x.com/trader/status/123"))
         self.assertIsNone(parse_pending_sl_reply("/grade BTCUSDT LONG SL: 59500"))
         self.assertIsNone(parse_pending_sl_reply("looks good!"))

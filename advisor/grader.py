@@ -273,6 +273,17 @@ def grade_signal(
                 detail="External signal omitted stop_loss; explicit SL required before G4 sizing",
             )
         )
+        if rejects:
+            return GradeEvaluation(
+                grade="REJECT",
+                symbol=norm_sym,
+                direction=direction,
+                gate_results=tuple(gates),
+                reject_reasons=tuple(dict.fromkeys([*rejects, "MISSING_STOP_LOSS"])),
+                warnings=tuple(warnings),
+                card=None,
+                market_snapshot=market.to_dict(),
+            )
         return GradeEvaluation(
             grade="NEEDS_SL",
             symbol=norm_sym,

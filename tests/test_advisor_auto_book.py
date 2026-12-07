@@ -489,6 +489,29 @@ class TestAdvisorAutoBook(unittest.TestCase):
                 class _MissingSlLLM:
                     def extract_json(self, system_prompt: str, user_content: str, *, max_chars: int = 8000) -> dict[str, object]:
                         if "signal parser" in system_prompt:
+                            if "AAVE" in user_content:
+                                return {
+                                    "is_trade_signal": True,
+                                    "ticker": "AAVEUSDT",
+                                    "direction": "LONG",
+                                    "entry_low": 100.0,
+                                    "entry_high": 100.0,
+                                    "stop_loss": 95.0,
+                                    "take_profit": 120.0,
+                                    "confidence": 0.92,
+                                }
+                            if "ETH" in user_content:
+                                return {
+                                    "is_trade_signal": True,
+                                    "ticker": "ETHUSDT",
+                                    "direction": "LONG",
+                                    "entry_low": 61000.0,
+                                    "entry_high": 61000.0,
+                                    "stop_loss": None,
+                                    "take_profit": 65000.0,
+                                    "leverage": 10.0,
+                                    "confidence": 0.92,
+                                }
                             if "SOL" in user_content:
                                 return {
                                     "is_trade_signal": True,
@@ -639,7 +662,7 @@ class TestAdvisorAutoBook(unittest.TestCase):
                             "message_id": 303,
                             "from": {"id": 123456},
                             "chat": {"id": 123456},
-                            "text": "ETHUSDT LONG EP: 3000 TP: 3300",
+                            "text": "ETHUSDT LONG EP: 61000 TP: 65000",
                         },
                     },
                     now_utc=now + timedelta(minutes=10),
@@ -651,7 +674,7 @@ class TestAdvisorAutoBook(unittest.TestCase):
                             "message_id": 304,
                             "from": {"id": 123456},
                             "chat": {"id": 123456},
-                            "text": "SL: 2850",
+                            "text": "SL: 59500",
                         },
                     },
                     now_utc=now + timedelta(minutes=45),
@@ -689,7 +712,101 @@ class TestAdvisorAutoBook(unittest.TestCase):
                 self.assertIn("INTEL SAVED #", bot.sent[-2][1])
                 self.assertIn("NEEDS STOP-LOSS | BTCUSDT LONG @ $46,880.60 (TP: none)", bot.sent[-1][1])
 
-                # 6) TelegramBotClient silences STALE BAR SKIPPED / STALE_BAR_MISSED_CLOSE / ADVERSE_QUOTE_DRIFT_SKIP
+                # 6) Bare non-listed ticker setup while pending_grade is active MUST NOT hijack pending_grade
+                svc.handle_update(
+                    {
+                        "update_id": 7,
+                        "message": {
+                            "message_id": 306,
+                            "from": {"id": 123456},
+                            "chat": {"id": 123456},
+                            "text": "Long AAVE entry 100 SL 95 TP 120",
+                        },
+                    },
+                    now_utc=now + timedelta(minutes=51),
+                )
+                # BTCUSDT pending_grade must still be intact, and AAVEUSDT must be REJECTed as UNIVERSE_OUT_OF_SCOPE
+                self.assertIsNotNone(db.get_pending_grade("123456", now_utc=now + timedelta(minutes=51)))
+                self.assertIn("UNIVERSE_OUT_OF_SCOPE", bot.sent[-1][1])
+                self.assertEqual(len(db.list_open_paper_positions()), 2)
+
+                # 7) Transient MARKET_DATA_UNAVAILABLE on SL reply restores pending_grade for retry; duplicate SL after success does not double-open
+                class _FlakyMarketProvider(_FakeContextProvider):
+                    def __init__(self) -> None:
+                        super().__init__(live_price=46900.0)
+                        self.fail = True
+
+                    def get_symbol_context(self, symbol: str, **kwargs: object) -> SymbolMarketSnapshot:
+                        if self.fail:
+                            raise RuntimeError("Transient Binance timeout")
+                        return super().get_symbol_context(symbol, **kwargs)
+
+                flaky_mkt = _FlakyMarketProvider()
+                svc_flaky = DropBoxBotService(
+                    config=_make_cfg(root),
+                    db=db,
+                    bot_client=bot,
+                    core_reader=_FakeCoreReader(root / "state.sqlite"),
+                    market_provider=flaky_mkt,
+                    llm_client=_MissingSlLLM(),
+                )
+                svc_flaky.handle_update(
+                    {
+                        "update_id": 8,
+                        "message": {
+                            "message_id": 307,
+                            "from": {"id": 123456},
+                            "chat": {"id": 123456},
+                            "text": "SL: 44500",
+                        },
+                    },
+                    now_utc=now + timedelta(minutes=52),
+                )
+                self.assertIn("MARKET_DATA_UNAVAILABLE", bot.sent[-1][1])
+                self.assertIsNotNone(db.get_pending_grade("123456", now_utc=now + timedelta(minutes=52)))
+
+                # Duplicate SL reply while no active pending (after closing BTCUSDT first so duplicate symbol doesn't block)
+                btc_open = next(p for p in db.list_open_paper_positions() if p["symbol"] == "BTCUSDT")
+                db.close_paper_position(btc_open["position_id"], exit_price=62000.0, closed_at_utc=now + timedelta(minutes=53))
+                flaky_mkt.fail = False
+                svc_flaky.handle_update(
+                    {
+                        "update_id": 9,
+                        "message": {
+                            "message_id": 308,
+                            "from": {"id": 123456},
+                            "chat": {"id": 123456},
+                            "text": "SL: 44500",
+                        },
+                    },
+                    now_utc=now + timedelta(minutes=54),
+                )
+                self.assertIn("OPEN BOOK | OPENED [ADVISOR]", bot.sent[-1][1])
+                self.assertEqual(len(db.list_open_paper_positions()), 2)
+
+                # Duplicate SL reply must NOT open a second position
+                svc_flaky.handle_update(
+                    {
+                        "update_id": 10,
+                        "message": {
+                            "message_id": 309,
+                            "from": {"id": 123456},
+                            "chat": {"id": 123456},
+                            "text": "SL: 44500",
+                        },
+                    },
+                    now_utc=now + timedelta(minutes=55),
+                )
+                self.assertIn("No active pending setup", bot.sent[-1][1])
+                self.assertEqual(len(db.list_open_paper_positions()), 2)
+
+                # 8) TelegramBotClient silences diagnostic alerts ONLY, never normal INTEL SAVED / PASS DMs
+                from advisor.ingestors.telegram_bot import is_silenced_diagnostic_message
+                self.assertTrue(is_silenced_diagnostic_message("[Core H1] CORE SCAN | STALE BAR SKIPPED\nBTCUSDT | STALE_BAR_MISSED_CLOSE"))
+                self.assertTrue(is_silenced_diagnostic_message("BTCUSDT | STALE_BAR_MISSED_CLOSE (90m old)"))
+                self.assertTrue(is_silenced_diagnostic_message("BTCUSDT | ADVERSE_QUOTE_DRIFT_SKIP (+80 bps)"))
+                self.assertFalse(is_silenced_diagnostic_message("INTEL SAVED #1 [X/x_oembed]\nDiscusses STALE_BAR_MISSED_CLOSE"))
+
                 tg_client = TelegramBotClient("dummy-token")
                 with patch("advisor.ingestors.telegram_bot.urllib.request.urlopen") as mock_urlopen:
                     self.assertIsNone(tg_client.send_message("123456", "[Core H1] CORE SCAN | STALE BAR SKIPPED"))

@@ -811,6 +811,47 @@ class TestAdvisorStorage(unittest.TestCase):
             finally:
                 db.close()
 
+    def test_pending_grade_atomic_consume_ttl_and_restore(self) -> None:
+        from advisor.storage import pending_grade_kv_key
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = AdvisorDB(Path(tmp) / "pending.sqlite")
+            try:
+                now = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+                rec = db.set_pending_grade(
+                    "123456",
+                    {"symbol": "SOLUSDT", "direction": "LONG", "entry_low": 100.0},
+                    now_utc=now,
+                    ttl_minutes=30,
+                )
+                self.assertEqual(rec["symbol"], "SOLUSDT")
+
+                # Atomic consume succeeds once; second consume immediately returns (None, False)
+                consumed, expired = db.consume_pending_grade("123456", now_utc=now + timedelta(minutes=5))
+                self.assertFalse(expired)
+                assert consumed is not None
+                self.assertEqual(consumed["symbol"], "SOLUSDT")
+
+                consumed2, expired2 = db.consume_pending_grade("123456", now_utc=now + timedelta(minutes=5))
+                self.assertIsNone(consumed2)
+                self.assertFalse(expired2)
+
+                # Restore preserves original expires_at_utc, and expires cleanly past 30m TTL
+                db.restore_pending_grade("123456", consumed, now_utc=now + timedelta(minutes=5))
+                exp_res, was_exp = db.consume_pending_grade("123456", now_utc=now + timedelta(minutes=31))
+                self.assertIsNone(exp_res)
+                self.assertTrue(was_exp)
+                self.assertIsNone(db.get_kv(pending_grade_kv_key("123456")))
+
+                # Malformed expiry fails closed and deletes key
+                db.set_kv(pending_grade_kv_key("123456"), {"symbol": "SOLUSDT", "expires_at_utc": "not-a-date"}, now)
+                bad_res, bad_exp = db.consume_pending_grade("123456", now_utc=now)
+                self.assertIsNone(bad_res)
+                self.assertFalse(bad_exp)
+                self.assertIsNone(db.get_kv(pending_grade_kv_key("123456")))
+            finally:
+                db.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -672,20 +672,12 @@ export async function GET(req: NextRequest) {
     const allConfigs = loadPlaybooksConfig();
 
     if (!accountKeyParam || accountKeyParam.toLowerCase() === "all") {
-      const advisorMetrics = enabledConfigs.some((cfg) => cfg.shared_advisor_pool)
-        ? await loadAdvisorSharedPoolMetrics()
-        : null;
       const summaries: PlaybookSummary[] = [];
       const seriesMap: Record<string, PlaybookEquityPoint[]> = {};
       let hasSample = false;
 
       for (const cfg of enabledConfigs) {
-        const loaded = loadPlaybookFromDb(
-          db,
-          cfg,
-          dateUtc,
-          cfg.shared_advisor_pool ? advisorMetrics : null,
-        );
+        const loaded = loadPlaybookFromDb(db, cfg, dateUtc, null);
         summaries.push(loaded.summary);
         seriesMap[cfg.account_key] = loaded.equity_series;
         if (loaded.summary.is_sample) hasSample = true;

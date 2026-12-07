@@ -59,6 +59,12 @@ _SL_RE = re.compile(rf"(?i)\b(?:sl|stop_loss|stoploss|stop\s+loss|stops?)\b\s*[:
 _TP_RE = re.compile(rf"(?i)\b(?:tp1?|take_profit|take\s+profit|target)\b\s*[:=\s]?\s*\$?{_NUM_TOKEN}")
 _PLAIN_NUM_RE = re.compile(rf"(?i)(?<![A-Za-z0-9_.])\$?{_NUM_TOKEN}")
 _LEV_RE = re.compile(r"(?i)(?:lev(?:erage)?\s*[:=]?\s*)?([0-9]{1,3})\s*x\b")
+_PENDING_SL_CLAUSE = rf"(?:sl|stop_loss|stoploss|stop\s+loss|stops?)\s*[:=\s]?\s*\$?{_NUM_TOKEN}"
+_PENDING_TP_CLAUSE = rf"(?:tp1?|take_profit|take\s+profit|target)\s*[:=\s]?\s*\$?{_NUM_TOKEN}"
+_PENDING_SEP = r"(?:\s*[,;|]\s*|\s+)"
+_PENDING_SL_ONLY_RE = re.compile(
+    rf"(?i)^(?:{_PENDING_SL_CLAUSE}(?:{_PENDING_SEP}{_PENDING_TP_CLAUSE})?|{_PENDING_TP_CLAUSE}{_PENDING_SEP}{_PENDING_SL_CLAUSE})[.!]?$"
+)
 
 
 def passes_signal_prefilter(text: str) -> bool:
@@ -546,16 +552,9 @@ def extract_signal_from_text_and_image(
 
 
 def parse_pending_sl_reply(text: str) -> tuple[float, float | None] | None:
-    """Parse an interactive `SL: <price>` (optional `TP: <price>`) reply to a pending NEEDS_SL setup."""
+    """Parse a strict `SL: <price>` (optional `TP: <price>`) reply to a pending NEEDS_SL setup."""
     clean = str(text or "").strip()
-    if (
-        not clean
-        or clean.startswith("/")
-        or "http://" in clean.lower()
-        or "https://" in clean.lower()
-    ):
-        return None
-    if _TICKER_TOKEN_RE.search(clean) and _DIR_RE.search(clean):
+    if not clean or not _PENDING_SL_ONLY_RE.fullmatch(clean):
         return None
     levels = extract_explicit_levels(clean)
     sl_val = levels["stop_loss"]

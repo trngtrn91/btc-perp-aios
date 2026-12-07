@@ -40,16 +40,29 @@ from advisor.open_book_watcher import format_open_book_opened
 from advisor.storage import AdvisorDB, PENDING_GRADE_TTL_MINUTES, ReadOnlyCoreReader
 
 
-_SILENCED_DIAGNOSTIC_MARKERS = (
-    "STALE BAR SKIPPED",
-    "STALE_BAR_MISSED_CLOSE",
-    "ADVERSE_QUOTE_DRIFT_SKIP",
+_SAFE_USER_MESSAGE_PREFIXES = (
+    "INTEL SAVED",
+    "PASS | MANUAL EXECUTION CARD",
+    "REJECT |",
+    "NEEDS STOP-LOSS |",
+    "PRE-NYC SESSION BRIEF",
+    "STATUS |",
+    "OPEN BOOK |",
+)
+_SILENCED_DIAGNOSTIC_HEADER_RE = re.compile(
+    r"^(?:\[[^\]]+\]\s*)?(?:CORE SCAN\s*\|\s*STALE BAR SKIPPED|[A-Z0-9]{2,20}\s*\|\s*(?:STALE_BAR_MISSED_CLOSE|ADVERSE_QUOTE_DRIFT_SKIP)\b)",
+    re.IGNORECASE,
 )
 
 
 def is_silenced_diagnostic_message(text: str) -> bool:
-    upper = str(text or "").upper()
-    return any(marker in upper for marker in _SILENCED_DIAGNOSTIC_MARKERS)
+    clean = str(text or "").strip()
+    if not clean:
+        return False
+    if clean.upper().startswith(_SAFE_USER_MESSAGE_PREFIXES):
+        return False
+    first_line = clean.splitlines()[0].strip()
+    return bool(_SILENCED_DIAGNOSTIC_HEADER_RE.match(first_line))
 
 
 def _fmt_needs_sl_price(px: float) -> str:
@@ -242,6 +255,8 @@ class TelegramBotClient:
 
     def send_message(self, chat_id: str, text: str) -> str | None:
         if is_silenced_diagnostic_message(text):
+            first_line = str(text or "").splitlines()[0][:120] if text else ""
+            print(f"[advisor.bot] silenced diagnostic DM: {first_line}", flush=True)
             return None
         last_msg_id: str | None = None
         with self._send_lock:
@@ -713,7 +728,7 @@ class DropBoxBotService:
             sl_reply = parse_pending_sl_reply(text)
             if sl_reply is not None:
                 sl_val, tp_override = sl_reply
-                pending, was_expired = self.db.get_pending_grade_status(chat_id, now_utc=now)
+                pending, was_expired = self.db.consume_pending_grade(chat_id, now_utc=now)
                 if pending is None:
                     if was_expired:
                         self.bot_client.send_message(
@@ -728,7 +743,6 @@ class DropBoxBotService:
                         )
                     return
 
-                self.db.clear_pending_grade(chat_id)
                 merged_tp = tp_override if tp_override is not None else pending.get("take_profit")
                 merged_parsed = ParsedSignal(
                     is_trade_signal=True,
@@ -753,6 +767,8 @@ class DropBoxBotService:
                     now,
                     source_label_override=str(pending.get("source_label") or f"Drop-Box ({msg_id})"),
                 )
+                if card is None and "MARKET_DATA_UNAVAILABLE" in reply:
+                    self.db.restore_pending_grade(chat_id, pending, now_utc=now)
                 self._dispatch_graded_outcome(
                     rendered_text=reply,
                     card=card,

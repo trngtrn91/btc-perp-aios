@@ -209,6 +209,12 @@ class AdvisorDB:
         self.conn.execute("PRAGMA foreign_keys = OFF;")
         try:
             self.conn.execute("BEGIN IMMEDIATE")
+            inner_row = self.conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'advisor_signals'"
+            ).fetchone()
+            if inner_row is None or "'NEEDS_SL'" in str(inner_row["sql"] or ""):
+                self.conn.commit()
+                return
             self.conn.execute(
                 """
                 CREATE TABLE advisor_signals_new (
@@ -658,6 +664,73 @@ class AdvisorDB:
     def get_pending_grade(self, chat_id: str, *, now_utc: datetime) -> dict[str, Any] | None:
         payload, _ = self.get_pending_grade_status(chat_id, now_utc=now_utc)
         return payload
+
+    def consume_pending_grade(
+        self,
+        chat_id: str,
+        *,
+        now_utc: datetime,
+    ) -> tuple[dict[str, Any] | None, bool]:
+        """Atomically read, expiry-check, and delete pending_grade:<chat_id> in BEGIN IMMEDIATE."""
+        key = pending_grade_kv_key(chat_id)
+        now_dt = now_utc.astimezone(timezone.utc)
+        with self._lock:
+            self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = self.conn.execute(
+                    "SELECT value_json FROM advisor_kv_state WHERE key = ?",
+                    (key,),
+                ).fetchone()
+                if row is None:
+                    self.conn.commit()
+                    return None, False
+                try:
+                    raw = json.loads(row["value_json"])
+                except Exception:
+                    self.conn.execute("DELETE FROM advisor_kv_state WHERE key = ?", (key,))
+                    self.conn.commit()
+                    return None, False
+                self.conn.execute("DELETE FROM advisor_kv_state WHERE key = ?", (key,))
+                if not isinstance(raw, dict):
+                    self.conn.commit()
+                    return None, False
+                exp_raw = raw.get("expires_at_utc")
+                if not exp_raw:
+                    self.conn.commit()
+                    return None, False
+                try:
+                    exp_dt = parse_iso_utc(str(exp_raw))
+                except ValueError:
+                    self.conn.commit()
+                    return None, False
+                if exp_dt <= now_dt:
+                    self.conn.commit()
+                    return None, True
+                self.conn.commit()
+                return dict(raw), False
+            except Exception:
+                if self.conn.in_transaction:
+                    self.conn.rollback()
+                raise
+
+    def restore_pending_grade(
+        self,
+        chat_id: str,
+        record: Mapping[str, Any],
+        *,
+        now_utc: datetime,
+    ) -> None:
+        """Restore a consumed pending_grade:<chat_id> record without overwriting a newer one."""
+        key = pending_grade_kv_key(chat_id)
+        ts = now_utc.astimezone(timezone.utc)
+        with self._lock, self.conn:
+            self.conn.execute(
+                """
+                INSERT OR IGNORE INTO advisor_kv_state (key, value_json, updated_at_utc)
+                VALUES (?, ?, ?)
+                """,
+                (key, json.dumps(dict(record)), to_iso_utc(ts)),
+            )
 
     def clear_pending_grade(self, chat_id: str) -> None:
         self.delete_kv(pending_grade_kv_key(chat_id))

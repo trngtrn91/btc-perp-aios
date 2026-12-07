@@ -14,7 +14,8 @@ export function formatUsd(n: number): string {
 }
 
 export function formatSignedUsd(n: number): string {
-  const safe = Math.abs(n) < 0.005 ? 0 : n;
+  const finite = Number.isFinite(n) ? n : 0;
+  const safe = Math.abs(finite) < 0.005 ? 0 : finite;
   const sign = safe >= 0 ? "+" : "-";
   return `${sign}$${Math.abs(safe).toLocaleString("en-US", {
     minimumFractionDigits: 2,

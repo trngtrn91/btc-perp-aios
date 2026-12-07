@@ -195,25 +195,6 @@ def format_open_book_closed(
     )
 
 
-def format_stale_bar_skipped(item: Mapping[str, Any], *, playbook_label: str | None = None) -> str:
-    symbol = str(item.get("symbol", "UNKNOWN")).upper()
-    reason = str(item.get("blocking_reason", "STALE_BAR_MISSED_CLOSE"))
-    bar_close_ms = int(item.get("bar_close_ms", 0) or 0)
-    bar_dt = (
-        datetime.fromtimestamp(bar_close_ms / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-        if bar_close_ms > 0
-        else "unknown"
-    )
-    prefix = f"[{playbook_label}] " if playbook_label else ""
-    return "\n".join(
-        [
-            f"{prefix}CORE SCAN | STALE BAR SKIPPED",
-            f"{symbol} | {reason}",
-            f"Bar Close: {bar_dt} (laptop sleep / late wake — entry skipped safely)",
-        ]
-    )
-
-
 def _core_state_key(pos: Mapping[str, Any]) -> str:
     return f"{pos['pos_key']}:{int(pos.get('opened_at_ms', 0) or 0)}"
 
@@ -334,6 +315,7 @@ class OpenBookWatcher:
             return state
 
         self.db.update_kv_atomic(OPEN_BOOK_WATCHER_KV_KEY, _mut, now_utc=now_utc)
+        print(f"[advisor.open_book_watcher] diagnostic skip logged silently: {skip_key}", flush=True)
 
     def _commit_event(
         self,

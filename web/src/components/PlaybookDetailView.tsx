@@ -409,7 +409,7 @@ export function PlaybookDetailView({ detail }: { detail: PlaybookDetailResponse 
           {closedTrades.length > 0 ? (
             <span
               className={`font-mono-tech tabular-nums border px-2 py-0.5 text-[10px] font-medium ${
-                closedNetPnl >= 0
+                closedNetPnl > -0.005
                   ? "border-emerald-300 bg-emerald-50 text-[#059669]"
                   : "border-rose-300 bg-rose-50 text-[#e11d48]"
               }`}
