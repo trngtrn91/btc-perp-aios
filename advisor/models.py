@@ -37,6 +37,8 @@ class ParsedSignal:
     leverage: float | None = None
     confidence: float = 0.0
     notes: str = ""
+    dca_levels: tuple[float, ...] = ()
+    image_unpriced: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

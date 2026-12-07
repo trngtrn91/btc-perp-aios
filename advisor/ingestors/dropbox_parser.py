@@ -19,7 +19,13 @@ from advisor.config import (
     YT_INTEL_TTL_HOURS,
 )
 from advisor.grader import normalize_symbol
-from advisor.ingestors.signal_extractor import _to_pos_float, extract_explicit_levels
+from advisor.ingestors.signal_extractor import (
+    MAX_IMAGE_BYTES,
+    _to_pos_float,
+    build_image_parts_for_llm as _build_image_parts_for_llm,
+    detect_image_mime as _detect_image_mime,
+    extract_explicit_levels,
+)
 from advisor.llm_client import LLMClient, LLMQuotaExceededError
 from advisor.models import Direction, IntelBias, IntelItem, IntelSourceType
 
@@ -27,7 +33,6 @@ ALLOWED_X_HOSTS = frozenset({"x.com", "www.x.com", "twitter.com", "www.twitter.c
 ALLOWED_YT_HOSTS = frozenset({"youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be"})
 ALLOWED_FETCH_HOSTS = ALLOWED_X_HOSTS | ALLOWED_YT_HOSTS | frozenset({"publish.x.com", "r.jina.ai"})
 ALLOWED_IMAGE_HOSTS = frozenset({"pbs.twimg.com", "ton.twimg.com"})
-MAX_IMAGE_BYTES = 5 * 1024 * 1024
 IMAGE_FETCH_TIMEOUT_SEC = 10
 
 _URL_RE = re.compile(r"https?://[^\s<>'\"]+")
@@ -140,17 +145,7 @@ def extract_x_image_urls(raw_text: str) -> list[str]:
     return seen
 
 
-def _detect_image_mime(data: bytes, content_type: str = "") -> str | None:
-    _ = content_type  # Strictly validate magic bytes; never trust untrusted HTTP Content-Type
-    if data.startswith(b"\x89PNG\r\n\x1a\n"):
-        return "image/png"
-    if data.startswith(b"\xff\xd8\xff"):
-        return "image/jpeg"
-    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
-        return "image/webp"
-    if data.startswith((b"GIF87a", b"GIF89a")):
-        return "image/gif"
-    return None
+# Image MIME / Part helpers imported from signal_extractor.py
 
 
 def default_http_get_image_bytes(
@@ -231,17 +226,7 @@ def _validate_intel_json(
     return ticker, bias, key_levels, timeframe, summary, ttl
 
 
-def _build_image_parts_for_llm(images: list[tuple[bytes, str]]) -> list[Any]:
-    """Wrap image bytes as google.genai.types.Part.from_bytes when installed, else (bytes, mime) tuples."""
-    try:
-        from google.genai import types as genai_types  # type: ignore[import-not-found]
-
-        return [
-            genai_types.Part.from_bytes(data=raw_bytes, mime_type=mime)
-            for raw_bytes, mime in images
-        ]
-    except Exception:
-        return list(images)
+# Part wrapping helper imported from signal_extractor.py
 
 
 def ingest_dropbox_url(

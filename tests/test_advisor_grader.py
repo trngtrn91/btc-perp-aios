@@ -674,6 +674,65 @@ class TestAdvisorGrader(unittest.TestCase):
         r_pct, h_cap = resolve_h1_risk_and_heat(_core_state(h1_tier="BRAKE_2_5PCT"))
         self.assertEqual((r_pct, h_cap), (2.5, 5.0))
 
+    def test_out_of_scope_typo_stop_and_grade_btc_short_pass(self) -> None:
+        from advisor.ingestors.signal_extractor import extract_signal_from_text_and_image
+
+        now = datetime(2026, 12, 5, 12, 0, tzinfo=timezone.utc)
+        # 1) Non-Core-6 symbol with caption stop typo: Long woo @ 0.00850, Stops 0.0767
+        woo_sig = ParsedSignal(
+            is_trade_signal=True,
+            raw_ticker="woo",
+            symbol="WOOUSDT",
+            direction="LONG",
+            entry_low=0.00850,
+            entry_high=0.00850,
+            stop_loss=0.0767,
+            confidence=0.9,
+        )
+        ev_woo = grade_signal(
+            woo_sig,
+            market=_market("WOOUSDT", live_price=0.00850),
+            core_state=_core_state(),
+            macro_eval=_macro("ALLOW"),
+            source_label="TG:Group",
+            now_utc=now,
+        )
+        self.assertEqual(ev_woo.grade, "REJECT")
+        self.assertIn("UNIVERSE_OUT_OF_SCOPE", ev_woo.reject_reasons)
+        self.assertIn("INVALID_STOP_SIDE", ev_woo.reject_reasons)
+
+        # 2) /grade BTCUSDT SHORT EP: 46600, SL: 48800, TP: 38500 -> SL% = 4.72%, PASS
+        parsed_short = extract_signal_from_text_and_image(
+            "/grade BTCUSDT SHORT EP: 46600, SL: 48800, TP: 38500",
+            image_bytes=None,
+            mime_type=None,
+        )
+        self.assertEqual(parsed_short.symbol, "BTCUSDT")
+        self.assertEqual(parsed_short.direction, "SHORT")
+        self.assertEqual(parsed_short.entry_low, 46600.0)
+        self.assertEqual(parsed_short.stop_loss, 48800.0)
+        self.assertEqual(parsed_short.take_profit, 38500.0)
+
+        bear_btc = _market(
+            "BTCUSDT",
+            live_price=46600.0,
+            ema50_4h=45000.0,
+            ema150_4h=47500.0,
+            atr14_4h_pct=2.5,
+            fr_z=0.1,
+        )
+        ev_short = grade_signal(
+            parsed_short,
+            market=bear_btc,
+            core_state=_core_state(equity_usdt=10000.0),
+            macro_eval=_macro("ALLOW"),
+            source_label="DropBox:/grade",
+            now_utc=now,
+        )
+        self.assertEqual(ev_short.grade, "PASS")
+        assert ev_short.card is not None
+        self.assertAlmostEqual(ev_short.card.sl_distance_pct, 4.72, places=2)
+
 
 if __name__ == "__main__":
     unittest.main()

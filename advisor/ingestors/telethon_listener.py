@@ -10,11 +10,58 @@ from typing import Any, Protocol
 from advisor.card_formatter import format_manual_card
 from advisor.config import AdvisorConfig, SIGNAL_TTL_HOURS
 from advisor.grader import grade_signal, normalize_symbol
-from advisor.ingestors.signal_extractor import extract_trade_signal, passes_signal_prefilter
+from advisor.ingestors.signal_extractor import (
+    MAX_IMAGE_BYTES,
+    detect_image_mime,
+    extract_signal_from_text_and_image,
+    extract_trade_signal,
+    passes_signal_prefilter,
+)
 from advisor.llm_client import LLMClient
 from advisor.market_context import MarketContextProvider
 from advisor.models import ParsedSignal
 from advisor.storage import AdvisorDB, ReadOnlyCoreReader
+
+
+def passes_telethon_media_prefilter(text: str, *, has_photo: bool) -> bool:
+    """Allow signal-prefiltered captions or captionless chart photos from watched groups."""
+    if not has_photo:
+        return passes_signal_prefilter(text)
+    clean = (text or "").strip()
+    return (not clean) or passes_signal_prefilter(clean)
+
+
+async def download_telethon_photo_bytes(
+    message: Any,
+    *,
+    max_bytes: int = MAX_IMAGE_BYTES,
+    timeout_sec: float = 15.0,
+) -> tuple[bytes | None, str | None]:
+    """Download a Telethon message photo in memory (read-only) with timeout, <=5MB & magic-byte guards."""
+    if getattr(message, "photo", None) is None:
+        return None, None
+    try:
+        raw = await asyncio.wait_for(message.download_media(file=bytes), timeout=timeout_sec)
+        if not isinstance(raw, (bytes, bytearray)):
+            return None, None
+        raw_bytes = bytes(raw)
+        if not raw_bytes or len(raw_bytes) > max_bytes:
+            print(
+                f"[advisor.listen] photo download degraded (size={len(raw_bytes)} exceeds {max_bytes})",
+                flush=True,
+            )
+            return None, None
+        mime = detect_image_mime(raw_bytes)
+        if not mime:
+            print("[advisor.listen] photo download degraded (unsupported image magic bytes)", flush=True)
+            return None, None
+        return raw_bytes, mime
+    except TimeoutError:
+        print(f"[advisor.listen] photo download degraded (timeout > {timeout_sec:.0f}s)", flush=True)
+        return None, None
+    except Exception as exc:
+        print(f"[advisor.listen] photo download degraded ({exc})", flush=True)
+        return None, None
 
 
 class DMDispatcher(Protocol):
@@ -48,23 +95,26 @@ class TelethonSignalProcessor:
         chat_name: str,
         message_id: str,
         text: str,
+        image_bytes: bytes | None = None,
+        mime_type: str | None = None,
         now_utc: datetime | None = None,
     ) -> dict[str, Any]:
         now = (now_utc or datetime.now(tz=timezone.utc)).astimezone(timezone.utc)
         cid = str(chat_id)
         mid = str(message_id)
+        has_photo = image_bytes is not None
 
         if self.db.has_signal(cid, mid):
             return {"status": "DUPLICATE", "grade": None}
 
-        if not passes_signal_prefilter(text):
+        if not passes_telethon_media_prefilter(text, has_photo=has_photo):
             ignored_sig = ParsedSignal(is_trade_signal=False, confidence=0.0, notes="prefilter_drop")
             self.db.record_signal(
                 source_type="TELETHON",
                 source_chat_id=cid,
                 source_chat_name=chat_name,
                 source_message_id=mid,
-                raw_text=text[:2000],
+                raw_text=(text or "")[:2000],
                 parsed_signal=ignored_sig,
                 grade="IGNORED",
                 reject_reasons=[],
@@ -79,7 +129,35 @@ class TelethonSignalProcessor:
         ):
             return {"status": "RATE_LIMITED", "grade": None}
 
-        parsed = extract_trade_signal(text, llm_client=self.llm_client)
+        parsed = (
+            extract_signal_from_text_and_image(
+                text,
+                image_bytes,
+                mime_type,
+                llm_client=self.llm_client,
+            )
+            if has_photo
+            else extract_trade_signal(text, llm_client=self.llm_client)
+        )
+        if parsed.image_unpriced:
+            self.db.record_signal(
+                source_type="TELETHON",
+                source_chat_id=cid,
+                source_chat_name=chat_name,
+                source_message_id=mid,
+                raw_text=(text or "[Telegram Photo]")[:2000],
+                parsed_signal=parsed,
+                grade="IGNORED",
+                reject_reasons=(),
+                market_snapshot={},
+                created_at_utc=now,
+                expires_at_utc=now + timedelta(hours=SIGNAL_TTL_HOURS),
+            )
+            return {
+                "status": "IGNORED_UNPRICED",
+                "grade": "IGNORED",
+                "reason": "INTEL_ONLY: unlabeled chart screenshot",
+            }
         norm_sym = normalize_symbol(parsed.symbol or parsed.raw_ticker)
         market = None
         if norm_sym and parsed.is_trade_signal:
@@ -108,7 +186,7 @@ class TelethonSignalProcessor:
             source_chat_id=cid,
             source_chat_name=chat_name,
             source_message_id=mid,
-            raw_text=text[:2000],
+            raw_text=(text or "[Telegram Photo]")[:2000],
             parsed_signal=parsed,
             grade=evaluation.grade,
             reject_reasons=evaluation.reject_reasons,
@@ -247,7 +325,9 @@ async def run_telethon_listener(config: AdvisorConfig, processor: TelethonSignal
     @client.on(events.NewMessage())
     async def _on_new_message(event: Any) -> None:
         text = str(getattr(event, "raw_text", "") or "").strip()
-        if not text:
+        msg_obj = getattr(event, "message", event)
+        has_photo = bool(getattr(event, "photo", None) or getattr(msg_obj, "photo", None))
+        if not text and not has_photo:
             return
         watch_chats = await _current_watch_chats()
         if not watch_chats:
@@ -264,6 +344,12 @@ async def run_telethon_listener(config: AdvisorConfig, processor: TelethonSignal
             getattr(chat, "title", None) or (chat_usernames[0] if chat_usernames else "") or ""
         )
         mid = str(getattr(event, "id", ""))
+        if await asyncio.to_thread(processor.db.has_signal, cid, mid):
+            return
+        image_bytes: bytes | None = None
+        mime_type: str | None = None
+        if has_photo and passes_telethon_media_prefilter(text, has_photo=True):
+            image_bytes, mime_type = await download_telethon_photo_bytes(msg_obj)
         try:
             res = await asyncio.to_thread(
                 processor.process_message,
@@ -271,6 +357,8 @@ async def run_telethon_listener(config: AdvisorConfig, processor: TelethonSignal
                 chat_name=chat_title,
                 message_id=mid,
                 text=text,
+                image_bytes=image_bytes,
+                mime_type=mime_type,
             )
             if isinstance(res, dict) and res.get("status") == "RATE_LIMITED":
                 print(

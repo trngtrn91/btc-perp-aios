@@ -1,0 +1,38 @@
+{
+  "feature": "tg-screenshot-vision",
+  "branch": "feat/tg-screenshot-vision",
+  "spec": "docs/specs/tg-screenshot-vision.md",
+  "frozen_paths": [
+    "engine/",
+    "config/",
+    "web/",
+    "data/paper_state.json",
+    "data/state.sqlite"
+  ],
+  "slices": [
+    {
+      "id": "slice-1-multimodal-extractor-and-grader",
+      "title": "Shared multimodal extractor, DCA ordinal guard, plural stops, and out-of-scope stop-side guard",
+      "allowed_files": [
+        "advisor/models.py",
+        "advisor/ingestors/signal_extractor.py",
+        "advisor/ingestors/dropbox_parser.py",
+        "advisor/grader.py",
+        "tests/test_advisor_signal_extractor.py",
+        "tests/test_advisor_grader.py"
+      ],
+      "verify_cmd": "python -m unittest tests.test_advisor_signal_extractor tests.test_advisor_grader tests.test_advisor_dropbox -v"
+    },
+    {
+      "id": "slice-2-telethon-and-dropbox-photos",
+      "title": "Telethon group photo download and Drop-Box Bot message.photo multimodal ingestion",
+      "allowed_files": [
+        "advisor/ingestors/telethon_listener.py",
+        "advisor/ingestors/telegram_bot.py",
+        "tests/test_advisor_telethon_listener.py",
+        "tests/test_advisor_dropbox.py"
+      ],
+      "verify_cmd": "python -m unittest tests.test_advisor_telethon_listener tests.test_advisor_dropbox tests.test_advisor_guardrails -v"
+    }
+  ]
+}
