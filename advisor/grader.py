@@ -123,12 +123,38 @@ def grade_signal(
                 detail=f"{norm_sym} not in Core-6 {V32_CTA_CORE_PROFILE.core_symbols}",
             )
         )
+        reject_reasons: list[str] = ["UNIVERSE_OUT_OF_SCOPE"]
+        # Catch explicit caption/screenshot stop-side typos even on out-of-scope symbols
+        if (
+            direction in ("LONG", "SHORT")
+            and parsed.stop_loss is not None
+            and parsed.stop_loss > 0
+            and (parsed.entry_low or parsed.entry_high)
+        ):
+            e_lo = parsed.entry_low if parsed.entry_low and parsed.entry_low > 0 else parsed.entry_high
+            e_hi = parsed.entry_high if parsed.entry_high and parsed.entry_high > 0 else parsed.entry_low
+            if e_lo is not None and e_hi is not None and e_lo > 0 and e_hi > 0:
+                ref_entry = 0.5 * (e_lo + e_hi)
+                sl_px = float(parsed.stop_loss)
+                bad_short = direction == "SHORT" and sl_px <= ref_entry
+                bad_long = direction == "LONG" and sl_px >= ref_entry
+                if bad_short or bad_long:
+                    expected_side = ">" if direction == "SHORT" else "<"
+                    gates.append(
+                        GateCheckResult(
+                            gate_id="G4_STOP_SIDE",
+                            passed=False,
+                            reason_code="INVALID_STOP_SIDE",
+                            detail=f"{direction} stop {sl_px} must be {expected_side} entry {ref_entry}",
+                        )
+                    )
+                    reject_reasons.append("INVALID_STOP_SIDE")
         return GradeEvaluation(
             grade="REJECT",
             symbol=norm_sym,
             direction=direction,
             gate_results=tuple(gates),
-            reject_reasons=("UNIVERSE_OUT_OF_SCOPE",),
+            reject_reasons=tuple(reject_reasons),
             warnings=(),
             card=None,
             market_snapshot=market.to_dict() if market else {},

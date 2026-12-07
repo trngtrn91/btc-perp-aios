@@ -4,21 +4,47 @@ import unittest
 
 from advisor.ingestors.signal_extractor import (
     extract_explicit_levels,
+    extract_signal_from_text_and_image,
     extract_trade_signal,
     parse_signal_deterministic_fallback,
     passes_signal_prefilter,
 )
-from advisor.llm_client import GeminiRESTClient
+from advisor.llm_client import GeminiRESTClient, LLMQuotaExceededError
 
 
 class _FakeLLM:
-    def __init__(self, payload: dict[str, object] | None = None, raise_err: bool = False) -> None:
+    def __init__(
+        self,
+        payload: dict[str, object] | None = None,
+        raise_err: bool = False,
+        raise_quota: bool = False,
+    ) -> None:
         self.payload = payload or {}
         self.raise_err = raise_err
+        self.raise_quota = raise_quota
         self.prompts: list[str] = []
+        self.image_calls: list[list[object]] = []
 
     def extract_json(self, system_prompt: str, user_content: str, *, max_chars: int = 2000) -> dict[str, object]:
         self.prompts.append(user_content[:max_chars])
+        if self.raise_quota:
+            raise LLMQuotaExceededError("Daily LLM quota reached")
+        if self.raise_err:
+            raise RuntimeError("LLM failure")
+        return self.payload
+
+    def extract_json_with_images(
+        self,
+        system_prompt: str,
+        user_content: str,
+        images: list[object],
+        *,
+        max_chars: int = 8000,
+    ) -> dict[str, object]:
+        self.prompts.append(user_content[:max_chars])
+        self.image_calls.append(list(images))
+        if self.raise_quota:
+            raise LLMQuotaExceededError("Daily LLM quota reached")
         if self.raise_err:
             raise RuntimeError("LLM failure")
         return self.payload
@@ -206,6 +232,132 @@ class TestAdvisorSignalExtractor(unittest.TestCase):
             self.assertEqual(p_fast.stop_loss, 48800.0)
             self.assertEqual(p_fast.take_profit, 38500.0)
         self.assertEqual(exploding_llm.prompts, [])
+
+    def test_multimodal_cmp_binance_screenshot_and_dca_levels(self) -> None:
+        png_bytes = b"\x89PNG\r\n\x1a\n" + b"fake-binance-card"
+        llm = _FakeLLM(
+            {
+                "is_trade_signal": True,
+                "ticker": "BTCUSDT",
+                "direction": "LONG",
+                "entry_price": 46880.6,
+                "dca_levels": [45600, 44500],
+                "stop_loss": None,
+                "take_profit": None,
+                "leverage": 10,
+                "has_legible_price_axis": True,
+                "confidence": 0.93,
+                "notes": "Binance Futures position screenshot entry 46880.6; 2nd EP 45600; 3rd EP 44500",
+            }
+        )
+        caption = "Long $BTC @ CMP\n2nd EP - 45600\n3rd EP - 44500"
+        parsed = extract_signal_from_text_and_image(
+            caption,
+            png_bytes,
+            "image/png",
+            llm_client=llm,
+        )
+        self.assertTrue(parsed.is_trade_signal)
+        self.assertEqual(parsed.symbol, "BTCUSDT")
+        self.assertEqual(parsed.direction, "LONG")
+        self.assertAlmostEqual(parsed.entry_low or 0.0, 46880.6, places=2)
+        self.assertAlmostEqual(parsed.entry_high or 0.0, 46880.6, places=2)
+        self.assertEqual(parsed.dca_levels, (45600.0, 44500.0))
+        self.assertFalse(parsed.image_unpriced)
+        self.assertEqual(len(llm.image_calls), 1)
+
+        # Deterministic fallback must NOT overwrite primary @ CMP entry with 2nd EP 45600
+        det = parse_signal_deterministic_fallback(caption)
+        self.assertTrue(det.is_trade_signal)
+        self.assertEqual(det.symbol, "BTCUSDT")
+        self.assertEqual(det.direction, "LONG")
+        self.assertIsNone(det.entry_low)
+        self.assertIsNone(det.entry_high)
+        self.assertEqual(det.dca_levels, (45600.0, 44500.0))
+
+    def test_multimodal_plural_stops_and_caption_typo_screenshot(self) -> None:
+        jpeg_bytes = b"\xff\xd8\xff\xe0" + b"fake-woo-card"
+        llm = _FakeLLM(
+            {
+                "is_trade_signal": True,
+                "ticker": "WOO",
+                "direction": "LONG",
+                "entry_price": 0.00850,
+                "stop_loss": 0.0767,
+                "take_profit": None,
+                "has_legible_price_axis": True,
+                "confidence": 0.90,
+                "notes": "Entry Price 0.00850; caption Stops 0.0767",
+            }
+        )
+        caption = "Long woo\nStops 0.0767"
+        parsed = extract_signal_from_text_and_image(
+            caption,
+            jpeg_bytes,
+            "image/jpeg",
+            llm_client=llm,
+        )
+        self.assertTrue(parsed.is_trade_signal)
+        self.assertEqual(parsed.symbol, "WOOUSDT")
+        self.assertEqual(parsed.direction, "LONG")
+        self.assertAlmostEqual(parsed.entry_low or 0.0, 0.00850, places=6)
+        self.assertAlmostEqual(parsed.stop_loss or 0.0, 0.0767, places=6)
+
+        lvls = extract_explicit_levels(caption)
+        self.assertAlmostEqual(lvls["stop_loss"] or 0.0, 0.0767, places=6)
+        det = parse_signal_deterministic_fallback("Long $WOO\nStops 0.0767")
+        self.assertEqual(det.symbol, "WOOUSDT")
+        self.assertAlmostEqual(det.stop_loss or 0.0, 0.0767, places=6)
+
+    def test_multimodal_unlabeled_chart_anti_hallucination_and_degradation(self) -> None:
+        png_bytes = b"\x89PNG\r\n\x1a\n" + b"unlabeled-chart"
+        # Simulate LLM violating rule by guessing prices despite has_legible_price_axis=False
+        llm_unlabeled = _FakeLLM(
+            {
+                "is_trade_signal": False,
+                "ticker": "$BTC",
+                "direction": "LONG",
+                "entry_price": 45123.0,
+                "stop_loss": 44000.0,
+                "take_profit": 49000.0,
+                "has_legible_price_axis": False,
+                "confidence": 0.3,
+                "notes": "chart has unlabeled lines only",
+            }
+        )
+        parsed = extract_signal_from_text_and_image(
+            "Watching $BTC chart setup here",
+            png_bytes,
+            "image/png",
+            llm_client=llm_unlabeled,
+        )
+        self.assertFalse(parsed.is_trade_signal)
+        self.assertTrue(parsed.image_unpriced)
+        self.assertIsNone(parsed.entry_low)
+        self.assertIsNone(parsed.entry_high)
+        self.assertIsNone(parsed.stop_loss)
+        self.assertIsNone(parsed.take_profit)
+
+        # Bad magic bytes or quota exceeded degrade cleanly to text-only deterministic
+        llm_quota = _FakeLLM(raise_quota=True)
+        degraded = extract_signal_from_text_and_image(
+            "Shorting $BTC now. SL: $48.8K, TP: $38.5K",
+            b"not-an-image",
+            "image/png",
+            llm_client=llm_quota,
+        )
+        self.assertTrue(degraded.is_trade_signal)
+        self.assertEqual(degraded.stop_loss, 48800.0)
+        self.assertEqual(degraded.take_profit, 38500.0)
+
+        with self.assertRaises(LLMQuotaExceededError):
+            extract_signal_from_text_and_image(
+                "Shorting $BTC now. SL: $48.8K, TP: $38.5K",
+                png_bytes,
+                "image/png",
+                llm_client=llm_quota,
+                reraise_quota_error=True,
+            )
 
 
 if __name__ == "__main__":
