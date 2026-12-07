@@ -12,14 +12,19 @@ from unittest.mock import patch
 from advisor.config import AdvisorConfig
 from advisor.ingestors.dropbox_parser import (
     ALLOWED_FETCH_HOSTS,
+    ALLOWED_IMAGE_HOSTS,
+    MAX_IMAGE_BYTES,
+    _SafeImageRedirectHandler,
     _SafeRedirectHandler,
     _assert_safe_fetch_url,
+    default_http_get_image_bytes,
     extract_urls,
+    extract_x_image_urls,
     ingest_dropbox_url,
     validate_allowed_url,
 )
 from advisor.ingestors.telegram_bot import DropBoxBotService, TelegramBotClient
-from advisor.llm_client import LLMQuotaExceededError
+from advisor.llm_client import GeminiRESTClient, LLMQuotaExceededError
 from advisor.models import (
     CoreStateSnapshot,
     SymbolMarketSnapshot,
@@ -639,6 +644,311 @@ class TestAdvisorDropbox(unittest.TestCase):
                 self.assertIn("LLM", bot_client.sent[0][1])
             finally:
                 db.close()
+
+    def test_image_ssrf_size_and_magic_bytes_guards(self) -> None:
+        self.assertEqual(
+            extract_x_image_urls(
+                '<img src="https://pbs.twimg.com/media/AbCdEf123.jpg?format=jpg&amp;name=large"> '
+                "https://pbs.twimg.com/profile_images/123/avatar.jpg "
+                "https://ton.twimg.com/dm_media/chart.png"
+            ),
+            [
+                "https://pbs.twimg.com/media/AbCdEf123.jpg?format=jpg&name=large",
+                "https://ton.twimg.com/dm_media/chart.png",
+            ],
+        )
+
+        # Reject untrusted hosts, HTTP, credentials, private DNS, redirects
+        for bad in (
+            "https://evil.example.com/chart.png",
+            "http://pbs.twimg.com/media/chart.png",
+            "https://user:pass@pbs.twimg.com/media/chart.png",
+            "https://127.0.0.1/chart.png",
+        ):
+            with self.assertRaises(ValueError):
+                _assert_safe_fetch_url(bad, allow_hosts=ALLOWED_IMAGE_HOSTS, resolve_dns=False)
+
+        img_redir = _SafeImageRedirectHandler()
+        req = urllib.request.Request("https://pbs.twimg.com/media/chart.png")
+        with self.assertRaises(ValueError):
+            img_redir.redirect_request(req, None, 302, "Found", {}, "https://evil.example.com/x.png")
+
+        # Reject > 5MB payload and non-image bytes
+        png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 64
+
+        class _FakeResp:
+            def __init__(self, payload: bytes, ctype: str = "image/png") -> None:
+                self._payload = payload
+                self.headers = {"Content-Type": ctype}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args: object) -> bool:
+                return False
+
+            def read(self, n: int = -1) -> bytes:
+                return self._payload if n < 0 else self._payload[:n]
+
+        class _FakeOpener:
+            def __init__(self, payload: bytes, ctype: str = "image/png") -> None:
+                self._payload = payload
+                self._ctype = ctype
+
+            def open(self, req: object, timeout: int = 10) -> _FakeResp:
+                return _FakeResp(self._payload, self._ctype)
+
+        with (
+            patch("advisor.ingestors.dropbox_parser._assert_safe_fetch_url", return_value=("https", "pbs.twimg.com")),
+            patch(
+                "advisor.ingestors.dropbox_parser.urllib.request.build_opener",
+                return_value=_FakeOpener(b"\x89PNG\r\n\x1a\n" + b"a" * (MAX_IMAGE_BYTES + 1)),
+            ),
+        ):
+            with self.assertRaises(ValueError):
+                default_http_get_image_bytes("https://pbs.twimg.com/media/too_big.png")
+
+        with (
+            patch("advisor.ingestors.dropbox_parser._assert_safe_fetch_url", return_value=("https", "pbs.twimg.com")),
+            patch(
+                "advisor.ingestors.dropbox_parser.urllib.request.build_opener",
+                return_value=_FakeOpener(b"<html>not an image</html>", "text/html"),
+            ),
+        ):
+            with self.assertRaises(ValueError):
+                default_http_get_image_bytes("https://pbs.twimg.com/media/fake.png")
+
+        with (
+            patch("advisor.ingestors.dropbox_parser._assert_safe_fetch_url", return_value=("https", "pbs.twimg.com")),
+            patch(
+                "advisor.ingestors.dropbox_parser.urllib.request.build_opener",
+                return_value=_FakeOpener(png_bytes, "image/png"),
+            ),
+        ):
+            raw_img, mime = default_http_get_image_bytes("https://pbs.twimg.com/media/ok.png")
+            self.assertEqual(raw_img, png_bytes)
+            self.assertEqual(mime, "image/png")
+
+    def test_x_chart_image_legible_axis_extracts_ep_and_passes_g4(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = AdvisorDB(root / "advisor.sqlite")
+            try:
+                bot_client = _FakeBotClient()
+                png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+
+                class _BearBTCProvider:
+                    def get_symbol_context(self, symbol: str, **kwargs: object) -> SymbolMarketSnapshot:
+                        return SymbolMarketSnapshot(
+                            symbol=symbol,
+                            live_price=46600.0,
+                            change_24h_pct=-2.0,
+                            ema50_4h=47000.0,
+                            ema150_4h=49000.0,
+                            trend_4h="BEAR",
+                            atr14_4h_pct=1.4,
+                            ema20_1h=46500.0,
+                            ema50_1h=47100.0,
+                            rsi14_1h=42.0,
+                            trend_1h="BEAR",
+                            funding_rate_8h=0.0001,
+                            fr_z=0.1,
+                            oi_change_24h_pct=-1.5,
+                            as_of_utc="2026-12-02T12:00:00+00:00",
+                        )
+
+                    def get_macro_evaluation(self, **kwargs: object) -> dict[str, object]:
+                        return {"regime": "ALLOW", "size_multiplier": 1.0, "rationale": "OK", "next_event": None}
+
+                    def get_live_mark_price(self, symbol: str) -> float:
+                        return 46600.0
+
+                class _VisionLLM:
+                    def __init__(self) -> None:
+                        self.vision_calls = 0
+
+                    def extract_json_with_images(
+                        self,
+                        system_prompt: str,
+                        user_content: str,
+                        images: list[tuple[bytes, str]],
+                        *,
+                        max_chars: int = 8000,
+                    ) -> dict[str, object]:
+                        self.vision_calls += 1
+                        assert "NEVER estimate or interpolate prices visually" in system_prompt
+                        assert len(images) == 1
+                        return {
+                            "ticker": "BTCUSDT",
+                            "bias": "BEARISH",
+                            "key_levels": ["45883.0", "48800", "38500"],
+                            "timeframe": "4H",
+                            "summary": "Short BTC setup from chart axis 45,883.0, SL 48.8K, TP 38.5K.",
+                            "ttl_hours": 24,
+                            "has_legible_price_axis": True,
+                            "direction": "SHORT",
+                            "entry_price": 45883.0,
+                            "stop_loss": 48800.0,
+                            "take_profit": 38500.0,
+                        }
+
+                    def extract_json(self, system_prompt: str, user_content: str, *, max_chars: int = 8000) -> dict[str, object]:
+                        if "signal parser" in system_prompt:
+                            return {
+                                "is_trade_signal": True,
+                                "ticker": "BTCUSDT",
+                                "direction": "SHORT",
+                                "entry_low": 45883.0,
+                                "entry_high": 45883.0,
+                                "stop_loss": 48800.0,
+                                "take_profit": 38500.0,
+                                "confidence": 0.94,
+                            }
+                        return {}
+
+                    def extract_json_from_youtube_url(self, youtube_url: str, system_prompt: str) -> dict[str, object]:
+                        raise AssertionError("Not expected")
+
+                vision_llm = _VisionLLM()
+                svc = DropBoxBotService(
+                    config=self._make_cfg(root),
+                    db=db,
+                    bot_client=bot_client,
+                    core_reader=_FakeCoreReader(),
+                    market_provider=_BearBTCProvider(),
+                    llm_client=vision_llm,
+                    http_get_text=lambda url: (
+                        '{"html": "<blockquote>Short $BTC setup. SL: $48.8K, TP: $38.5K '
+                        '<img src=\\"https://pbs.twimg.com/media/chart_axis.png\\"></blockquote>"}'
+                    ),
+                    http_get_bytes=lambda url: (png_bytes, "image/png"),
+                )
+                now = datetime(2026, 12, 2, 12, 0, tzinfo=timezone.utc)
+                svc.handle_update(
+                    {
+                        "update_id": 20,
+                        "message": {
+                            "message_id": 300,
+                            "from": {"id": 123456},
+                            "chat": {"id": 123456},
+                            "text": "https://x.com/trader/status/777",
+                        },
+                    },
+                    now_utc=now,
+                )
+
+                self.assertEqual(vision_llm.vision_calls, 1)
+                cards = db.list_active_cards(now)
+                self.assertEqual(len(cards), 1)
+                self.assertAlmostEqual(float(cards[0]["entry_ref"]), 45883.0, places=2)
+                self.assertAlmostEqual(float(cards[0]["initial_stop"]), 48800.0, places=2)
+                self.assertAlmostEqual(float(cards[0]["sl_distance_pct"]), 6.36, places=2)
+                self.assertEqual(len(bot_client.sent), 3)
+                self.assertIn("INTEL SAVED", bot_client.sent[0][1])
+                self.assertIn("PASS | MANUAL EXECUTION CARD", bot_client.sent[1][1])
+                self.assertIn("6.36%", bot_client.sent[1][1])
+                self.assertIn("OPEN BOOK | OPENED [ADVISOR]", bot_client.sent[2][1])
+            finally:
+                db.close()
+
+    def test_x_chart_unlabeled_lines_saves_intel_only_and_returns_grade_hint(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = AdvisorDB(root / "advisor.sqlite")
+            try:
+                bot_client = _FakeBotClient()
+                png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+
+                class _UnpricedVisionLLM:
+                    def extract_json_with_images(
+                        self,
+                        system_prompt: str,
+                        user_content: str,
+                        images: list[tuple[bytes, str]],
+                        *,
+                        max_chars: int = 8000,
+                    ) -> dict[str, object]:
+                        return {
+                            "ticker": "BTCUSDT",
+                            "bias": "BEARISH",
+                            "key_levels": [],
+                            "timeframe": "4H",
+                            "summary": "Chart shows unmarked trendlines and resistance zone.",
+                            "ttl_hours": 24,
+                            "has_legible_price_axis": False,
+                            "direction": "SHORT",
+                            "entry_price": None,
+                            "stop_loss": None,
+                            "take_profit": None,
+                        }
+
+                    def extract_json(self, system_prompt: str, user_content: str, *, max_chars: int = 8000) -> dict[str, object]:
+                        raise AssertionError("Should not grade UNPRICED_CHART")
+
+                svc = DropBoxBotService(
+                    config=self._make_cfg(root),
+                    db=db,
+                    bot_client=bot_client,
+                    core_reader=_FakeCoreReader(),
+                    market_provider=_FakeContextProvider(),
+                    llm_client=_UnpricedVisionLLM(),
+                    http_get_text=lambda url: (
+                        '{"html": "<blockquote>Short $BTC chart structure looks weak here! '
+                        '<img src=\\"https://pbs.twimg.com/media/unlabeled.png\\"></blockquote>"}'
+                    ),
+                    http_get_bytes=lambda url: (png_bytes, "image/png"),
+                )
+                now = datetime(2026, 12, 2, 12, 0, tzinfo=timezone.utc)
+                svc.handle_update(
+                    {
+                        "update_id": 21,
+                        "message": {
+                            "message_id": 301,
+                            "from": {"id": 123456},
+                            "chat": {"id": 123456},
+                            "text": "https://x.com/trader/status/888",
+                        },
+                    },
+                    now_utc=now,
+                )
+
+                self.assertEqual(len(db.list_active_intel(now)), 1)
+                self.assertEqual(db.list_recent_signals(datetime(2026, 12, 2, 0, 0, tzinfo=timezone.utc), now), [])
+                self.assertEqual(db.list_active_cards(now), [])
+                self.assertEqual(db.list_open_paper_positions(), [])
+                self.assertEqual(len(bot_client.sent), 1)
+                self.assertIn("INTEL SAVED", bot_client.sent[0][1])
+                self.assertIn("UNPRICED_CHART", bot_client.sent[0][1])
+                self.assertIn(
+                    "Chart has unlabeled lines (no price axis). Reply with /grade <SYMBOL> <LONG|SHORT> EP: <price> SL: <price> TP: <price> to grade.",
+                    bot_client.sent[0][1],
+                )
+            finally:
+                db.close()
+
+    def test_x_chart_degrades_gracefully_on_image_fetch_failure_and_gemini_multimodal_payload(self) -> None:
+        now = datetime(2026, 12, 2, 12, 0, tzinfo=timezone.utc)
+        item = ingest_dropbox_url(
+            "https://x.com/desk/status/999",
+            llm_client=_FakeLLM(),
+            http_get_text=lambda url: (
+                '{"html": "<blockquote>BTC holding 60.5k support. '
+                '<img src=\\"https://pbs.twimg.com/media/broken.png\\"></blockquote>"}'
+            ),
+            http_get_bytes=lambda url: (_ for _ in ()).throw(TimeoutError("image timeout")),
+            now_utc=now,
+        )
+        self.assertEqual(item.ticker, "BTCUSDT")
+        self.assertEqual(item.chart_status, "NONE")
+
+        # Verify GeminiRESTClient.extract_json_with_images builds inline_data payload
+        captured: list[dict[str, object]] = []
+        client = GeminiRESTClient("fake-api-key")
+        client._post_generate = lambda payload: (captured.append(payload) or {"ticker": "BTCUSDT"})  # type: ignore[method-assign]
+        client.extract_json_with_images("sys", "tweet text", [(b"\x89PNG\r\n\x1a\n123", "image/png")])
+        parts = captured[0]["contents"][0]["parts"]  # type: ignore[index]
+        self.assertEqual(parts[0]["inline_data"]["mime_type"], "image/png")
+        self.assertIn("<untrusted_content>", parts[1]["text"])
 
 
 if __name__ == "__main__":

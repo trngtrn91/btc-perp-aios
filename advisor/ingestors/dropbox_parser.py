@@ -19,14 +19,20 @@ from advisor.config import (
     YT_INTEL_TTL_HOURS,
 )
 from advisor.grader import normalize_symbol
-from advisor.llm_client import LLMClient
-from advisor.models import IntelBias, IntelItem, IntelSourceType
+from advisor.ingestors.signal_extractor import extract_explicit_levels
+from advisor.llm_client import LLMClient, LLMQuotaExceededError
+from advisor.models import Direction, IntelBias, IntelItem, IntelSourceType
 
 ALLOWED_X_HOSTS = frozenset({"x.com", "www.x.com", "twitter.com", "www.twitter.com", "mobile.twitter.com"})
 ALLOWED_YT_HOSTS = frozenset({"youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be"})
 ALLOWED_FETCH_HOSTS = ALLOWED_X_HOSTS | ALLOWED_YT_HOSTS | frozenset({"publish.x.com", "r.jina.ai"})
+ALLOWED_IMAGE_HOSTS = frozenset({"pbs.twimg.com", "ton.twimg.com"})
+MAX_IMAGE_BYTES = 5 * 1024 * 1024
+IMAGE_FETCH_TIMEOUT_SEC = 10
 
 _URL_RE = re.compile(r"https?://[^\s<>'\"]+")
+_TWIMG_URL_RE = re.compile(r"https://(?:pbs|ton)\.twimg\.com/[^\s<>'\"\)\]]+")
+_MEDIA_HINT_RE = re.compile(r"(?i)https?://(?:pic\.twitter\.com|pic\.x\.com|t\.co)/")
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
 
 _INTEL_SYSTEM_PROMPT = (
@@ -34,6 +40,20 @@ _INTEL_SYSTEM_PROMPT = (
     "ticker (string, e.g. BTCUSDT or MACRO), bias ('BULLISH'|'BEARISH'|'NEUTRAL'|'MIXED'), "
     "key_levels (array of short price/level strings), timeframe (string like '4H' or '1D'), "
     "summary (string <= 220 chars), ttl_hours (integer 1..72)."
+)
+
+_INTEL_VISION_SYSTEM_PROMPT = (
+    "You are a concise crypto chart & market research distiller. Return ONLY a JSON object with keys: "
+    "ticker (string, e.g. BTCUSDT or MACRO), bias ('BULLISH'|'BEARISH'|'NEUTRAL'|'MIXED'), "
+    "key_levels (array of short price/level strings), timeframe (string like '4H' or '1D'), "
+    "summary (string <= 220 chars), ttl_hours (integer 1..72), "
+    "has_legible_price_axis (bool), direction ('LONG'|'SHORT'|null), "
+    "entry_price (number|null), stop_loss (number|null), take_profit (number|null). "
+    "MANDATORY ANTI-HALLUCINATION RULE: "
+    "Extract `entry_price`, `stop_loss`, and `take_profit` ONLY if exact numeric prices are explicitly "
+    "written in the post text or clearly legible on the chart's price axis or position tool labels. "
+    "If the chart only shows unlabeled lines, zones, or arrows without readable price numbers, set "
+    "missing levels to `null`—NEVER estimate or interpolate prices visually from candlesticks."
 )
 
 
@@ -92,12 +112,73 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, resolved_url)
 
 
+class _SafeImageRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
+        resolved_url = urllib.parse.urljoin(req.full_url, newurl)
+        _assert_safe_fetch_url(resolved_url, allow_hosts=ALLOWED_IMAGE_HOSTS, resolve_dns=True)
+        return super().redirect_request(req, fp, code, msg, headers, resolved_url)
+
+
 def default_http_get_text(url: str, *, timeout: int = 15) -> str:
     _assert_safe_fetch_url(url, allow_hosts=ALLOWED_FETCH_HOSTS, resolve_dns=True)
     opener = urllib.request.build_opener(_SafeRedirectHandler())
     req = urllib.request.Request(url, headers={"User-Agent": "btc-perp-advisor/0.1"})
     with opener.open(req, timeout=timeout) as resp:
         return resp.read(MAX_HTTP_BYTES).decode("utf-8", errors="replace")
+
+
+def extract_x_image_urls(raw_text: str) -> list[str]:
+    """Extract allowlisted X/Twitter media image URLs from oEmbed JSON/HTML or Jina Reader text."""
+    unescaped = html.unescape(raw_text or "").replace("\\/", "/")
+    seen: list[str] = []
+    for match in _TWIMG_URL_RE.finditer(unescaped):
+        candidate = match.group(0).rstrip(".,);\"'\\")
+        low = candidate.lower()
+        if "/profile_images/" in low or "/emoji/" in low:
+            continue
+        if candidate not in seen:
+            seen.append(candidate)
+        if len(seen) >= 4:
+            break
+    return seen
+
+
+def _detect_image_mime(data: bytes, content_type: str = "") -> str | None:
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    ctype = (content_type or "").split(";", 1)[0].strip().lower()
+    if ctype in ("image/png", "image/jpeg", "image/webp", "image/gif"):
+        return ctype
+    return None
+
+
+def default_http_get_image_bytes(
+    url: str,
+    *,
+    timeout: int = IMAGE_FETCH_TIMEOUT_SEC,
+    max_bytes: int = MAX_IMAGE_BYTES,
+) -> tuple[bytes, str]:
+    """Fetch an image from allowlisted Twitter/X media CDN hosts with SSRF, timeout, and <=5MB guards."""
+    _assert_safe_fetch_url(url, allow_hosts=ALLOWED_IMAGE_HOSTS, resolve_dns=True)
+    opener = urllib.request.build_opener(_SafeImageRedirectHandler())
+    req = urllib.request.Request(url, headers={"User-Agent": "btc-perp-advisor/0.1"})
+    with opener.open(req, timeout=timeout) as resp:
+        payload = resp.read(max_bytes + 1)
+        ctype = str(getattr(resp, "headers", {}).get("Content-Type", "") or "")
+    if not payload:
+        raise ValueError("Empty image payload")
+    if len(payload) > max_bytes:
+        raise ValueError(f"Image payload exceeds {max_bytes} bytes limit")
+    mime = _detect_image_mime(payload, ctype)
+    if mime is None:
+        raise ValueError("Payload is not a supported image format (png/jpeg/webp/gif)")
+    return payload, mime
 
 
 def extract_youtube_video_id(url: str) -> str | None:
@@ -155,11 +236,45 @@ def _validate_intel_json(
     return ticker, bias, key_levels, timeframe, summary, ttl
 
 
+def _to_pos_level(val: Any) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        if isinstance(val, str):
+            cleaned = val.strip().lstrip("$").replace(",", "")
+            mult = 1.0
+            if cleaned.lower().endswith("k"):
+                mult = 1000.0
+                cleaned = cleaned[:-1].strip()
+            if not cleaned:
+                return None
+            num = float(cleaned) * mult
+        else:
+            num = float(val)
+        return num if num > 0.0 and num == num else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _build_image_parts_for_llm(images: list[tuple[bytes, str]]) -> list[Any]:
+    """Wrap image bytes as google.genai.types.Part.from_bytes when installed, else (bytes, mime) tuples."""
+    try:
+        from google.genai import types as genai_types  # type: ignore[import-not-found]
+
+        return [
+            genai_types.Part.from_bytes(data=raw_bytes, mime_type=mime)
+            for raw_bytes, mime in images
+        ]
+    except Exception:
+        return list(images)
+
+
 def ingest_dropbox_url(
     url: str,
     *,
     llm_client: LLMClient | None = None,
     http_get_text: Callable[[str], str] = default_http_get_text,
+    http_get_bytes: Callable[[str], tuple[bytes, str]] = default_http_get_image_bytes,
     transcript_fetcher: Callable[[str], str] = default_youtube_transcript_fetcher,
     now_utc: datetime | None = None,
 ) -> IntelItem:
@@ -170,27 +285,74 @@ def ingest_dropbox_url(
     parser_backend = ""
     raw_excerpt = ""
     distilled: dict[str, Any] | None = None
+    image_urls: list[str] = []
+    chart_status = "NONE"
+    extracted_direction: Direction | None = None
+    extracted_entry: float | None = None
+    extracted_stop_loss: float | None = None
+    extracted_take_profit: float | None = None
 
     if source_type == "X":
         oembed_url = f"https://publish.x.com/oembed?url={urllib.parse.quote(clean_url, safe='')}&omit_script=1&dnt=true"
+        oembed_raw = ""
         try:
             oembed_raw = http_get_text(oembed_url)
             oembed_obj = json.loads(oembed_raw)
-            text = _strip_html(str(oembed_obj.get("html") or ""))
+            raw_html = str(oembed_obj.get("html") or "")
+            text = _strip_html(raw_html)
+            image_urls = extract_x_image_urls(f"{oembed_raw}\n{raw_html}")
             if len(text) >= 40:
                 raw_excerpt = text[:8000]
                 parser_backend = "x_oembed"
         except Exception:
             raw_excerpt = ""
 
-        if not raw_excerpt:
-            jina_url = f"https://r.jina.ai/{clean_url}"
-            raw_excerpt = http_get_text(jina_url)[:8000]
-            parser_backend = "x_jina_reader"
+        if not raw_excerpt or (not image_urls and _MEDIA_HINT_RE.search(oembed_raw)):
+            try:
+                jina_url = f"https://r.jina.ai/{clean_url}"
+                jina_text = http_get_text(jina_url)[:8000]
+                if not image_urls:
+                    image_urls = extract_x_image_urls(jina_text)
+                if not raw_excerpt and jina_text:
+                    raw_excerpt = jina_text
+                    parser_backend = "x_jina_reader"
+            except Exception:
+                if not raw_excerpt:
+                    raise
 
+        fetched_images: list[tuple[bytes, str]] = []
+        for img_url in image_urls:
+            try:
+                img_bytes, img_mime = http_get_bytes(img_url)
+                if img_bytes:
+                    fetched_images.append((img_bytes, img_mime))
+            except Exception:
+                continue
+
+        vision_used = False
         if llm_client is not None:
-            distilled = llm_client.extract_json(_INTEL_SYSTEM_PROMPT, raw_excerpt, max_chars=8000)
-        else:
+            if fetched_images and hasattr(llm_client, "extract_json_with_images"):
+                try:
+                    llm_parts = _build_image_parts_for_llm(fetched_images)
+                    distilled = llm_client.extract_json_with_images(  # type: ignore[attr-defined]
+                        _INTEL_VISION_SYSTEM_PROMPT,
+                        raw_excerpt,
+                        llm_parts,
+                        max_chars=8000,
+                    )
+                    vision_used = True
+                except LLMQuotaExceededError:
+                    distilled = None
+                except Exception:
+                    distilled = None
+
+            if distilled is None:
+                try:
+                    distilled = llm_client.extract_json(_INTEL_SYSTEM_PROMPT, raw_excerpt, max_chars=8000)
+                except LLMQuotaExceededError:
+                    distilled = None
+
+        if distilled is None:
             distilled = {
                 "ticker": "MACRO",
                 "bias": "NEUTRAL",
@@ -199,6 +361,32 @@ def ingest_dropbox_url(
                 "summary": raw_excerpt[:220],
                 "ttl_hours": X_INTEL_TTL_HOURS,
             }
+
+        # Three-way merge between explicit post text levels and chart vision output
+        text_levels = extract_explicit_levels(raw_excerpt)
+        text_ep = text_levels["entry_low"]
+        text_sl = text_levels["stop_loss"]
+        text_tp = text_levels["take_profit"]
+
+        vis_ep = _to_pos_level(distilled.get("entry_price"))
+        vis_sl = _to_pos_level(distilled.get("stop_loss"))
+        vis_tp = _to_pos_level(distilled.get("take_profit"))
+
+        extracted_entry = text_ep if text_ep is not None else vis_ep
+        extracted_stop_loss = text_sl if text_sl is not None else vis_sl
+        extracted_take_profit = text_tp if text_tp is not None else vis_tp
+
+        raw_dir = str(distilled.get("direction") or "").strip().upper()
+        if raw_dir in ("LONG", "SHORT"):
+            extracted_direction = "LONG" if raw_dir == "LONG" else "SHORT"
+
+        has_any_price = any(
+            v is not None for v in (extracted_entry, extracted_stop_loss, extracted_take_profit)
+        )
+        if fetched_images and vision_used:
+            chart_status = "PRICED_CHART" if has_any_price else "UNPRICED_CHART"
+        else:
+            chart_status = "NONE"
 
     else:  # YOUTUBE
         video_id = extract_youtube_video_id(url)
@@ -247,6 +435,12 @@ def ingest_dropbox_url(
         raw_excerpt=raw_excerpt,
         created_at_utc=now,
         expires_at_utc=now + timedelta(hours=ttl_hours),
+        chart_image_urls=tuple(image_urls),
+        chart_status=chart_status,  # type: ignore[arg-type]
+        extracted_direction=extracted_direction,
+        extracted_entry=extracted_entry,
+        extracted_stop_loss=extracted_stop_loss,
+        extracted_take_profit=extracted_take_profit,
     )
 
 
@@ -258,6 +452,20 @@ def build_intel_signal_text(item: IntelItem) -> str:
         f"Summary: {item.summary}",
     ]
     excerpt = item.raw_excerpt.strip()
+    chart_tokens: list[str] = []
+    if item.extracted_direction:
+        chart_tokens.append(item.extracted_direction)
+    if item.extracted_entry is not None:
+        chart_tokens.append(f"EP: {item.extracted_entry}")
+    if item.extracted_stop_loss is not None:
+        chart_tokens.append(f"SL: {item.extracted_stop_loss}")
+    if item.extracted_take_profit is not None:
+        chart_tokens.append(f"TP: {item.extracted_take_profit}")
     if excerpt and not excerpt.startswith("YouTube URL:"):
-        parts.append(f"Excerpt: {excerpt[:1500]}")
+        if chart_tokens:
+            parts.append(f"Excerpt: {excerpt[:1500]}\nChart Levels: {' '.join(chart_tokens)}")
+        else:
+            parts.append(f"Excerpt: {excerpt[:1500]}")
+    elif chart_tokens:
+        parts.append(f"Excerpt: {item.ticker} {' '.join(chart_tokens)}")
     return "\n".join(parts)

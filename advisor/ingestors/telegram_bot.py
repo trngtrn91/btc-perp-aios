@@ -17,6 +17,7 @@ from advisor.config import AdvisorConfig, SIGNAL_TTL_HOURS
 from advisor.grader import grade_signal, normalize_symbol
 from advisor.ingestors.dropbox_parser import (
     build_intel_signal_text,
+    default_http_get_image_bytes,
     default_http_get_text,
     default_youtube_transcript_fetcher,
     extract_urls,
@@ -142,6 +143,7 @@ class DropBoxBotService:
         market_provider: MarketContextProvider,
         llm_client: LLMClient | None = None,
         http_get_text: Callable[[str], str] = default_http_get_text,
+        http_get_bytes: Callable[[str], tuple[bytes, str]] = default_http_get_image_bytes,
         transcript_fetcher: Callable[[str], str] = default_youtube_transcript_fetcher,
         brief_runner: Callable[..., str] | None = None,
     ) -> None:
@@ -152,6 +154,7 @@ class DropBoxBotService:
         self.market_provider = market_provider
         self.llm_client = llm_client
         self.http_get_text = http_get_text
+        self.http_get_bytes = http_get_bytes
         self.transcript_fetcher = transcript_fetcher
         self.brief_runner = brief_runner
 
@@ -442,6 +445,7 @@ class DropBoxBotService:
                         url,
                         llm_client=self.llm_client,
                         http_get_text=self.http_get_text,
+                        http_get_bytes=self.http_get_bytes,
                         transcript_fetcher=self.transcript_fetcher,
                         now_utc=now,
                     )
@@ -460,19 +464,28 @@ class DropBoxBotService:
                         created_at_utc=item.created_at_utc,
                         expires_at_utc=item.expires_at_utc,
                     )
-                    followup_text, card, live_px, quota_note = self._auto_grade_intel_item(
-                        item,
-                        sig_msg_id=f"{msg_id}:url:{idx}",
-                        chat_id=chat_id,
-                        now=now,
-                    )
+                    if item.chart_status == "UNPRICED_CHART":
+                        followup_text, card, live_px, quota_note = None, None, None, None
+                    else:
+                        followup_text, card, live_px, quota_note = self._auto_grade_intel_item(
+                            item,
+                            sig_msg_id=f"{msg_id}:url:{idx}",
+                            chat_id=chat_id,
+                            now=now,
+                        )
                     levels = ", ".join(item.key_levels) if item.key_levels else "none"
+                    status_tag = f"/{item.chart_status}" if item.chart_status != "NONE" else ""
                     receipt_lines = [
-                        f"INTEL SAVED #{iid} [{item.source_type}/{item.parser_backend}]",
+                        f"INTEL SAVED #{iid} [{item.source_type}/{item.parser_backend}{status_tag}]",
                         f"{item.ticker} | {item.bias} | {item.timeframe} | Levels: {levels}",
                         item.summary,
                         f"Expires: {item.expires_at_utc.strftime('%Y-%m-%d %H:%M UTC')}",
                     ]
+                    if item.chart_status == "UNPRICED_CHART":
+                        receipt_lines.append(
+                            "Chart has unlabeled lines (no price axis). "
+                            "Reply with /grade <SYMBOL> <LONG|SHORT> EP: <price> SL: <price> TP: <price> to grade."
+                        )
                     if quota_note:
                         receipt_lines.append(quota_note)
                     self.bot_client.send_message(chat_id, "\n".join(receipt_lines))
