@@ -11,7 +11,7 @@ _TICKER_HINT_RE = re.compile(
     r"(?i)(\$?[A-Z]{2,10}(?:/?USDT|\.P|-PERP)?|\b(?:bitcoin|ethereum|solana|ripple|chainlink)\b)"
 )
 _SETUP_CUE_RE = re.compile(
-    r"(?i)\b(long|short|buy|sell|entry|entries|sl|stop|tp|target|lev|leverage|cross|isolated)\b"
+    r"(?i)\b(long(?:ing)?|short(?:ing)?|buy(?:ing)?|sell(?:ing)?|ep|entry|entries|entry_price|sl|stop|stoploss|stop_loss|tp|target|take_profit|lev|leverage|cross|isolated)\b"
 )
 
 _SIGNAL_SYSTEM_PROMPT = (
@@ -22,18 +22,18 @@ _SIGNAL_SYSTEM_PROMPT = (
     "If the text is not a concrete crypto perpetual trade setup, set is_trade_signal=false and confidence=0.0."
 )
 
-_DIR_RE = re.compile(r"(?i)\b(long|short|buy|sell)\b")
+_DIR_RE = re.compile(r"(?i)\b(long(?:ing)?|short(?:ing)?|buy(?:ing)?|sell(?:ing)?)\b")
 _TICKER_TOKEN_RE = re.compile(
     r"(?i)(?:\$([A-Z0-9]{2,12})\b|\b([A-Z0-9]{2,12})(?:/USDT|USDT\.P|USDT|-PERP)\b|\b(BTC|ETH|SOL|BNB|XRP|LINK|DOGE|PEPE|1000PEPE|ZEC|AVAX|ADA|SUI)\b)"
 )
 _ENTRY_RANGE_RE = re.compile(
-    r"(?i)(?:entry(?:\s+points?)?(?:\s+at)?|enter|zone|@)\s*[:=]?\s*\$?([0-9][0-9,]*(?:\.[0-9]+)?)\s*(?:-|to)\s*\$?([0-9][0-9,]*(?:\.[0-9]+)?)"
+    r"(?i)(?:\b(?:ep|entry_price|entry(?:\s+points?)?(?:\s+at)?|enter|zone)\b|@)\s*[:=\s]?\s*\$?([0-9][0-9.,]*k?)\s*(?:-|to)\s*\$?([0-9][0-9.,]*k?)"
 )
 _ENTRY_SINGLE_RE = re.compile(
-    r"(?i)(?:entry(?:\s+points?)?(?:\s+at)?|enter|@)\s*[:=]?\s*\$?([0-9][0-9,]*(?:\.[0-9]+)?)"
+    r"(?i)(?:\b(?:ep|entry_price|entry(?:\s+points?)?(?:\s+at)?|enter)\b|@)\s*[:=\s]?\s*\$?([0-9][0-9.,]*k?)"
 )
-_SL_RE = re.compile(r"(?i)(?:sl|stop\s*loss|stop)\s*[:=]?\s*\$?([0-9][0-9,]*(?:\.[0-9]+)?)")
-_TP_RE = re.compile(r"(?i)(?:tp1?|take\s*profit|target)\s*[:=]?\s*\$?([0-9][0-9,]*(?:\.[0-9]+)?)")
+_SL_RE = re.compile(r"(?i)\b(?:sl|stop_loss|stoploss|stop\s+loss|stop)\b\s*[:=\s]?\s*\$?([0-9][0-9.,]*k?)")
+_TP_RE = re.compile(r"(?i)\b(?:tp1?|take_profit|take\s+profit|target)\b\s*[:=\s]?\s*\$?([0-9][0-9.,]*k?)")
 _LEV_RE = re.compile(r"(?i)(?:lev(?:erage)?\s*[:=]?\s*)?([0-9]{1,3})\s*x\b")
 
 
@@ -48,11 +48,47 @@ def _to_pos_float(val: Any) -> float | None:
     if val is None or isinstance(val, bool):
         return None
     try:
-        cleaned = str(val).replace(",", "").strip() if isinstance(val, str) else val
-        num = float(cleaned)
+        if isinstance(val, str):
+            cleaned = val.strip().lstrip("$").replace(",", "")
+            mult = 1.0
+            if cleaned.lower().endswith("k"):
+                mult = 1000.0
+                cleaned = cleaned[:-1].strip()
+            if not cleaned:
+                return None
+            num = float(cleaned) * mult
+        else:
+            num = float(val)
         return num if num > 0.0 and num == num else None
     except (TypeError, ValueError):
         return None
+
+
+def extract_explicit_levels(text: str) -> dict[str, float | None]:
+    """Deterministically parse explicit EP/SL/TP labels (case-insensitive, commas and k/K suffixes)."""
+    entry_low: float | None = None
+    entry_high: float | None = None
+    er_m = _ENTRY_RANGE_RE.search(text)
+    if er_m:
+        a = _to_pos_float(er_m.group(1))
+        b = _to_pos_float(er_m.group(2))
+        if a is not None and b is not None:
+            entry_low, entry_high = min(a, b), max(a, b)
+    else:
+        es_m = _ENTRY_SINGLE_RE.search(text)
+        if es_m:
+            v = _to_pos_float(es_m.group(1))
+            if v is not None:
+                entry_low = entry_high = v
+
+    sl_m = _SL_RE.search(text)
+    tp_m = _TP_RE.search(text)
+    return {
+        "entry_low": entry_low,
+        "entry_high": entry_high,
+        "stop_loss": _to_pos_float(sl_m.group(1)) if sl_m else None,
+        "take_profit": _to_pos_float(tp_m.group(1)) if tp_m else None,
+    }
 
 
 def validate_signal_payload(raw: dict[str, Any]) -> ParsedSignal:
@@ -108,31 +144,18 @@ def parse_signal_deterministic_fallback(text: str) -> ParsedSignal:
         return ParsedSignal(is_trade_signal=False, confidence=0.0)
 
     raw_dir = dir_m.group(1).upper()
-    direction: Direction = "LONG" if raw_dir in ("LONG", "BUY") else "SHORT"
+    direction: Direction = "LONG" if raw_dir.startswith(("LONG", "BUY")) else "SHORT"
     raw_ticker = next((g for g in tick_m.groups() if g), "")
     symbol = normalize_symbol(raw_ticker)
     if not symbol:
         return ParsedSignal(is_trade_signal=False, confidence=0.0)
 
-    entry_low: float | None = None
-    entry_high: float | None = None
-    er_m = _ENTRY_RANGE_RE.search(text)
-    if er_m:
-        a = float(er_m.group(1).replace(",", ""))
-        b = float(er_m.group(2).replace(",", ""))
-        entry_low, entry_high = min(a, b), max(a, b)
-    else:
-        es_m = _ENTRY_SINGLE_RE.search(text)
-        if es_m:
-            v = float(es_m.group(1).replace(",", ""))
-            entry_low = entry_high = v
-
-    sl_m = _SL_RE.search(text)
-    tp_m = _TP_RE.search(text)
+    levels = extract_explicit_levels(text)
+    entry_low = levels["entry_low"]
+    entry_high = levels["entry_high"]
+    sl_val = levels["stop_loss"]
+    tp_val = levels["take_profit"]
     lev_m = _LEV_RE.search(text)
-
-    sl_val = _to_pos_float(sl_m.group(1)) if sl_m else None
-    tp_val = _to_pos_float(tp_m.group(1)) if tp_m else None
     lev_val = _to_pos_float(lev_m.group(1)) if lev_m else None
 
     score = 0.72
@@ -169,10 +192,36 @@ def extract_trade_signal(
     if not passes_signal_prefilter(text):
         return ParsedSignal(is_trade_signal=False, confidence=0.0)
 
+    anchor_text = text.split("\nExcerpt: ", 1)[1] if "\nExcerpt: " in text else text
+    explicit = extract_explicit_levels(anchor_text)
+    has_explicit_levels = any(v is not None for v in explicit.values())
+
     if llm_client is not None:
         try:
             raw = llm_client.extract_json(_SIGNAL_SYSTEM_PROMPT, text, max_chars=2000)
-            return validate_signal_payload(raw)
+            parsed = validate_signal_payload(raw)
+            if parsed.is_trade_signal and has_explicit_levels:
+                # Anchor explicit labeled prices deterministically so LLM never swaps SL/TP or invents omitted EP
+                e_lo = explicit["entry_low"] if explicit["entry_low"] is not None else (
+                    None if (explicit["stop_loss"] is not None or explicit["take_profit"] is not None) else parsed.entry_low
+                )
+                e_hi = explicit["entry_high"] if explicit["entry_high"] is not None else (
+                    None if (explicit["stop_loss"] is not None or explicit["take_profit"] is not None) else parsed.entry_high
+                )
+                return ParsedSignal(
+                    is_trade_signal=parsed.is_trade_signal,
+                    raw_ticker=parsed.raw_ticker,
+                    symbol=parsed.symbol,
+                    direction=parsed.direction,
+                    entry_low=e_lo,
+                    entry_high=e_hi,
+                    stop_loss=explicit["stop_loss"] if explicit["stop_loss"] is not None else parsed.stop_loss,
+                    take_profit=explicit["take_profit"] if explicit["take_profit"] is not None else parsed.take_profit,
+                    leverage=parsed.leverage,
+                    confidence=parsed.confidence,
+                    notes=parsed.notes,
+                )
+            return parsed
         except LLMQuotaExceededError:
             if reraise_quota_error:
                 raise

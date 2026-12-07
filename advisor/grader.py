@@ -53,6 +53,20 @@ def _iso_week_key(dt: datetime) -> str:
     return f"{iso[0]}-W{iso[1]:02d}"
 
 
+def resolve_h1_risk_and_heat(core_state: CoreStateSnapshot) -> tuple[float, float]:
+    """Return dynamic H1 (active_risk_pct, same_dir_heat_cap_pct = 2.0 * active_risk_pct)."""
+    tier = str(getattr(core_state, "h1_tier", "NORMAL_5PCT") or "NORMAL_5PCT").upper()
+    raw_risk = getattr(core_state, "active_risk_pct", None)
+    if raw_risk is not None and float(raw_risk) > 0.0:
+        active_risk_pct = float(raw_risk)
+    elif tier == "BRAKE_2_5PCT":
+        active_risk_pct = 2.5
+    else:
+        active_risk_pct = 5.0
+    same_dir_heat_cap_pct = 2.0 * active_risk_pct
+    return active_risk_pct, same_dir_heat_cap_pct
+
+
 def grade_signal(
     parsed: ParsedSignal,
     *,
@@ -158,11 +172,9 @@ def grade_signal(
         e_lo = live_px * 0.999
         e_hi = live_px * 1.001
 
-    # G2: Entry Freshness (<= 5% from live price) & SL Geometry
+    # G2: Entry Freshness (<= 5% from live price)
     dev_pct = abs(entry_ref - live_px) / live_px * 100.0
-    g2_ok = True
     if dev_pct > MAX_ENTRY_DEVIATION_PCT:
-        g2_ok = False
         rejects.append("STALE_OR_DISLOCATED_ENTRY")
         gates.append(
             GateCheckResult(
@@ -172,21 +184,7 @@ def grade_signal(
                 detail=f"Entry {entry_ref:.4f} deviates {dev_pct:.2f}% from live {live_px:.4f} (> {MAX_ENTRY_DEVIATION_PCT}%)",
             )
         )
-
-    if parsed.stop_loss is not None and parsed.stop_loss > 0:
-        sl_valid = (parsed.stop_loss < entry_ref) if is_long else (parsed.stop_loss > entry_ref)
-        if not sl_valid:
-            g2_ok = False
-            rejects.append("INVALID_SL_GEOMETRY")
-            gates.append(
-                GateCheckResult(
-                    gate_id="G2_SL",
-                    passed=False,
-                    reason_code="INVALID_SL_GEOMETRY",
-                    detail=f"SL {parsed.stop_loss} invalid for {direction} @ {entry_ref}",
-                )
-            )
-    if g2_ok:
+    else:
         gates.append(GateCheckResult(gate_id="G2", passed=True, detail=f"Entry deviation {dev_pct:.2f}%"))
 
     # G3: 4H Macro Trend Alignment (EMA50 vs EMA150)
@@ -210,11 +208,41 @@ def grade_signal(
             )
         )
 
-    # G4: Canonical Stop max(1.5%, 3*ATR14), Smart Isolated Leverage [5x, 20x] & Clamping
-    atr14_abs = entry_ref * (market.atr14_4h_pct / 100.0)
-    sl_dist = max(0.015 * entry_ref, 3.0 * atr14_abs)
+    # Directional Stop-Side Validation immediately before Gate G4
+    if parsed.stop_loss is not None and parsed.stop_loss > 0:
+        bad_stop_side = (
+            (direction == "SHORT" and parsed.stop_loss <= entry_ref)
+            or (direction == "LONG" and parsed.stop_loss >= entry_ref)
+        )
+        if bad_stop_side:
+            gates.append(
+                GateCheckResult(
+                    gate_id="G4_STOP_SIDE",
+                    passed=False,
+                    reason_code="INVALID_STOP_SIDE",
+                    detail=f"SL {parsed.stop_loss} invalid for {direction} @ ref {entry_ref:.4f}",
+                )
+            )
+            return GradeEvaluation(
+                grade="REJECT",
+                symbol=norm_sym,
+                direction=direction,
+                gate_results=tuple(gates),
+                reject_reasons=("INVALID_STOP_SIDE",),
+                warnings=tuple(warnings),
+                card=None,
+                market_snapshot=market.to_dict(),
+            )
+
+    # G4: Explicit caller stop distance OR canonical max(1.5%, 3*ATR14), Smart Isolated Leverage [5x, 20x] & Clamping
+    if parsed.stop_loss is not None and parsed.stop_loss > 0:
+        initial_stop = float(parsed.stop_loss)
+        sl_dist = abs(initial_stop - entry_ref)
+    else:
+        atr14_abs = entry_ref * (market.atr14_4h_pct / 100.0)
+        sl_dist = max(0.015 * entry_ref, 3.0 * atr14_abs)
+        initial_stop = (entry_ref - sl_dist) if is_long else (entry_ref + sl_dist)
     sl_pct = (sl_dist / entry_ref) * 100.0
-    initial_stop = (entry_ref - sl_dist) if is_long else (entry_ref + sl_dist)
 
     if sl_pct >= MAX_5X_SAFE_SL_PCT:
         rejects.append("STOP_EXCEEDS_5X_LIQ_BUFFER")
@@ -359,11 +387,11 @@ def grade_signal(
             )
         )
 
+    active_risk_pct, max_heat = resolve_h1_risk_and_heat(core_state)
     rmult = funding_size_mult * max(macro_size_mult, 0.0)
-    risk_pct_applied = V32_CTA_CORE_PROFILE.risk_pct * rmult
+    risk_pct_applied = active_risk_pct * rmult
     risk_usdt = equity * (risk_pct_applied / 100.0)
 
-    max_heat = V32_CTA_CORE_PROFILE.max_same_dir_heat_pct or 3.5
     core_dir_risk = sum(p.risk_usdt for p in core_state.open_positions if p.direction == direction)
     advisor_dir_risk = sum(
         float(p.get("risk_usdt", 0.0) or 0.0)

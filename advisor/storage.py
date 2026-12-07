@@ -12,11 +12,21 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from engine.strategy.playbooks import PlaybookConfig, load_enabled_playbooks as _engine_load_enabled_playbooks
 from engine.strategy.profiles import ACTIVE_PAPER_PROFILE
 
 ADVISOR_SIDE_FRICTION = 0.0006  # 0.04% taker fee + 0.02% slippage matching core paper loop
 OPEN_BOOK_WATCHER_KV_KEY = "open_book_watcher_state_v1"
 TELETHON_WATCH_CHATS_KV_KEY = "telethon_watch_chats_v1"
+
+
+def load_enabled_playbooks(
+    repo_root: Path | None = None,
+    *,
+    config_path: Path | None = None,
+) -> tuple[PlaybookConfig, ...]:
+    """Load enabled playbooks from `config/playbooks.yaml` with `[v3.5-cta-core-h1]` fallback."""
+    return _engine_load_enabled_playbooks(repo_root, config_path=config_path)
 
 from advisor.models import (
     CorePositionSnapshot,
@@ -1203,7 +1213,9 @@ class ReadOnlyCoreReader:
                 for row in pos_rows:
                     p = json.loads(row["payload_json"])
                     sym = str(p["symbol"])
-                    upnl = (diag.get(sym) or {}).get("unrealized_pnl_usdt")
+                    sym_diag = diag.get(sym) or {}
+                    upnl = sym_diag.get("unrealized_pnl_usdt")
+                    mark_raw = sym_diag.get("mark_price") or sym_diag.get("last_price")
                     positions.append(
                         CorePositionSnapshot(
                             symbol=sym,
@@ -1218,6 +1230,9 @@ class ReadOnlyCoreReader:
                             risk_usdt=float(p["risk_usdt"]),
                             margin_allocated_usdt=float(p.get("margin_allocated_usdt", 0.0)),
                             unrealized_pnl_usdt=float(upnl) if upnl is not None else None,
+                            legs_filled=int(p.get("legs_filled", 1) or 1),
+                            funding_pnl=float(p.get("funding_pnl", 0.0) or 0.0),
+                            mark_price=float(mark_raw) if mark_raw is not None else None,
                         )
                     )
 
@@ -1230,6 +1245,26 @@ class ReadOnlyCoreReader:
                 mode = str(acc["mode"]) if acc is not None else "PAPER"
                 week_counts_raw = json.loads(acc["week_counts_json"]) if acc is not None else {}
                 week_counts = {str(k): int(v) for k, v in week_counts_raw.items()}
+                acc_cols = set(acc.keys()) if acc is not None else set()
+                h1_tier = (
+                    str(acc["h1_tier"] or "NORMAL_5PCT")
+                    if (acc is not None and "h1_tier" in acc_cols)
+                    else "NORMAL_5PCT"
+                )
+                raw_risk = (
+                    float(acc["active_risk_pct"])
+                    if (acc is not None and "active_risk_pct" in acc_cols and acc["active_risk_pct"] is not None)
+                    else None
+                )
+                if resolved_key == ACTIVE_PAPER_PROFILE or strategy_version == ACTIVE_PAPER_PROFILE:
+                    if h1_tier == "BRAKE_2_5PCT" and (raw_risk is None or raw_risk <= 0.0 or raw_risk == 1.0):
+                        active_risk_pct = 2.5
+                    elif raw_risk is None or raw_risk <= 0.0 or (h1_tier == "NORMAL_5PCT" and raw_risk == 1.0):
+                        active_risk_pct = 5.0
+                    else:
+                        active_risk_pct = raw_risk
+                else:
+                    active_risk_pct = raw_risk if (raw_risk is not None and raw_risk > 0.0) else 5.0
 
                 cb_locked = (
                     bool(dr_row["locked"])
@@ -1269,6 +1304,8 @@ class ReadOnlyCoreReader:
                     ),
                     positioning=positioning,
                     macro_sentinel_override=macro_override,
+                    active_risk_pct=active_risk_pct,
+                    h1_tier=h1_tier,
                 )
             finally:
                 conn.close()
@@ -1300,7 +1337,9 @@ class ReadOnlyCoreReader:
             positions_list: list[CorePositionSnapshot] = []
             for p in (paper_json.get("open_positions") or {}).values():
                 sym = str(p["symbol"])
-                upnl = (diag.get(sym) or {}).get("unrealized_pnl_usdt")
+                sym_diag = diag.get(sym) or {}
+                upnl = sym_diag.get("unrealized_pnl_usdt")
+                mark_raw = sym_diag.get("mark_price") or sym_diag.get("last_price")
                 positions_list.append(
                     CorePositionSnapshot(
                         symbol=sym,
@@ -1315,8 +1354,17 @@ class ReadOnlyCoreReader:
                         risk_usdt=float(p["risk_usdt"]),
                         margin_allocated_usdt=float(p.get("margin_allocated_usdt", 0.0)),
                         unrealized_pnl_usdt=float(upnl) if upnl is not None else None,
+                        legs_filled=int(p.get("legs_filled", 1) or 1),
+                        funding_pnl=float(p.get("funding_pnl", 0.0) or 0.0),
+                        mark_price=float(mark_raw) if mark_raw is not None else None,
                     )
                 )
+            json_tier = str(paper_json.get("h1_tier") or "NORMAL_5PCT")
+            json_risk_raw = paper_json.get("active_risk_pct")
+            if json_risk_raw is not None and float(json_risk_raw) > 0.0:
+                json_risk = float(json_risk_raw)
+            else:
+                json_risk = 2.5 if json_tier == "BRAKE_2_5PCT" else 5.0
             return CoreStateSnapshot(
                 source="paper_state_json",
                 strategy_version=str(paper_json.get("strategy_version", account_key)),
@@ -1332,6 +1380,8 @@ class ReadOnlyCoreReader:
                 macro_regime=str(scan_latest.get("macro_regime", "ALLOW")),
                 positioning=positioning,
                 macro_sentinel_override=macro_override,
+                active_risk_pct=json_risk,
+                h1_tier=json_tier,
             )
 
         return CoreStateSnapshot(

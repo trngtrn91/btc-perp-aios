@@ -3,6 +3,7 @@ from __future__ import annotations
 import unittest
 
 from advisor.ingestors.signal_extractor import (
+    extract_explicit_levels,
     extract_trade_signal,
     parse_signal_deterministic_fallback,
     passes_signal_prefilter,
@@ -98,6 +99,62 @@ class TestAdvisorSignalExtractor(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             client.extract_json_from_youtube_url("https://evil.example.com/watch?v=1", "sys")
+
+    def test_explicit_level_parser_handles_grade_equals_k_suffix_and_omitted_ep(self) -> None:
+        # 1) /grade with colons
+        p1 = extract_trade_signal("BTCUSDT SHORT EP: 46600, SL: 48800, TP: 38500")
+        self.assertTrue(p1.is_trade_signal)
+        self.assertEqual(p1.symbol, "BTCUSDT")
+        self.assertEqual(p1.direction, "SHORT")
+        self.assertEqual(p1.entry_low, 46600.0)
+        self.assertEqual(p1.entry_high, 46600.0)
+        self.assertEqual(p1.stop_loss, 48800.0)
+        self.assertEqual(p1.take_profit, 38500.0)
+
+        # 2) /grade with equals
+        p2 = extract_trade_signal("BTCUSDT SHORT entry=46600 sl=48800 tp=38500")
+        self.assertTrue(p2.is_trade_signal)
+        self.assertEqual(p2.entry_low, 46600.0)
+        self.assertEqual(p2.stop_loss, 48800.0)
+        self.assertEqual(p2.take_profit, 38500.0)
+
+        # 3) Text-only with K-suffix, omitted EP, and progressive verb "Shorting"
+        txt3 = "Shorting $BTC now. SL: $48.8K, TP: $38.5K"
+        self.assertTrue(passes_signal_prefilter(txt3))
+        p3 = extract_trade_signal(txt3)
+        self.assertTrue(p3.is_trade_signal)
+        self.assertEqual(p3.symbol, "BTCUSDT")
+        self.assertEqual(p3.direction, "SHORT")
+        self.assertIsNone(p3.entry_low)
+        self.assertIsNone(p3.entry_high)
+        self.assertEqual(p3.stop_loss, 48800.0)
+        self.assertEqual(p3.take_profit, 38500.0)
+
+        # 4) Comma-formatted numbers and explicit_levels helper
+        lvls = extract_explicit_levels("EP: $46,600 stop_loss: $48,800 take_profit: $38.5k")
+        self.assertEqual(lvls["entry_low"], 46600.0)
+        self.assertEqual(lvls["stop_loss"], 48800.0)
+        self.assertEqual(lvls["take_profit"], 38500.0)
+
+        # 5) Even when an LLM hallucinates an entry or swaps SL/TP, explicit text anchors win
+        confused_llm = _FakeLLM(
+            {
+                "is_trade_signal": True,
+                "ticker": "BTC",
+                "direction": "SHORT",
+                "entry_low": 45000.0,
+                "entry_high": 45000.0,
+                "stop_loss": 38500.0,  # LLM mistakenly put TP into SL
+                "take_profit": 48800.0,
+                "confidence": 0.91,
+            }
+        )
+        p4 = extract_trade_signal(txt3, llm_client=confused_llm)
+        self.assertTrue(p4.is_trade_signal)
+        self.assertIsNone(p4.entry_low)
+        self.assertIsNone(p4.entry_high)
+        self.assertEqual(p4.stop_loss, 48800.0)
+        self.assertEqual(p4.take_profit, 38500.0)
 
 
 if __name__ == "__main__":
