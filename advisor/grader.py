@@ -22,6 +22,9 @@ from advisor.models import (
 )
 
 MAX_ENTRY_DEVIATION_PCT = 5.0
+MIN_STOP_PCT = 1.5
+MIN_STOP_ATR_MULT = 0.35
+MAX_FULL_NOTIONAL_EQUITY_MULT = 1.5
 MIN_LEVERAGE = 5.0
 MAX_LEVERAGE = 20.0
 LIQ_SAFETY_RATIO = 0.70
@@ -238,43 +241,102 @@ def grade_signal(
             )
         )
 
-    # Directional Stop-Side Validation immediately before Gate G4
-    if parsed.stop_loss is not None and parsed.stop_loss > 0:
-        bad_stop_side = (
-            (direction == "SHORT" and parsed.stop_loss <= entry_ref)
-            or (direction == "LONG" and parsed.stop_loss >= entry_ref)
+    # Optional Take-Profit warning (never a rejection)
+    raw_tp = parsed.take_profit
+    valid_tp: float | None = None
+    if raw_tp is not None and not isinstance(raw_tp, bool):
+        try:
+            tp_num = float(raw_tp)
+            if math.isfinite(tp_num) and tp_num > 0.0:
+                valid_tp = tp_num
+        except (TypeError, ValueError):
+            valid_tp = None
+    if valid_tp is None:
+        warnings.append("NO_TP_TRAILING_ONLY")
+
+    # Mandatory Stop-Loss check before Gate G4 (never invent a fallback 3 * ATR14 SL)
+    raw_sl = parsed.stop_loss
+    valid_sl: float | None = None
+    if raw_sl is not None and not isinstance(raw_sl, bool):
+        try:
+            sl_num = float(raw_sl)
+            if math.isfinite(sl_num) and sl_num > 0.0:
+                valid_sl = sl_num
+        except (TypeError, ValueError):
+            valid_sl = None
+    if valid_sl is None:
+        gates.append(
+            GateCheckResult(
+                gate_id="G4_MISSING_SL",
+                passed=False,
+                reason_code="MISSING_STOP_LOSS",
+                detail="External signal omitted stop_loss; explicit SL required before G4 sizing",
+            )
         )
-        if bad_stop_side:
-            gates.append(
-                GateCheckResult(
-                    gate_id="G4_STOP_SIDE",
-                    passed=False,
-                    reason_code="INVALID_STOP_SIDE",
-                    detail=f"SL {parsed.stop_loss} invalid for {direction} @ ref {entry_ref:.4f}",
-                )
-            )
-            return GradeEvaluation(
-                grade="REJECT",
-                symbol=norm_sym,
-                direction=direction,
-                gate_results=tuple(gates),
-                reject_reasons=tuple(dict.fromkeys([*rejects, "INVALID_STOP_SIDE"])),
-                warnings=tuple(warnings),
-                card=None,
-                market_snapshot=market.to_dict(),
-            )
+        return GradeEvaluation(
+            grade="NEEDS_SL",
+            symbol=norm_sym,
+            direction=direction,
+            gate_results=tuple(gates),
+            reject_reasons=("MISSING_STOP_LOSS",),
+            warnings=tuple(warnings),
+            card=None,
+            market_snapshot=market.to_dict(),
+        )
 
-    # G4: Explicit caller stop distance OR canonical max(1.5%, 3*ATR14), Smart Isolated Leverage [5x, 20x] & Clamping
-    if parsed.stop_loss is not None and parsed.stop_loss > 0:
-        initial_stop = float(parsed.stop_loss)
-        sl_dist = abs(initial_stop - entry_ref)
-    else:
-        atr14_abs = entry_ref * (market.atr14_4h_pct / 100.0)
-        sl_dist = max(0.015 * entry_ref, 3.0 * atr14_abs)
-        initial_stop = (entry_ref - sl_dist) if is_long else (entry_ref + sl_dist)
+    # Directional Stop-Side Validation immediately before Gate G4
+    bad_stop_side = (
+        (direction == "SHORT" and valid_sl <= entry_ref)
+        or (direction == "LONG" and valid_sl >= entry_ref)
+    )
+    if bad_stop_side:
+        gates.append(
+            GateCheckResult(
+                gate_id="G4_STOP_SIDE",
+                passed=False,
+                reason_code="INVALID_STOP_SIDE",
+                detail=f"SL {valid_sl} invalid for {direction} @ ref {entry_ref:.4f}",
+            )
+        )
+        return GradeEvaluation(
+            grade="REJECT",
+            symbol=norm_sym,
+            direction=direction,
+            gate_results=tuple(gates),
+            reject_reasons=tuple(dict.fromkeys([*rejects, "INVALID_STOP_SIDE"])),
+            warnings=tuple(warnings),
+            card=None,
+            market_snapshot=market.to_dict(),
+        )
+
+    # G4: Mandatory SL noise floor max(1.50%, 0.35*ATR14), 5x liq buffer, Smart Isolated Leverage [5x, 20x]
+    initial_stop = valid_sl
+    sl_dist = abs(initial_stop - entry_ref)
     sl_pct = (sl_dist / entry_ref) * 100.0
+    atr14_pct = max(float(market.atr14_4h_pct), 0.0)
+    min_sl_pct = max(MIN_STOP_PCT, MIN_STOP_ATR_MULT * atr14_pct)
 
-    if sl_pct >= MAX_5X_SAFE_SL_PCT:
+    if sl_pct < (min_sl_pct - 1e-9):
+        rejects.append("STOP_TOO_TIGHT_NOISE")
+        gates.append(
+            GateCheckResult(
+                gate_id="G4",
+                passed=False,
+                reason_code="STOP_TOO_TIGHT_NOISE",
+                detail=(
+                    f"SL% {sl_pct:.2f}% < noise floor {min_sl_pct:.2f}% "
+                    f"(max(1.50%, 0.35*ATR14={MIN_STOP_ATR_MULT * atr14_pct:.2f}%))"
+                ),
+            )
+        )
+        smart_lev, est_liq_pct = compute_smart_isolated_leverage(
+            sl_pct,
+            min_leverage=MIN_LEVERAGE,
+            max_leverage=MAX_LEVERAGE,
+            liq_safety_ratio=LIQ_SAFETY_RATIO,
+            maintenance_margin_rate=MAINTENANCE_MARGIN_RATE,
+        )
+    elif sl_pct >= MAX_5X_SAFE_SL_PCT:
         rejects.append("STOP_EXCEEDS_5X_LIQ_BUFFER")
         gates.append(
             GateCheckResult(
@@ -357,7 +419,7 @@ def grade_signal(
             )
         )
 
-    # G7: Read-Only Core Portfolio Risk Guard (CB, duplicate, slot/week cap, 3.5% same-dir heat)
+    # G7: Read-Only Core Portfolio Risk Guard (CB, duplicate, slot/week cap, dynamic 2.0 * active_risk_pct heat)
     equity = max(float(core_state.equity_usdt), 0.0)
     if core_state.cb_locked:
         rejects.append("ENGINE_CIRCUIT_BREAKER_LOCKED")
@@ -461,12 +523,14 @@ def grade_signal(
             market_snapshot=market.to_dict(),
         )
 
-    # Exact v3.2-cta-core sizing & 50/30/20 CTA pyramid
+    # Exact v3.2-cta-core sizing & 50/30/20 CTA pyramid with <= 1.5x equity full-notional cap
     friction = V32_CTA_CORE_PROFILE.fee_rt + (2.0 * V32_CTA_CORE_PROFILE.slip_one_way)
     denom = sl_dist + (entry_ref * friction)
+    max_full_notional = MAX_FULL_NOTIONAL_EQUITY_MULT * equity
     full_qty = min(
         risk_usdt / denom if denom > 0 else 0.0,
         (equity * suggested_lev) / entry_ref if entry_ref > 0 else 0.0,
+        max_full_notional / entry_ref if entry_ref > 0 else 0.0,
     )
     full_notional = full_qty * entry_ref
 
@@ -516,7 +580,7 @@ def grade_signal(
         warnings=tuple(warnings),
         gate_summary=gate_summary,
         source_label=source_label,
-        signal_tp_ref=round(float(parsed.take_profit), 6) if parsed.take_profit else None,
+        signal_tp_ref=round(valid_tp, 6) if valid_tp is not None else None,
         created_at_utc=now,
         expires_at_utc=now + timedelta(hours=SIGNAL_TTL_HOURS),
     )

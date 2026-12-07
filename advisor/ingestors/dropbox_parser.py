@@ -48,7 +48,9 @@ _INTEL_SYSTEM_PROMPT = (
 )
 
 _INTEL_VISION_SYSTEM_PROMPT = (
-    "You are a concise crypto chart & market research distiller. Return ONLY a JSON object with keys: "
+    "You are a concise crypto chart & market research distiller reading BOTH post text and attached "
+    "trading screenshots (e.g. Binance Futures position cards showing `Entry Price` or TradingView charts "
+    "with price axis labels). Return ONLY a JSON object with keys: "
     "ticker (string, e.g. BTCUSDT or MACRO), bias ('BULLISH'|'BEARISH'|'NEUTRAL'|'MIXED'), "
     "key_levels (array of short price/level strings), timeframe (string like '4H' or '1D'), "
     "summary (string <= 220 chars), ttl_hours (integer 1..72), "
@@ -56,9 +58,9 @@ _INTEL_VISION_SYSTEM_PROMPT = (
     "entry_price (number|null), stop_loss (number|null), take_profit (number|null). "
     "MANDATORY ANTI-HALLUCINATION RULE: "
     "Extract `entry_price`, `stop_loss`, and `take_profit` ONLY if exact numeric prices are explicitly "
-    "written in the post text or clearly legible on the chart's price axis or position tool labels. "
-    "If the chart only shows unlabeled lines, zones, or arrows without readable price numbers, set "
-    "missing levels to `null`—NEVER estimate or interpolate prices visually from candlesticks."
+    "written in the post text or clearly legible on the chart's price axis, position card (`Entry Price`), "
+    "or position tool labels. If the chart only shows unlabeled lines, zones, or arrows without readable "
+    "price numbers, set missing levels to `null`—NEVER estimate or interpolate prices visually from candlesticks."
 )
 
 

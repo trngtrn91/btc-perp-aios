@@ -38,7 +38,7 @@ def format_manual_card(card: ManualExecutionCard) -> str:
         f"Symbol:        {card.symbol} ({card.tier})",
         f"Direction:     {card.direction}",
         f"Entry Zone:    {_fmt_price(card.entry_low)} - {_fmt_price(card.entry_high)} (Ref: {_fmt_price(card.entry_ref)})",
-        f"Initial Stop:  {_fmt_price(card.initial_stop)} (-{card.sl_distance_pct:.2f}% | max(1.50%, 3*ATR14={card.atr14_pct * 3:.2f}%))",
+        f"Initial Stop:  {_fmt_price(card.initial_stop)} (-{card.sl_distance_pct:.2f}% | floor max(1.50%, 0.35*ATR14={card.atr14_pct * 0.35:.2f}%))",
         f"Leverage:      {int(card.suggested_leverage)}x ISOLATED (Est. Liq: {_fmt_price(card.est_liq_price)} | -{liq_move_pct:.2f}%)",
         "",
         f"Position Size (Paper Equity: ${card.equity_snapshot_usdt:,.2f} | Risk: ${card.risk_usdt:,.2f} / {card.risk_pct_applied:.2f}%):",

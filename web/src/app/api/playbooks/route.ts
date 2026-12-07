@@ -1,5 +1,14 @@
+import fs from "node:fs";
 import { NextRequest, NextResponse } from "next/server";
-import { tableExists, type NodeSqliteDatabase } from "@/lib/advisorDb";
+import {
+  fetchLiveMarkPrices,
+  listPaperPositions,
+  mapPaperPositionRow,
+  openAdvisorDbReadOnly,
+  resolveAdvisorDbReadOnlyPath,
+  tableExists,
+  type NodeSqliteDatabase,
+} from "@/lib/advisorDb";
 import {
   isValidAccountKey,
   loadEnabledPlaybooks,
@@ -14,6 +23,7 @@ import {
   type PlaybooksCompareResponse,
   type PlaybookStatePayload,
   type PlaybookSummary,
+  type SharedPoolBreakdown,
   type SoakGuardInfo,
 } from "@/lib/playbooksConfig";
 import {
@@ -22,6 +32,7 @@ import {
   resolveStateDbPath,
 } from "@/lib/stateDb";
 
+export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 function safeParseJson<T>(raw: unknown, fallback: T): T {
@@ -152,6 +163,68 @@ function buildSyntheticConfig(accountKey: string, initialEquity: number): Playbo
   };
 }
 
+interface AdvisorSharedPoolMetrics {
+  advisor_realized_pnl: number;
+  advisor_unrealized_pnl: number;
+  advisor_used_margin: number;
+}
+
+async function loadAdvisorSharedPoolMetrics(): Promise<AdvisorSharedPoolMetrics> {
+  const { absolute: advisorDbPath } = resolveAdvisorDbReadOnlyPath();
+  if (!fs.existsSync(advisorDbPath)) {
+    return { advisor_realized_pnl: 0, advisor_unrealized_pnl: 0, advisor_used_margin: 0 };
+  }
+  let advDb: NodeSqliteDatabase | null = null;
+  try {
+    advDb = await openAdvisorDbReadOnly(advisorDbPath);
+    if (!tableExists(advDb, "advisor_paper_positions")) {
+      return { advisor_realized_pnl: 0, advisor_unrealized_pnl: 0, advisor_used_margin: 0 };
+    }
+    const closedRow = advDb
+      .prepare(
+        "SELECT COALESCE(SUM(realized_pnl_usdt), 0.0) AS total_pnl FROM advisor_paper_positions WHERE status != 'OPEN'",
+      )
+      .get();
+    const advisorRealizedPnl = asNumber(closedRow?.total_pnl, 0);
+
+    const openRows = listPaperPositions(advDb, { status: "OPEN" });
+    if (openRows.length === 0) {
+      return {
+        advisor_realized_pnl: advisorRealizedPnl,
+        advisor_unrealized_pnl: 0,
+        advisor_used_margin: 0,
+      };
+    }
+    const openSymbols = openRows.map((r) => String(r.symbol ?? ""));
+    const livePrices = await fetchLiveMarkPrices(openSymbols);
+    let advisorUnrealizedPnl = 0;
+    let advisorUsedMargin = 0;
+    for (const row of openRows) {
+      const mapped = mapPaperPositionRow(row, livePrices);
+      advisorUnrealizedPnl +=
+        typeof mapped.unrealized_pnl_usdt === "number" && Number.isFinite(mapped.unrealized_pnl_usdt)
+          ? mapped.unrealized_pnl_usdt
+          : 0;
+      advisorUsedMargin += Number.isFinite(mapped.margin_allocated_usdt)
+        ? mapped.margin_allocated_usdt
+        : 0;
+    }
+    return {
+      advisor_realized_pnl: advisorRealizedPnl,
+      advisor_unrealized_pnl: advisorUnrealizedPnl,
+      advisor_used_margin: advisorUsedMargin,
+    };
+  } catch {
+    return { advisor_realized_pnl: 0, advisor_unrealized_pnl: 0, advisor_used_margin: 0 };
+  } finally {
+    try {
+      advDb?.close();
+    } catch {
+      // ignore close errors
+    }
+  }
+}
+
 interface LoadedPlaybookData {
   summary: PlaybookSummary;
   state: PlaybookStatePayload;
@@ -163,6 +236,7 @@ function loadPlaybookFromDb(
   db: NodeSqliteDatabase | null,
   cfg: PlaybookConfig,
   dateUtc: string,
+  advisorMetrics: AdvisorSharedPoolMetrics | null = null,
 ): LoadedPlaybookData {
   const accountKey = cfg.account_key;
   let acctRow: Record<string, unknown> | undefined;
@@ -515,6 +589,33 @@ function loadPlaybookFromDb(
     ),
   };
 
+  const coreUsedMargin = Object.values(openPositions).reduce(
+    (acc, pos) => acc + (typeof pos.margin_allocated_usdt === "number" ? pos.margin_allocated_usdt : 0),
+    0,
+  );
+  let sharedPool: SharedPoolBreakdown | null = null;
+  if (cfg.shared_advisor_pool && advisorMetrics) {
+    const advisorRealized = advisorMetrics.advisor_realized_pnl;
+    const advisorUnrealized = advisorMetrics.advisor_unrealized_pnl;
+    const advisorNet = advisorRealized + advisorUnrealized;
+    const combinedMtm = mtmEquity + advisorRealized + advisorUnrealized;
+    const combinedFree = Math.max(
+      0,
+      equityUsdt + advisorRealized - coreUsedMargin - advisorMetrics.advisor_used_margin,
+    );
+    sharedPool = {
+      core_mtm_equity_usdt: Number(mtmEquity.toFixed(2)),
+      core_closed_equity_usdt: Number(equityUsdt.toFixed(2)),
+      core_used_margin_usdt: Number(coreUsedMargin.toFixed(2)),
+      advisor_realized_pnl_usdt: Number(advisorRealized.toFixed(2)),
+      advisor_unrealized_pnl_usdt: Number(advisorUnrealized.toFixed(2)),
+      advisor_net_pnl_usdt: Number(advisorNet.toFixed(2)),
+      advisor_used_margin_usdt: Number(advisorMetrics.advisor_used_margin.toFixed(2)),
+      combined_mtm_equity_usdt: Number(combinedMtm.toFixed(2)),
+      combined_free_margin_usdt: Number(combinedFree.toFixed(2)),
+    };
+  }
+
   const summary: PlaybookSummary = {
     account_key: accountKey,
     label: cfg.label,
@@ -526,6 +627,13 @@ function loadPlaybookFromDb(
     start_equity_usdt: Number(startEquity.toFixed(2)),
     equity_usdt: Number(equityUsdt.toFixed(2)),
     mtm_equity_usdt: Number(mtmEquity.toFixed(2)),
+    ...(sharedPool
+      ? {
+          combined_mtm_equity_usdt: sharedPool.combined_mtm_equity_usdt,
+          combined_free_margin_usdt: sharedPool.combined_free_margin_usdt,
+          shared_pool: sharedPool,
+        }
+      : { shared_pool: null }),
     net_return_pct: netReturnPct,
     mtm_dd_pct: Number(mtmDdPct.toFixed(2)),
     h1_tier: statePayload.h1_tier ?? null,
@@ -564,12 +672,20 @@ export async function GET(req: NextRequest) {
     const allConfigs = loadPlaybooksConfig();
 
     if (!accountKeyParam || accountKeyParam.toLowerCase() === "all") {
+      const advisorMetrics = enabledConfigs.some((cfg) => cfg.shared_advisor_pool)
+        ? await loadAdvisorSharedPoolMetrics()
+        : null;
       const summaries: PlaybookSummary[] = [];
       const seriesMap: Record<string, PlaybookEquityPoint[]> = {};
       let hasSample = false;
 
       for (const cfg of enabledConfigs) {
-        const loaded = loadPlaybookFromDb(db, cfg, dateUtc);
+        const loaded = loadPlaybookFromDb(
+          db,
+          cfg,
+          dateUtc,
+          cfg.shared_advisor_pool ? advisorMetrics : null,
+        );
         summaries.push(loaded.summary);
         seriesMap[cfg.account_key] = loaded.equity_series;
         if (loaded.summary.is_sample) hasSample = true;
@@ -615,7 +731,8 @@ export async function GET(req: NextRequest) {
       cfg = buildSyntheticConfig(accountKeyParam, dbInitialEq);
     }
 
-    const loaded = loadPlaybookFromDb(db, cfg, dateUtc);
+    const advisorMetrics = cfg.shared_advisor_pool ? await loadAdvisorSharedPoolMetrics() : null;
+    const loaded = loadPlaybookFromDb(db, cfg, dateUtc, advisorMetrics);
     const detailBody: PlaybookDetailResponse = {
       mode: "detail",
       db_source: resolved.source,

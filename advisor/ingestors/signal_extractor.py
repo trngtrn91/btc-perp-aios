@@ -371,8 +371,7 @@ def extract_trade_signal(
         should_short_circuit
         and allow_deterministic_fallback
         and not reraise_quota_error
-        and explicit["entry_low"] is not None
-        and explicit["stop_loss"] is not None
+        and has_explicit_levels
     ):
         det = parse_signal_deterministic_fallback(anchor_text)
         if det.is_trade_signal and det.symbol and det.direction:
@@ -398,6 +397,16 @@ def extract_trade_signal(
                         if (parsed.entry_high is not None and _number_appears_in_text(parsed.entry_high, primary_anchor))
                         else None
                     )
+                anchored_sl = explicit["stop_loss"]
+                if (
+                    anchored_sl is None
+                    and parsed.stop_loss is not None
+                    and _number_appears_in_text(parsed.stop_loss, anchor_text)
+                    and parsed.stop_loss != explicit["take_profit"]
+                    and parsed.stop_loss != explicit["entry_low"]
+                    and parsed.stop_loss != explicit["entry_high"]
+                ):
+                    anchored_sl = parsed.stop_loss
                 return ParsedSignal(
                     is_trade_signal=parsed.is_trade_signal,
                     raw_ticker=parsed.raw_ticker,
@@ -405,7 +414,7 @@ def extract_trade_signal(
                     direction=parsed.direction,
                     entry_low=e_lo,
                     entry_high=e_hi,
-                    stop_loss=explicit["stop_loss"] if explicit["stop_loss"] is not None else parsed.stop_loss,
+                    stop_loss=anchored_sl,
                     take_profit=explicit["take_profit"] if explicit["take_profit"] is not None else parsed.take_profit,
                     leverage=parsed.leverage,
                     confidence=parsed.confidence,
@@ -534,3 +543,22 @@ def extract_signal_from_text_and_image(
             if allow_deterministic_fallback
             else ParsedSignal(is_trade_signal=False, confidence=0.0)
         )
+
+
+def parse_pending_sl_reply(text: str) -> tuple[float, float | None] | None:
+    """Parse an interactive `SL: <price>` (optional `TP: <price>`) reply to a pending NEEDS_SL setup."""
+    clean = str(text or "").strip()
+    if (
+        not clean
+        or clean.startswith("/")
+        or "http://" in clean.lower()
+        or "https://" in clean.lower()
+    ):
+        return None
+    if _TICKER_TOKEN_RE.search(clean) and _DIR_RE.search(clean):
+        return None
+    levels = extract_explicit_levels(clean)
+    sl_val = levels["stop_loss"]
+    if sl_val is None:
+        return None
+    return sl_val, levels["take_profit"]

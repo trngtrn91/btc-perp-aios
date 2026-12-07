@@ -689,6 +689,128 @@ class TestAdvisorStorage(unittest.TestCase):
             self.assertEqual(snap.open_positions[0].legs_filled, 3)
             self.assertAlmostEqual(snap.open_positions[0].funding_pnl, 0.42)
 
+    def test_legacy_advisor_signals_migrates_needs_sl_check_without_cascading_cards(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "legacy_advisor.sqlite"
+            now = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+            conn = sqlite3.connect(str(db_path))
+            conn.executescript(
+                """
+                PRAGMA foreign_keys = ON;
+                CREATE TABLE advisor_signals (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    source_type TEXT NOT NULL CHECK (source_type IN ('TELETHON', 'DROPBOX', 'CLI')),
+                    source_chat_id TEXT NOT NULL,
+                    source_chat_name TEXT NOT NULL DEFAULT '',
+                    source_message_id TEXT NOT NULL,
+                    raw_text TEXT NOT NULL,
+                    parsed_json TEXT NOT NULL,
+                    symbol TEXT,
+                    direction TEXT CHECK (direction IN ('LONG', 'SHORT') OR direction IS NULL),
+                    grade TEXT NOT NULL CHECK (grade IN ('PASS', 'REJECT', 'IGNORED')),
+                    reject_reasons_json TEXT NOT NULL DEFAULT '[]',
+                    market_snapshot_json TEXT NOT NULL DEFAULT '{}',
+                    confidence REAL NOT NULL DEFAULT 0.0,
+                    created_at_utc TEXT NOT NULL,
+                    expires_at_utc TEXT NOT NULL,
+                    UNIQUE (source_chat_id, source_message_id)
+                );
+                CREATE TABLE advisor_manual_cards (
+                    card_id TEXT PRIMARY KEY,
+                    signal_id INTEGER NOT NULL REFERENCES advisor_signals(id) ON DELETE CASCADE,
+                    symbol TEXT NOT NULL,
+                    direction TEXT NOT NULL CHECK (direction IN ('LONG', 'SHORT')),
+                    entry_low REAL NOT NULL,
+                    entry_high REAL NOT NULL,
+                    entry_ref REAL NOT NULL,
+                    initial_stop REAL NOT NULL,
+                    sl_distance_pct REAL NOT NULL,
+                    atr14_pct REAL NOT NULL,
+                    suggested_leverage REAL NOT NULL,
+                    est_liq_price REAL NOT NULL,
+                    equity_snapshot_usdt REAL NOT NULL,
+                    risk_pct_applied REAL NOT NULL,
+                    macro_size_mult REAL NOT NULL,
+                    funding_size_mult REAL NOT NULL DEFAULT 1.0,
+                    warnings_json TEXT NOT NULL DEFAULT '[]',
+                    risk_usdt REAL NOT NULL,
+                    full_notional_usdt REAL NOT NULL,
+                    full_qty REAL NOT NULL,
+                    leg1_notional_usdt REAL NOT NULL,
+                    leg1_qty REAL NOT NULL,
+                    leg1_margin_usdt REAL NOT NULL,
+                    pyramid_legs_json TEXT NOT NULL,
+                    rendered_text TEXT NOT NULL,
+                    delivered_to_telegram INTEGER NOT NULL DEFAULT 0,
+                    telegram_message_id TEXT,
+                    delivered_at_utc TEXT,
+                    created_at_utc TEXT NOT NULL,
+                    expires_at_utc TEXT NOT NULL
+                );
+                INSERT INTO advisor_signals (
+                    id, source_type, source_chat_id, source_chat_name, source_message_id,
+                    raw_text, parsed_json, symbol, direction, grade,
+                    reject_reasons_json, market_snapshot_json, confidence, created_at_utc, expires_at_utc
+                ) VALUES (
+                    42, 'DROPBOX', '123456', 'Drop-Box', 'm-42',
+                    'BTCUSDT LONG', '{}', 'BTCUSDT', 'LONG', 'PASS',
+                    '[]', '{}', 0.9, '2026-12-07T00:00:00+00:00', '2026-12-08T00:00:00+00:00'
+                );
+                INSERT INTO advisor_manual_cards (
+                    card_id, signal_id, symbol, direction,
+                    entry_low, entry_high, entry_ref, initial_stop,
+                    sl_distance_pct, atr14_pct, suggested_leverage, est_liq_price,
+                    equity_snapshot_usdt, risk_pct_applied, macro_size_mult,
+                    risk_usdt, full_notional_usdt, full_qty,
+                    leg1_notional_usdt, leg1_qty, leg1_margin_usdt,
+                    pyramid_legs_json, rendered_text, created_at_utc, expires_at_utc
+                ) VALUES (
+                    'card-legacy-42', 42, 'BTCUSDT', 'LONG',
+                    60000, 60000, 60000, 58000,
+                    3.33, 1.5, 10, 54000,
+                    10000, 5.0, 1.0,
+                    500, 15000, 0.25,
+                    7500, 0.125, 750,
+                    '[]', 'CARD', '2026-12-07T00:00:00+00:00', '2026-12-08T00:00:00+00:00'
+                );
+                """
+            )
+            conn.commit()
+            conn.close()
+
+            db = AdvisorDB(db_path)
+            try:
+                # Existing parent signal + child card must survive migration intact
+                cards = db.list_active_cards(now)
+                self.assertEqual(len(cards), 1)
+                self.assertEqual(cards[0]["card_id"], "card-legacy-42")
+                self.assertEqual(cards[0]["signal_id"], 42)
+
+                # New NEEDS_SL signal inserts cleanly
+                sig_id, inserted = db.record_signal(
+                    source_type="DROPBOX",
+                    source_chat_id="123456",
+                    source_message_id="m-43",
+                    raw_text="BTCUSDT LONG EP: 61000",
+                    parsed_signal=ParsedSignal(
+                        is_trade_signal=True,
+                        symbol="BTCUSDT",
+                        direction="LONG",
+                        entry_low=61000.0,
+                        entry_high=61000.0,
+                        confidence=0.9,
+                    ),
+                    grade="NEEDS_SL",
+                    reject_reasons=["MISSING_STOP_LOSS"],
+                    market_snapshot={},
+                    created_at_utc=now,
+                    expires_at_utc=now + timedelta(hours=24),
+                )
+                self.assertTrue(inserted)
+                self.assertGreater(sig_id, 42)
+            finally:
+                db.close()
+
 
 if __name__ == "__main__":
     unittest.main()

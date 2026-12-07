@@ -317,16 +317,12 @@ class OpenBookWatcher:
             return fn(account_key=account_key)
         return fn()
 
-    def _deliver_and_commit_stale_skip(
+    def _commit_stale_skip_silent(
         self,
         *,
         skip_key: str,
-        message_text: str,
         now_utc: datetime,
     ) -> None:
-        if self.bot_client is not None and self.allowed_user_id:
-            self.bot_client.send_message(self.allowed_user_id, message_text)
-
         def _mut(current: Any) -> dict[str, Any]:
             state = dict(current) if isinstance(current, dict) else self._empty_state()
             state["initialized"] = True
@@ -671,15 +667,14 @@ class OpenBookWatcher:
                     )
                     emitted.append(ev)
 
-            # Stale bar skip alerts scoped by playbook
+            # Stale bar & adverse quote drift skips: log silently in SQLite KV only (never DM)
             for skip in self._load_skips_for_playbook(pb.account_key):
                 s_id = f"{pb.account_key}:{skip['symbol']}:{int(skip['bar_close_ms'])}"
                 legacy_s_id = f"{skip['symbol']}:{int(skip['bar_close_ms'])}"
                 if s_id in alerted_stale_keys or (is_primary and legacy_s_id in alerted_stale_keys):
                     continue
-                self._deliver_and_commit_stale_skip(
+                self._commit_stale_skip_silent(
                     skip_key=s_id,
-                    message_text=format_stale_bar_skipped(skip, playbook_label=pb.label),
                     now_utc=now,
                 )
                 alerted_stale_keys.add(s_id)
