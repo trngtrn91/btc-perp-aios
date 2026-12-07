@@ -1,0 +1,54 @@
+{
+  "feature": "advisor-vision-and-report",
+  "branch": "feat/advisor-vision-and-report",
+  "worktree": "../btc-perp-advisor-patch",
+  "spec": "docs/specs/advisor-vision-and-report.md",
+  "slices": [
+    {
+      "id": "slice-1-parser-and-grader",
+      "title": "Deterministic explicit-level parser, INVALID_STOP_SIDE, dynamic H1 heat cap & RO snapshot enrichment",
+      "allowed_files": [
+        "advisor/models.py",
+        "advisor/storage.py",
+        "advisor/ingestors/signal_extractor.py",
+        "advisor/grader.py",
+        "tests/test_advisor_signal_extractor.py",
+        "tests/test_advisor_grader.py",
+        "tests/test_advisor_storage.py"
+      ],
+      "verify_cmd": "python -m unittest tests.test_advisor_signal_extractor tests.test_advisor_grader tests.test_advisor_storage tests.test_advisor_auto_book -v",
+      "commit_message": "feat(advisor): add explicit-level parser, stop-side guard, and dynamic H1 heat cap"
+    },
+    {
+      "id": "slice-2-x-vision-and-unpriced-guard",
+      "title": "Multimodal X chart extraction, image SSRF/size guard, and UNPRICED_CHART handling",
+      "allowed_files": [
+        "advisor/llm_client.py",
+        "advisor/ingestors/dropbox_parser.py",
+        "advisor/ingestors/telegram_bot.py",
+        "tests/test_advisor_dropbox.py",
+        "tests/test_advisor_auto_book.py"
+      ],
+      "verify_cmd": "python -m unittest tests.test_advisor_dropbox tests.test_advisor_auto_book tests.test_advisor_signal_extractor tests.test_advisor_grader -v",
+      "commit_message": "feat(advisor): add multimodal X chart extraction and UNPRICED_CHART guardrail"
+    },
+    {
+      "id": "slice-3-brief-report-and-playbooks",
+      "title": "4-section brief refactor, live 4H structural levels, dynamic H1 heat cap, and report command hardening",
+      "allowed_files": [
+        "advisor/config.py",
+        "advisor/storage.py",
+        "advisor/market_context.py",
+        "advisor/brief_builder.py",
+        "advisor/scheduler.py",
+        "advisor/cli.py",
+        "advisor/ingestors/telegram_bot.py",
+        "tests/test_advisor_brief.py",
+        "tests/test_multi_playbook.py",
+        "tests/test_advisor_open_book_watcher.py"
+      ],
+      "verify_cmd": "python -m unittest discover -s tests -v",
+      "commit_message": "feat(advisor): refactor brief to 4 sections with live 4H levels and report hardening"
+    }
+  ]
+}
