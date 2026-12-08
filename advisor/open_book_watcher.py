@@ -12,6 +12,7 @@ from typing import Any, Literal, Protocol
 from engine.strategy.playbooks import PlaybookConfig, default_primary_playbook, load_enabled_playbooks
 
 from advisor.models import parse_iso_utc
+from advisor.position_monitor import AdvisorPositionMonitor
 from advisor.storage import AdvisorDB, OPEN_BOOK_WATCHER_KV_KEY, ReadOnlyCoreReader
 
 BookSource = Literal["CORE", "ADVISOR"]
@@ -231,6 +232,7 @@ def _normalize_advisor_open(pos: Mapping[str, Any]) -> dict[str, Any]:
         "entry_price": float(pos.get("entry_price", 0.0) or 0.0),
         "initial_stop": float(pos.get("initial_stop", 0.0) or 0.0),
         "trail_stop": float(pos.get("trail_stop", pos.get("initial_stop", 0.0)) or 0.0),
+        "extreme_price": float(pos.get("extreme_price", pos.get("entry_price", 0.0)) or 0.0),
         "take_profit": _parse_positive_float(pos.get("take_profit")),
         "leverage": float(pos.get("leverage", 5.0) or 5.0),
         "notional_usdt": float(pos.get("notional_usdt", 0.0) or 0.0),
@@ -256,6 +258,7 @@ class OpenBookWatcher:
         allowed_user_id: str,
         repo_root: Path | None = None,
         playbooks: tuple[PlaybookConfig, ...] | None = None,
+        position_monitor: AdvisorPositionMonitor | None = None,
     ) -> None:
         self.db = db
         self.core_reader = core_reader
@@ -263,6 +266,7 @@ class OpenBookWatcher:
         self.allowed_user_id = allowed_user_id.strip()
         self.repo_root = repo_root
         self._explicit_playbooks = playbooks
+        self.position_monitor = position_monitor
         self._supports_account_key = "account_key" in inspect.signature(core_reader.load_open_book_state).parameters
 
     def _active_playbooks(self) -> tuple[PlaybookConfig, ...]:
@@ -452,6 +456,28 @@ class OpenBookWatcher:
             }
             self.db.set_kv(OPEN_BOOK_WATCHER_KV_KEY, baseline, now)
             return []
+
+        swept_closed_ids: set[str] = set()
+        if self.position_monitor is not None:
+            try:
+                swept = self.position_monitor.check_once(now_utc=now)
+                swept_closed_ids = {
+                    str(p["position_id"]) for p in swept if p.get("position_id")
+                }
+            except Exception as exc:
+                print(
+                    f"[advisor.open_book_watcher] position monitor check error: {exc}",
+                    flush=True,
+                )
+            try:
+                self.position_monitor.ratchet_trails_once(now_utc=now)
+            except Exception as exc:
+                print(
+                    f"[advisor.open_book_watcher] trail ratchet error: {exc}",
+                    flush=True,
+                )
+            advisor_open_list = self.db.list_open_paper_positions()
+            advisor_closed_list = self.db.list_closed_paper_positions(limit=100)
 
         emitted: list[OpenBookEvent] = []
         assert isinstance(prev, dict)
@@ -675,6 +701,7 @@ class OpenBookWatcher:
             str(pos["position_id"]): pos for pos in advisor_closed_list if pos.get("position_id")
         }
 
+        emitted_closed_pids: set[str] = set()
         for pid, old_pos in prev_adv_open.items():
             if pid in cur_adv_open or pid in prev_adv_closed:
                 continue
@@ -695,6 +722,29 @@ class OpenBookWatcher:
             )
             self._deliver_and_commit(ev, payload=None, closed_id=pid, is_primary=False, now_utc=now)
             emitted.append(ev)
+            emitted_closed_pids.add(pid)
+
+        auto_exit_reasons = {"TAKE_PROFIT", "CHANDELIER_TRAIL", "STOP_LOSS", "CLOSED_LIQ"}
+        for closed_row in reversed(advisor_closed_list):
+            pid = str(closed_row.get("position_id") or "")
+            if not pid or pid in prev_adv_closed or pid in emitted_closed_pids:
+                continue
+            reason_val = str(closed_row.get("exit_reason") or "").upper()
+            if pid not in swept_closed_ids and reason_val not in auto_exit_reasons:
+                continue
+            msg = format_open_book_closed("ADVISOR", closed_row)
+            ev = OpenBookEvent(
+                source="ADVISOR",
+                event_type="CLOSED",
+                symbol=str(closed_row["symbol"]),
+                direction="SHORT" if str(closed_row["direction"]).upper() == "SHORT" else "LONG",
+                state_key=pid,
+                message_text=msg,
+                account_key="advisor",
+            )
+            self._deliver_and_commit(ev, payload=None, closed_id=pid, is_primary=False, now_utc=now)
+            emitted.append(ev)
+            emitted_closed_pids.add(pid)
 
         for pid, cur_pos in cur_adv_open.items():
             old_pos = prev_adv_open.get(pid)

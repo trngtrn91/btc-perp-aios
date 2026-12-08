@@ -44,7 +44,7 @@ export interface AdvisorPaperPosition {
   signal_id: number | null;
   symbol: string;
   direction: "LONG" | "SHORT";
-  status: "OPEN" | "CLOSED_MANUAL" | "CLOSED_SL" | "CLOSED_LIQ";
+  status: "OPEN" | "CLOSED_MANUAL" | "CLOSED_SL" | "CLOSED_LIQ" | "CLOSED_TP" | "CLOSED_TRAIL";
   entry_price: number;
   initial_stop: number;
   trail_stop: number;

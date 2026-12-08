@@ -154,10 +154,12 @@ CREATE TABLE IF NOT EXISTS advisor_paper_positions (
     signal_id INTEGER,
     symbol TEXT NOT NULL,
     direction TEXT NOT NULL CHECK (direction IN ('LONG', 'SHORT')),
-    status TEXT NOT NULL CHECK (status IN ('OPEN', 'CLOSED_MANUAL', 'CLOSED_SL', 'CLOSED_LIQ')),
+    status TEXT NOT NULL CHECK (status IN ('OPEN', 'CLOSED_MANUAL', 'CLOSED_SL', 'CLOSED_LIQ', 'CLOSED_TP', 'CLOSED_TRAIL')),
     entry_price REAL NOT NULL,
     initial_stop REAL NOT NULL,
     trail_stop REAL NOT NULL,
+    extreme_price REAL,
+    last_trail_bar_ms INTEGER,
     est_liq_price REAL NOT NULL,
     leverage REAL NOT NULL,
     legs_filled INTEGER NOT NULL CHECK (legs_filled BETWEEN 1 AND 3),
@@ -170,6 +172,7 @@ CREATE TABLE IF NOT EXISTS advisor_paper_positions (
     opened_at_utc TEXT NOT NULL,
     closed_at_utc TEXT,
     exit_price REAL,
+    exit_reason TEXT,
     realized_pnl_usdt REAL,
     realized_r_multiple REAL
 );
@@ -198,6 +201,7 @@ class AdvisorDB:
             self.conn.executescript(ADVISOR_SCHEMA_SQL)
             self.conn.commit()
             self._migrate_signals_grade_check()
+            self._migrate_paper_positions_schema()
 
     def _migrate_signals_grade_check(self) -> None:
         row = self.conn.execute(
@@ -278,6 +282,142 @@ class AdvisorDB:
         if fk_violations:
             raise sqlite3.IntegrityError(
                 f"Foreign key check failed after advisor_signals migration: {fk_violations}"
+            )
+
+    def _migrate_paper_positions_schema(self) -> None:
+        cols = {
+            str(r["name"])
+            for r in self.conn.execute("PRAGMA table_info(advisor_paper_positions)").fetchall()
+        }
+        if not cols:
+            return
+        added_col = False
+        if "trail_stop" not in cols:
+            self.conn.execute("ALTER TABLE advisor_paper_positions ADD COLUMN trail_stop REAL")
+            added_col = True
+        if "extreme_price" not in cols:
+            self.conn.execute("ALTER TABLE advisor_paper_positions ADD COLUMN extreme_price REAL")
+            added_col = True
+        if "last_trail_bar_ms" not in cols:
+            self.conn.execute(
+                "ALTER TABLE advisor_paper_positions ADD COLUMN last_trail_bar_ms INTEGER"
+            )
+            added_col = True
+        if "exit_reason" not in cols:
+            self.conn.execute("ALTER TABLE advisor_paper_positions ADD COLUMN exit_reason TEXT")
+            added_col = True
+        if added_col:
+            self.conn.commit()
+
+        self.conn.execute(
+            "UPDATE advisor_paper_positions SET trail_stop = initial_stop WHERE trail_stop IS NULL"
+        )
+        self.conn.execute(
+            "UPDATE advisor_paper_positions SET extreme_price = entry_price WHERE extreme_price IS NULL"
+        )
+        if self.conn.in_transaction:
+            self.conn.commit()
+
+        row = self.conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'advisor_paper_positions'"
+        ).fetchone()
+        ddl_sql = str(row["sql"] or "") if row is not None else ""
+        if row is None or ("'CLOSED_TP'" in ddl_sql and "'CLOSED_TRAIL'" in ddl_sql):
+            return
+
+        self.conn.commit()
+        self.conn.execute("PRAGMA foreign_keys = OFF;")
+        try:
+            self.conn.execute("BEGIN IMMEDIATE")
+            inner_row = self.conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'advisor_paper_positions'"
+            ).fetchone()
+            inner_sql = str(inner_row["sql"] or "") if inner_row is not None else ""
+            if inner_row is None or ("'CLOSED_TP'" in inner_sql and "'CLOSED_TRAIL'" in inner_sql):
+                self.conn.commit()
+                return
+            self.conn.execute(
+                """
+                CREATE TABLE advisor_paper_positions_new (
+                    position_id TEXT PRIMARY KEY,
+                    card_id TEXT UNIQUE NOT NULL,
+                    signal_id INTEGER,
+                    symbol TEXT NOT NULL,
+                    direction TEXT NOT NULL CHECK (direction IN ('LONG', 'SHORT')),
+                    status TEXT NOT NULL CHECK (status IN ('OPEN', 'CLOSED_MANUAL', 'CLOSED_SL', 'CLOSED_LIQ', 'CLOSED_TP', 'CLOSED_TRAIL')),
+                    entry_price REAL NOT NULL,
+                    initial_stop REAL NOT NULL,
+                    trail_stop REAL NOT NULL,
+                    extreme_price REAL,
+                    last_trail_bar_ms INTEGER,
+                    est_liq_price REAL NOT NULL,
+                    leverage REAL NOT NULL,
+                    legs_filled INTEGER NOT NULL CHECK (legs_filled BETWEEN 1 AND 3),
+                    pyramid_legs_json TEXT NOT NULL,
+                    qty REAL NOT NULL,
+                    notional_usdt REAL NOT NULL,
+                    margin_allocated_usdt REAL NOT NULL,
+                    risk_usdt REAL NOT NULL,
+                    fees_paid_usdt REAL NOT NULL DEFAULT 0.0,
+                    opened_at_utc TEXT NOT NULL,
+                    closed_at_utc TEXT,
+                    exit_price REAL,
+                    exit_reason TEXT,
+                    realized_pnl_usdt REAL,
+                    realized_r_multiple REAL
+                )
+                """
+            )
+            self.conn.execute(
+                """
+                INSERT INTO advisor_paper_positions_new (
+                    position_id, card_id, signal_id, symbol, direction, status,
+                    entry_price, initial_stop, trail_stop, extreme_price, last_trail_bar_ms,
+                    est_liq_price, leverage, legs_filled, pyramid_legs_json, qty,
+                    notional_usdt, margin_allocated_usdt, risk_usdt, fees_paid_usdt,
+                    opened_at_utc, closed_at_utc, exit_price, exit_reason,
+                    realized_pnl_usdt, realized_r_multiple
+                )
+                SELECT
+                    position_id, card_id, signal_id, symbol, direction, status,
+                    entry_price, initial_stop,
+                    COALESCE(trail_stop, initial_stop),
+                    COALESCE(extreme_price, entry_price),
+                    last_trail_bar_ms,
+                    est_liq_price, leverage, legs_filled, pyramid_legs_json, qty,
+                    notional_usdt, margin_allocated_usdt, risk_usdt, fees_paid_usdt,
+                    opened_at_utc, closed_at_utc, exit_price, exit_reason,
+                    realized_pnl_usdt, realized_r_multiple
+                FROM advisor_paper_positions
+                """
+            )
+            self.conn.execute("DROP TABLE advisor_paper_positions")
+            self.conn.execute(
+                "ALTER TABLE advisor_paper_positions_new RENAME TO advisor_paper_positions"
+            )
+            self.conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_advisor_paper_status_opened
+                    ON advisor_paper_positions (status, opened_at_utc DESC)
+                """
+            )
+            self.conn.execute(
+                """
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_advisor_paper_open_symbol
+                    ON advisor_paper_positions (symbol) WHERE status = 'OPEN'
+                """
+            )
+            self.conn.commit()
+        except Exception:
+            if self.conn.in_transaction:
+                self.conn.rollback()
+            raise
+        finally:
+            self.conn.execute("PRAGMA foreign_keys = ON;")
+        fk_violations = self.conn.execute("PRAGMA foreign_key_check").fetchall()
+        if fk_violations:
+            raise sqlite3.IntegrityError(
+                f"Foreign key check failed after advisor_paper_positions migration: {fk_violations}"
             )
 
     def close(self) -> None:
@@ -895,7 +1035,21 @@ class AdvisorDB:
             "status": str(row["status"]),
             "entry_price": float(row["entry_price"]),
             "initial_stop": float(row["initial_stop"]),
-            "trail_stop": float(row["trail_stop"]),
+            "trail_stop": (
+                float(row["trail_stop"])
+                if row["trail_stop"] is not None
+                else float(row["initial_stop"])
+            ),
+            "extreme_price": (
+                float(row["extreme_price"])
+                if ("extreme_price" in cols and row["extreme_price"] is not None)
+                else float(row["entry_price"])
+            ),
+            "last_trail_bar_ms": (
+                int(row["last_trail_bar_ms"])
+                if ("last_trail_bar_ms" in cols and row["last_trail_bar_ms"] is not None)
+                else None
+            ),
             "est_liq_price": float(row["est_liq_price"]),
             "leverage": float(row["leverage"]),
             "legs_filled": int(row["legs_filled"]),
@@ -908,6 +1062,11 @@ class AdvisorDB:
             "opened_at_utc": str(row["opened_at_utc"]),
             "closed_at_utc": str(row["closed_at_utc"]) if row["closed_at_utc"] is not None else None,
             "exit_price": float(row["exit_price"]) if row["exit_price"] is not None else None,
+            "exit_reason": (
+                str(row["exit_reason"])
+                if ("exit_reason" in cols and row["exit_reason"] is not None)
+                else None
+            ),
             "realized_pnl_usdt": (
                 float(row["realized_pnl_usdt"]) if row["realized_pnl_usdt"] is not None else None
             ),
@@ -986,10 +1145,10 @@ class AdvisorDB:
                         """
                         INSERT INTO advisor_paper_positions (
                             position_id, card_id, signal_id, symbol, direction, status,
-                            entry_price, initial_stop, trail_stop, est_liq_price, leverage,
+                            entry_price, initial_stop, trail_stop, extreme_price, est_liq_price, leverage,
                             legs_filled, pyramid_legs_json, qty, notional_usdt,
                             margin_allocated_usdt, risk_usdt, fees_paid_usdt, opened_at_utc
-                        ) VALUES (?, ?, ?, ?, ?, 'OPEN', ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?)
+                        ) VALUES (?, ?, ?, ?, ?, 'OPEN', ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             position_id,
@@ -1000,6 +1159,7 @@ class AdvisorDB:
                             resolved_fill,
                             float(card["initial_stop"]),
                             float(card["initial_stop"]),
+                            resolved_fill,
                             float(card["est_liq_price"]),
                             leverage,
                             str(card["pyramid_legs_json"]),
@@ -1219,19 +1379,106 @@ class AdvisorDB:
                 self.conn.rollback()
                 raise
 
+    def update_paper_position_trail(
+        self,
+        position_id: str,
+        *,
+        extreme_price: float,
+        trail_stop: float,
+        last_trail_bar_ms: int | None = None,
+    ) -> dict[str, Any] | None:
+        ext = float(extreme_price)
+        stop = float(trail_stop)
+        if not math.isfinite(ext) or ext <= 0.0:
+            raise ValueError("extreme_price must be positive and finite")
+        if not math.isfinite(stop) or stop <= 0.0:
+            raise ValueError("trail_stop must be positive and finite")
+
+        with self._lock:
+            self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = self.conn.execute(
+                    "SELECT * FROM advisor_paper_positions WHERE position_id = ?",
+                    (position_id,),
+                ).fetchone()
+                if row is None or str(row["status"]) != "OPEN":
+                    self.conn.commit()
+                    return None
+
+                direction = str(row["direction"]).upper()
+                initial_stop = float(row["initial_stop"])
+                cur_extreme = (
+                    float(row["extreme_price"])
+                    if row["extreme_price"] is not None
+                    else float(row["entry_price"])
+                )
+                cur_trail = (
+                    float(row["trail_stop"])
+                    if row["trail_stop"] is not None
+                    else initial_stop
+                )
+
+                if direction == "SHORT":
+                    next_extreme = min(cur_extreme, ext)
+                    next_trail = min(cur_trail, initial_stop, stop)
+                else:
+                    next_extreme = max(cur_extreme, ext)
+                    next_trail = max(cur_trail, initial_stop, stop)
+
+                existing_bar_ms = row["last_trail_bar_ms"]
+                if last_trail_bar_ms is not None:
+                    prev_bar = int(existing_bar_ms) if existing_bar_ms is not None else 0
+                    next_bar_ms: int | None = max(prev_bar, int(last_trail_bar_ms))
+                else:
+                    next_bar_ms = int(existing_bar_ms) if existing_bar_ms is not None else None
+
+                cur = self.conn.execute(
+                    """
+                    UPDATE advisor_paper_positions
+                    SET extreme_price = ?,
+                        trail_stop = ?,
+                        last_trail_bar_ms = ?
+                    WHERE position_id = ? AND status = 'OPEN'
+                    """,
+                    (next_extreme, next_trail, next_bar_ms, position_id),
+                )
+                if cur.rowcount != 1:
+                    raise ValueError(f"Position {position_id} state changed concurrently")
+                updated = self._select_paper_position_by_id(position_id)
+                assert updated is not None
+                result = self._row_to_paper_position(updated)
+                self.conn.commit()
+                return result
+            except Exception:
+                self.conn.rollback()
+                raise
+
     def close_paper_position(
         self,
         position_id: str,
         *,
         exit_price: float,
         status: str = "CLOSED_MANUAL",
+        exit_reason: str | None = None,
         closed_at_utc: datetime | None = None,
     ) -> dict[str, Any]:
-        if status not in ("CLOSED_MANUAL", "CLOSED_SL", "CLOSED_LIQ"):
+        default_exit_reasons = {
+            "CLOSED_TP": "TAKE_PROFIT",
+            "CLOSED_TRAIL": "CHANDELIER_TRAIL",
+            "CLOSED_SL": "STOP_LOSS",
+            "CLOSED_LIQ": "CLOSED_LIQ",
+            "CLOSED_MANUAL": "CLOSED_MANUAL",
+        }
+        if status not in default_exit_reasons:
             raise ValueError(f"Invalid closed status: {status}")
         resolved_exit = float(exit_price)
         if not math.isfinite(resolved_exit) or resolved_exit <= 0.0:
             raise ValueError("exit_price must be positive")
+        resolved_reason = (
+            str(exit_reason).strip().upper()
+            if exit_reason is not None and str(exit_reason).strip()
+            else default_exit_reasons[status]
+        )
         now_dt = closed_at_utc or datetime.now(tz=timezone.utc)
 
         with self._lock:
@@ -1264,6 +1511,7 @@ class AdvisorDB:
                     SET status = ?,
                         closed_at_utc = ?,
                         exit_price = ?,
+                        exit_reason = ?,
                         fees_paid_usdt = ?,
                         realized_pnl_usdt = ?,
                         realized_r_multiple = ?
@@ -1273,6 +1521,7 @@ class AdvisorDB:
                         status,
                         to_iso_utc(now_dt),
                         resolved_exit,
+                        resolved_reason,
                         total_fees,
                         net_pnl,
                         net_r,

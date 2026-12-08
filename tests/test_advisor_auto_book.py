@@ -10,6 +10,7 @@ from advisor.ingestors.telegram_bot import DropBoxBotService
 from advisor.ingestors.telethon_listener import TelethonSignalProcessor
 from advisor.models import CoreStateSnapshot, SymbolMarketSnapshot
 from advisor.open_book_watcher import OpenBookWatcher
+from advisor.position_monitor import AdvisorPositionMonitor
 from advisor.storage import AdvisorDB, ReadOnlyCoreReader
 
 
@@ -813,6 +814,181 @@ class TestAdvisorAutoBook(unittest.TestCase):
                     self.assertIsNone(tg_client.send_message("123456", "BTCUSDT | STALE_BAR_MISSED_CLOSE (90m old)"))
                     self.assertIsNone(tg_client.send_message("123456", "BTCUSDT | ADVERSE_QUOTE_DRIFT_SKIP (+80 bps)"))
                     mock_urlopen.assert_not_called()
+            finally:
+                db.close()
+
+    def test_auto_book_short_tp_full_exit_and_chandelier_trail_e2e(self) -> None:
+        from engine.models import Candle
+
+        class _ShortSetupLLM:
+            def extract_json(self, system_prompt: str, user_content: str, *, max_chars: int = 8000) -> dict[str, object]:
+                tp_val: float | None = None
+                if "tp 47000" in user_content.lower():
+                    tp_val = 47000.0
+                elif "tp 42000" in user_content.lower():
+                    tp_val = 42000.0
+                return {
+                    "is_trade_signal": True,
+                    "ticker": "BTCUSDT",
+                    "direction": "SHORT",
+                    "entry_low": 50000.0,
+                    "entry_high": 50000.0,
+                    "stop_loss": 52000.0,
+                    "take_profit": tp_val,
+                    "leverage": 10.0,
+                    "confidence": 0.95,
+                }
+
+        class _BearContextProvider(_FakeContextProvider):
+            def get_symbol_context(self, symbol: str, **kwargs: object) -> SymbolMarketSnapshot:
+                return SymbolMarketSnapshot(
+                    symbol=symbol,
+                    live_price=self.live_price,
+                    change_24h_pct=-1.8,
+                    ema50_4h=49500.0,
+                    ema150_4h=51000.0,
+                    trend_4h="BEAR",
+                    atr14_4h_pct=1.2,
+                    ema20_1h=self.live_price * 0.999,
+                    ema50_1h=self.live_price * 1.005,
+                    rsi14_1h=42.0,
+                    trend_1h="BEAR",
+                    funding_rate_8h=0.0001,
+                    fr_z=0.1,
+                    oi_change_24h_pct=1.0,
+                    as_of_utc="2026-12-04T12:00:00+00:00",
+                )
+
+        def _bars(rows: list[tuple[float, float, float, float]], start_utc: datetime) -> list[Candle]:
+            bar_ms = 4 * 60 * 60 * 1000
+            start_ms = int(start_utc.timestamp() * 1000)
+            return [
+                Candle(
+                    open_time_ms=start_ms + i * bar_ms,
+                    close_time_ms=start_ms + (i + 1) * bar_ms - 1,
+                    open=o,
+                    high=h,
+                    low=l,
+                    close=c,
+                    volume=100.0,
+                    taker_buy_volume=50.0,
+                )
+                for i, (o, h, l, c) in enumerate(rows)
+            ]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = AdvisorDB(root / "advisor.sqlite")
+            try:
+                bot = _FakeBotClient()
+                live_marks = {"BTCUSDT": 50000.0}
+                bars_store: list[Candle] = []
+                monitor = AdvisorPositionMonitor(
+                    db=db,
+                    price_fetcher=lambda syms: {s: live_marks[s] for s in syms if s in live_marks},
+                    klines_fetcher=lambda sym, end_ms: bars_store,
+                )
+                watcher = OpenBookWatcher(
+                    db=db,
+                    core_reader=ReadOnlyCoreReader(root / "state.sqlite"),
+                    bot_client=bot,
+                    allowed_user_id="123456",
+                    position_monitor=monitor,
+                )
+                t0 = datetime(2026, 12, 4, 12, 0, tzinfo=timezone.utc)
+                watcher.poll_once(now_utc=t0)
+
+                svc = DropBoxBotService(
+                    config=_make_cfg(root),
+                    db=db,
+                    bot_client=bot,
+                    core_reader=_FakeCoreReader(root / "state.sqlite"),
+                    market_provider=_BearContextProvider(live_price=50000.0),
+                    llm_client=_ShortSetupLLM(),
+                )
+
+                # 1) Auto-open SHORT with TP=47000 -> closes 100% on 15s poll at mark=46566
+                svc.handle_update(
+                    {
+                        "update_id": 100,
+                        "message": {
+                            "message_id": 500,
+                            "from": {"id": 123456},
+                            "chat": {"id": 123456},
+                            "text": "/grade BTCUSDT SHORT entry 50000 sl 52000 tp 47000 10x",
+                        },
+                    },
+                    now_utc=t0,
+                )
+                pos1 = db.list_open_paper_positions()[0]
+                self.assertAlmostEqual(pos1["trail_stop"], 52000.0)
+                self.assertAlmostEqual(pos1["extreme_price"], 50000.0)
+
+                live_marks["BTCUSDT"] = 46566.0
+                ev1 = watcher.poll_once(now_utc=t0 + timedelta(seconds=15))
+                self.assertEqual(len(ev1), 1)
+                self.assertEqual(db.list_open_paper_positions(), [])
+                self.assertEqual(db.list_closed_paper_positions(limit=5)[0]["exit_reason"], "TAKE_PROFIT")
+
+                # 2) Auto-open SHORT without TP -> 4H Chandelier ratchet + close on rebound
+                t1 = datetime(2026, 12, 5, 0, 0, tzinfo=timezone.utc)
+                live_marks["BTCUSDT"] = 50000.0
+                svc.handle_update(
+                    {
+                        "update_id": 101,
+                        "message": {
+                            "message_id": 501,
+                            "from": {"id": 123456},
+                            "chat": {"id": 123456},
+                            "text": "/grade BTCUSDT SHORT entry 50000 sl 52000 10x",
+                        },
+                    },
+                    now_utc=t1,
+                )
+                bars_store[:] = _bars(
+                    [(50000.0, 50200.0, 49800.0, 50000.0)] * 14
+                    + [(50000.0, 50050.0, 47000.0, 47400.0)],
+                    start_utc=t1 - timedelta(hours=14 * 4),
+                )
+                live_marks["BTCUSDT"] = 47400.0
+                watcher.poll_once(now_utc=t1 + timedelta(hours=4, seconds=15))
+                pos2 = db.list_open_paper_positions()[0]
+                self.assertLess(pos2["trail_stop"], 50000.0)
+                live_marks["BTCUSDT"] = pos2["trail_stop"] + 5.0
+                ev2 = watcher.poll_once(now_utc=t1 + timedelta(hours=4, seconds=30))
+                self.assertEqual(len(ev2), 1)
+                self.assertEqual(db.list_closed_paper_positions(limit=5)[0]["exit_reason"], "CHANDELIER_TRAIL")
+
+                # 3) Auto-open SHORT with TP=42000 (not reached) -> ratchets below entry & locks profit on reversal
+                t2 = datetime(2026, 12, 6, 0, 0, tzinfo=timezone.utc)
+                live_marks["BTCUSDT"] = 50000.0
+                svc.handle_update(
+                    {
+                        "update_id": 102,
+                        "message": {
+                            "message_id": 502,
+                            "from": {"id": 123456},
+                            "chat": {"id": 123456},
+                            "text": "/grade BTCUSDT SHORT entry 50000 sl 52000 tp 42000 10x",
+                        },
+                    },
+                    now_utc=t2,
+                )
+                bars_store[:] = _bars(
+                    [(50000.0, 50200.0, 49800.0, 50000.0)] * 14
+                    + [(50000.0, 50050.0, 43500.0, 44000.0)],
+                    start_utc=t2 - timedelta(hours=14 * 4),
+                )
+                live_marks["BTCUSDT"] = 44000.0
+                watcher.poll_once(now_utc=t2 + timedelta(hours=4, seconds=15))
+                pos3 = db.list_open_paper_positions()[0]
+                self.assertLess(pos3["trail_stop"], 50000.0)
+                live_marks["BTCUSDT"] = pos3["trail_stop"] + 5.0
+                ev3 = watcher.poll_once(now_utc=t2 + timedelta(hours=4, seconds=30))
+                self.assertEqual(len(ev3), 1)
+                c3 = db.list_closed_paper_positions(limit=5)[0]
+                self.assertEqual(c3["exit_reason"], "CHANDELIER_TRAIL")
+                self.assertGreater(c3["realized_pnl_usdt"], 0.0)
             finally:
                 db.close()
 
