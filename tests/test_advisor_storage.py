@@ -852,6 +852,104 @@ class TestAdvisorStorage(unittest.TestCase):
             finally:
                 db.close()
 
+    def test_paper_positions_migration_backfills_trail_extreme_and_allows_tp_trail_close(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "legacy_pos.sqlite"
+            raw = sqlite3.connect(str(db_path))
+            raw.executescript(
+                """
+                CREATE TABLE advisor_paper_positions (
+                    position_id TEXT PRIMARY KEY,
+                    card_id TEXT UNIQUE NOT NULL,
+                    signal_id INTEGER,
+                    symbol TEXT NOT NULL,
+                    direction TEXT NOT NULL CHECK (direction IN ('LONG', 'SHORT')),
+                    status TEXT NOT NULL CHECK (status IN ('OPEN', 'CLOSED_MANUAL', 'CLOSED_SL', 'CLOSED_LIQ')),
+                    entry_price REAL NOT NULL,
+                    initial_stop REAL NOT NULL,
+                    est_liq_price REAL NOT NULL,
+                    leverage REAL NOT NULL,
+                    legs_filled INTEGER NOT NULL CHECK (legs_filled BETWEEN 1 AND 3),
+                    pyramid_legs_json TEXT NOT NULL,
+                    qty REAL NOT NULL,
+                    notional_usdt REAL NOT NULL,
+                    margin_allocated_usdt REAL NOT NULL,
+                    risk_usdt REAL NOT NULL,
+                    fees_paid_usdt REAL NOT NULL DEFAULT 0.0,
+                    opened_at_utc TEXT NOT NULL,
+                    closed_at_utc TEXT,
+                    exit_price REAL,
+                    realized_pnl_usdt REAL,
+                    realized_r_multiple REAL
+                );
+                INSERT INTO advisor_paper_positions (
+                    position_id, card_id, signal_id, symbol, direction, status,
+                    entry_price, initial_stop, est_liq_price, leverage, legs_filled,
+                    pyramid_legs_json, qty, notional_usdt, margin_allocated_usdt,
+                    risk_usdt, fees_paid_usdt, opened_at_utc
+                ) VALUES (
+                    'pos-legacy-1', 'card-legacy-1', NULL, 'BTCUSDT', 'SHORT', 'OPEN',
+                    50000.0, 52000.0, 54500.0, 10.0, 1,
+                    '[]', 0.02, 1000.0, 100.0, 40.0, 0.6, '2026-12-01T00:00:00+00:00'
+                );
+                """
+            )
+            raw.commit()
+            raw.close()
+
+            db = AdvisorDB(db_path)
+            try:
+                cols = {
+                    str(r["name"])
+                    for r in db.conn.execute("PRAGMA table_info(advisor_paper_positions)").fetchall()
+                }
+                self.assertIn("trail_stop", cols)
+                self.assertIn("extreme_price", cols)
+                self.assertIn("last_trail_bar_ms", cols)
+                self.assertIn("exit_reason", cols)
+
+                open_rows = db.list_open_paper_positions()
+                self.assertEqual(len(open_rows), 1)
+                self.assertAlmostEqual(open_rows[0]["trail_stop"], 52000.0)
+                self.assertAlmostEqual(open_rows[0]["extreme_price"], 50000.0)
+
+                # Ratchet tighter for SHORT works and never widens
+                tight = db.update_paper_position_trail(
+                    "pos-legacy-1",
+                    extreme_price=48000.0,
+                    trail_stop=49500.0,
+                    last_trail_bar_ms=1733100000000,
+                )
+                assert tight is not None
+                self.assertAlmostEqual(tight["trail_stop"], 49500.0)
+                self.assertAlmostEqual(tight["extreme_price"], 48000.0)
+
+                wider = db.update_paper_position_trail(
+                    "pos-legacy-1",
+                    extreme_price=49000.0,
+                    trail_stop=51000.0,
+                    last_trail_bar_ms=1733114400000,
+                )
+                assert wider is not None
+                self.assertAlmostEqual(wider["trail_stop"], 49500.0)
+                self.assertAlmostEqual(wider["extreme_price"], 48000.0)
+
+                # Close via CLOSED_TP succeeds after CHECK constraint migration
+                closed = db.close_paper_position(
+                    "pos-legacy-1",
+                    exit_price=46566.0,
+                    status="CLOSED_TP",
+                    exit_reason="TAKE_PROFIT",
+                )
+                self.assertEqual(closed["status"], "CLOSED_TP")
+                self.assertEqual(closed["exit_reason"], "TAKE_PROFIT")
+            finally:
+                db.close()
+
+            # Re-opening DB is idempotent
+            db2 = AdvisorDB(db_path)
+            db2.close()
+
 
 if __name__ == "__main__":
     unittest.main()

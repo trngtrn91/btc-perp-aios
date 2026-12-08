@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
+from engine.models import Candle
 from engine.storage.db import StateDB
 
 from advisor.models import ManualExecutionCard, ParsedSignal, PyramidLeg
@@ -16,6 +17,7 @@ from advisor.open_book_watcher import (
     format_open_book_leg_added,
     format_open_book_opened,
 )
+from advisor.position_monitor import AdvisorPositionMonitor
 from advisor.storage import AdvisorDB, OPEN_BOOK_WATCHER_KV_KEY, ReadOnlyCoreReader
 
 
@@ -45,8 +47,9 @@ def _seed_advisor_card(
     take_profit: float | None = None,
     leverage: float = 10.0,
     msg_id: str = "m-1",
+    created_at_utc: datetime | None = None,
 ) -> datetime:
-    now = datetime(2026, 12, 4, 12, 0, tzinfo=timezone.utc)
+    now = created_at_utc or datetime(2026, 12, 4, 12, 0, tzinfo=timezone.utc)
     sig = ParsedSignal(
         is_trade_signal=True,
         raw_ticker=symbol,
@@ -89,7 +92,11 @@ def _seed_advisor_card(
         sl_distance_pct=5.0,
         atr14_pct=1.67,
         suggested_leverage=leverage,
-        est_liq_price=182.0 if direction == "LONG" else 218.0,
+        est_liq_price=(
+            entry_ref * (1.0 - 0.9 / max(1.0, leverage))
+            if direction == "LONG"
+            else entry_ref * (1.0 + 0.9 / max(1.0, leverage))
+        ),
         equity_snapshot_usdt=10000.0,
         risk_pct_applied=1.0,
         macro_size_mult=1.0,
@@ -683,6 +690,207 @@ class TestAdvisorOpenBookWatcher(unittest.TestCase):
                 # Re-poll same scan -> still zero DMs
                 self.assertEqual(watcher.poll_once(), [])
                 self.assertEqual(bot.sent, [])
+            finally:
+                db.close()
+
+    def test_short_tp_full_exit_and_chandelier_trail_two_loop_watcher(self) -> None:
+        def _bars(rows: list[tuple[float, float, float, float]], start_utc: datetime) -> list[Candle]:
+            bar_ms = 4 * 60 * 60 * 1000
+            start_ms = int(start_utc.timestamp() * 1000)
+            return [
+                Candle(
+                    open_time_ms=start_ms + i * bar_ms,
+                    close_time_ms=start_ms + (i + 1) * bar_ms - 1,
+                    open=o,
+                    high=h,
+                    low=l,
+                    close=c,
+                    volume=100.0,
+                    taker_buy_volume=50.0,
+                )
+                for i, (o, h, l, c) in enumerate(rows)
+            ]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = AdvisorDB(root / "advisor.sqlite")
+            try:
+                bot = _FakeNotifier()
+                mark_by_sym: dict[str, float] = {"BTCUSDT": 49500.0}
+                bars_by_sym: dict[str, list[Candle]] = {}
+
+                monitor = AdvisorPositionMonitor(
+                    db=db,
+                    price_fetcher=lambda syms: {s: mark_by_sym[s] for s in syms if s in mark_by_sym},
+                    klines_fetcher=lambda sym, end_ms: bars_by_sym.get(sym, []),
+                )
+                watcher = OpenBookWatcher(
+                    db=db,
+                    core_reader=ReadOnlyCoreReader(root / "state.sqlite"),
+                    bot_client=bot,
+                    allowed_user_id="123456",
+                    position_monitor=monitor,
+                )
+                t0 = datetime(2026, 12, 4, 12, 0, tzinfo=timezone.utc)
+                watcher.poll_once(now_utc=t0)
+
+                # Scenario 1: SHORT with TP = 47000 closes 100% immediately on 15s poll when mark = 46566
+                _seed_advisor_card(
+                    db,
+                    card_id="card-short-tp-47k",
+                    symbol="BTCUSDT",
+                    direction="SHORT",
+                    entry_ref=50000.0,
+                    initial_stop=52000.0,
+                    take_profit=47000.0,
+                    msg_id="m-sc1",
+                )
+                p1 = db.approve_card_to_paper("card-short-tp-47k", fill_price=50000.0, opened_at_utc=t0)
+                db.record_notified_advisor_open(p1, now_utc=t0)
+
+                mark_by_sym["BTCUSDT"] = 46566.0
+                ev1 = watcher.poll_once(now_utc=t0 + timedelta(seconds=15))
+                self.assertEqual(len(ev1), 1)
+                self.assertEqual(db.list_open_paper_positions(), [])
+                closed1 = db.list_closed_paper_positions(limit=5)[0]
+                self.assertEqual(closed1["status"], "CLOSED_TP")
+                self.assertEqual(closed1["exit_reason"], "TAKE_PROFIT")
+                self.assertAlmostEqual(closed1["exit_price"], 46566.0)
+                self.assertIn("OPEN BOOK | CLOSED [ADVISOR] | TAKE_PROFIT", bot.sent[-1][1])
+                # Idempotent on re-poll
+                self.assertEqual(watcher.poll_once(now_utc=t0 + timedelta(seconds=30)), [])
+
+                # Scenario 2: SHORT without TP (take_profit=None) ratchets trail_stop down on new 4H lows
+                # and closes 100% when mark rebounds across trail_stop (CHANDELIER_TRAIL)
+                t1 = datetime(2026, 12, 5, 0, 0, tzinfo=timezone.utc)
+                _seed_advisor_card(
+                    db,
+                    card_id="card-short-no-tp",
+                    symbol="BTCUSDT",
+                    direction="SHORT",
+                    entry_ref=50000.0,
+                    initial_stop=52000.0,
+                    take_profit=None,
+                    msg_id="m-sc2",
+                    created_at_utc=t1,
+                )
+                p2 = db.approve_card_to_paper("card-short-no-tp", fill_price=50000.0, opened_at_utc=t1)
+                db.record_notified_advisor_open(p2, now_utc=t1)
+                self.assertAlmostEqual(p2["trail_stop"], 52000.0)
+                self.assertAlmostEqual(p2["extreme_price"], 50000.0)
+
+                # 14 warm-up 4H bars with TR=400, then bar after t1 drops to 47000 (ATR~400 -> trail ~ 48200)
+                bars_by_sym["BTCUSDT"] = _bars(
+                    [(50000.0, 50200.0, 49800.0, 50000.0)] * 14
+                    + [
+                        (50000.0, 50100.0, 47000.0, 47400.0),  # new low 47000
+                        (47400.0, 48100.0, 47300.0, 47900.0),  # higher low -> trail must NOT widen
+                    ],
+                    start_utc=t1 - timedelta(hours=14 * 4),
+                )
+                mark_by_sym["BTCUSDT"] = 47900.0
+                self.assertEqual(watcher.poll_once(now_utc=t1 + timedelta(hours=8, seconds=15)), [])
+                open2 = db.list_open_paper_positions()[0]
+                self.assertAlmostEqual(open2["extreme_price"], 47000.0)
+                self.assertLess(open2["trail_stop"], 50000.0)  # ratcheted below initial_stop and entry
+                ratcheted_stop2 = open2["trail_stop"]
+
+                # Rebound crosses ratcheted trail_stop -> 100% close via CHANDELIER_TRAIL
+                mark_by_sym["BTCUSDT"] = ratcheted_stop2 + 5.0
+                ev2 = watcher.poll_once(now_utc=t1 + timedelta(hours=8, seconds=30))
+                self.assertEqual(len(ev2), 1)
+                self.assertEqual(db.list_open_paper_positions(), [])
+                closed2 = db.list_closed_paper_positions(limit=5)[0]
+                self.assertEqual(closed2["status"], "CLOSED_TRAIL")
+                self.assertEqual(closed2["exit_reason"], "CHANDELIER_TRAIL")
+                self.assertGreater(closed2["realized_pnl_usdt"], 0.0)
+                self.assertIn("OPEN BOOK | CLOSED [ADVISOR] | CHANDELIER_TRAIL", bot.sent[-1][1])
+
+                # Scenario 3: SHORT with TP = 42000 (not yet reached) ratchets trail_stop below entry_price
+                # on new 4H lows and locks in profit via CHANDELIER_TRAIL on reversal before 42000
+                t2 = datetime(2026, 12, 6, 0, 0, tzinfo=timezone.utc)
+                _seed_advisor_card(
+                    db,
+                    card_id="card-short-tp-42k",
+                    symbol="BTCUSDT",
+                    direction="SHORT",
+                    entry_ref=50000.0,
+                    initial_stop=52000.0,
+                    take_profit=42000.0,
+                    msg_id="m-sc3",
+                    created_at_utc=t2,
+                )
+                p3 = db.approve_card_to_paper("card-short-tp-42k", fill_price=50000.0, opened_at_utc=t2)
+                db.record_notified_advisor_open(p3, now_utc=t2)
+
+                bars_by_sym["BTCUSDT"] = _bars(
+                    [(50000.0, 50200.0, 49800.0, 50000.0)] * 14
+                    + [(50000.0, 50050.0, 43500.0, 44000.0)],
+                    start_utc=t2 - timedelta(hours=14 * 4),
+                )
+                mark_by_sym["BTCUSDT"] = 44000.0  # above TP 42000
+                self.assertEqual(watcher.poll_once(now_utc=t2 + timedelta(hours=4, seconds=15)), [])
+                open3 = db.list_open_paper_positions()[0]
+                self.assertAlmostEqual(open3["extreme_price"], 43500.0)
+                self.assertLess(open3["trail_stop"], 50000.0)
+                ratcheted_stop3 = open3["trail_stop"]
+
+                # Reversal hits ratcheted trail_stop before TP 42000 -> locks in profit
+                mark_by_sym["BTCUSDT"] = ratcheted_stop3 + 10.0
+                ev3 = watcher.poll_once(now_utc=t2 + timedelta(hours=4, seconds=30))
+                self.assertEqual(len(ev3), 1)
+                self.assertEqual(db.list_open_paper_positions(), [])
+                closed3 = db.list_closed_paper_positions(limit=5)[0]
+                self.assertEqual(closed3["status"], "CLOSED_TRAIL")
+                self.assertEqual(closed3["exit_reason"], "CHANDELIER_TRAIL")
+                self.assertGreater(closed3["realized_pnl_usdt"], 0.0)
+                self.assertIn("OPEN BOOK | CLOSED [ADVISOR] | CHANDELIER_TRAIL", bot.sent[-1][1])
+            finally:
+                db.close()
+
+    def test_sweep_closed_within_grace_window_retries_failed_dm(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = AdvisorDB(root / "advisor.sqlite")
+            try:
+                bot = _FakeNotifier(fail_on_substring="TAKE_PROFIT")
+                monitor = AdvisorPositionMonitor(
+                    db=db,
+                    price_fetcher=lambda syms: {"BTCUSDT": 46566.0},
+                    klines_fetcher=None,
+                )
+                watcher = OpenBookWatcher(
+                    db=db,
+                    core_reader=ReadOnlyCoreReader(root / "state.sqlite"),
+                    bot_client=bot,
+                    allowed_user_id="123456",
+                    position_monitor=monitor,
+                )
+                t0 = datetime(2026, 12, 4, 12, 0, tzinfo=timezone.utc)
+                watcher.poll_once(now_utc=t0)
+
+                _seed_advisor_card(
+                    db,
+                    card_id="card-grace-tp",
+                    symbol="BTCUSDT",
+                    direction="SHORT",
+                    entry_ref=50000.0,
+                    initial_stop=52000.0,
+                    take_profit=47000.0,
+                    msg_id="m-grace-tp",
+                )
+                db.approve_card_to_paper("card-grace-tp", fill_price=50000.0, opened_at_utc=t0)
+
+                # First poll sweeps & closes at TP inside grace window, then Telegram 429 fails send
+                with self.assertRaises(RuntimeError):
+                    watcher.poll_once(now_utc=t0 + timedelta(seconds=10))
+                self.assertEqual(db.list_open_paper_positions(), [])
+
+                # Next poll retries and delivers CLOSED DM exactly once
+                ev = watcher.poll_once(now_utc=t0 + timedelta(seconds=25))
+                self.assertEqual(len(ev), 1)
+                self.assertIn("OPEN BOOK | CLOSED [ADVISOR] | TAKE_PROFIT", bot.sent[-1][1])
+                self.assertEqual(watcher.poll_once(now_utc=t0 + timedelta(seconds=40)), [])
             finally:
                 db.close()
 

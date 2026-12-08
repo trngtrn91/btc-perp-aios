@@ -32,10 +32,12 @@ CREATE TABLE IF NOT EXISTS advisor_paper_positions (
     signal_id INTEGER,
     symbol TEXT NOT NULL,
     direction TEXT NOT NULL CHECK (direction IN ('LONG', 'SHORT')),
-    status TEXT NOT NULL CHECK (status IN ('OPEN', 'CLOSED_MANUAL', 'CLOSED_SL', 'CLOSED_LIQ')),
+    status TEXT NOT NULL CHECK (status IN ('OPEN', 'CLOSED_MANUAL', 'CLOSED_SL', 'CLOSED_LIQ', 'CLOSED_TP', 'CLOSED_TRAIL')),
     entry_price REAL NOT NULL,
     initial_stop REAL NOT NULL,
     trail_stop REAL NOT NULL,
+    extreme_price REAL,
+    last_trail_bar_ms INTEGER,
     est_liq_price REAL NOT NULL,
     leverage REAL NOT NULL,
     legs_filled INTEGER NOT NULL CHECK (legs_filled BETWEEN 1 AND 3),
@@ -48,6 +50,7 @@ CREATE TABLE IF NOT EXISTS advisor_paper_positions (
     opened_at_utc TEXT NOT NULL,
     closed_at_utc TEXT,
     exit_price REAL,
+    exit_reason TEXT,
     realized_pnl_usdt REAL,
     realized_r_multiple REAL
 );
@@ -412,7 +415,11 @@ export function mapPaperPositionRow(
   const direction = String(row.direction ?? "LONG").toUpperCase() === "SHORT" ? "SHORT" : "LONG";
   const rawStatus = String(row.status ?? "OPEN").toUpperCase();
   const status: AdvisorPaperPosition["status"] =
-    rawStatus === "CLOSED_MANUAL" || rawStatus === "CLOSED_SL" || rawStatus === "CLOSED_LIQ"
+    rawStatus === "CLOSED_MANUAL" ||
+    rawStatus === "CLOSED_SL" ||
+    rawStatus === "CLOSED_LIQ" ||
+    rawStatus === "CLOSED_TP" ||
+    rawStatus === "CLOSED_TRAIL"
       ? rawStatus
       : "OPEN";
   const entryPrice = Number(row.entry_price ?? 0);

@@ -5,6 +5,8 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from engine.models import Candle
+
 from advisor.models import ManualExecutionCard, ParsedSignal, PyramidLeg
 from advisor.open_book_watcher import OpenBookWatcher
 from advisor.position_monitor import AdvisorPositionMonitor
@@ -97,6 +99,31 @@ def _seed_position(
     return db.approve_card_to_paper(card_id, fill_price=entry, opened_at_utc=now)
 
 
+def _make_4h_candles(
+    bars: list[tuple[float, float, float, float]],
+    *,
+    start_utc: datetime,
+) -> list[Candle]:
+    bar_ms = 4 * 60 * 60 * 1000
+    start_ms = int(start_utc.timestamp() * 1000)
+    out: list[Candle] = []
+    for idx, (o, h, l, c) in enumerate(bars):
+        open_ms = start_ms + idx * bar_ms
+        out.append(
+            Candle(
+                open_time_ms=open_ms,
+                close_time_ms=open_ms + bar_ms - 1,
+                open=o,
+                high=h,
+                low=l,
+                close=c,
+                volume=100.0,
+                taker_buy_volume=50.0,
+            )
+        )
+    return out
+
+
 class TestAdvisorPositionMonitor(unittest.TestCase):
     def test_no_open_positions_skips_price_fetch(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -115,7 +142,7 @@ class TestAdvisorPositionMonitor(unittest.TestCase):
             finally:
                 db.close()
 
-    def test_long_and_short_sl_liq_breaches_and_tp_reference_only(self) -> None:
+    def test_long_and_short_tp_priority_sl_liq_and_4h_chandelier_ratchet(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             db = AdvisorDB(root / "advisor.sqlite")
@@ -130,7 +157,7 @@ class TestAdvisorPositionMonitor(unittest.TestCase):
                 t0 = datetime(2026, 12, 5, 12, 0, tzinfo=timezone.utc)
                 watcher.poll_once(now_utc=t0)
 
-                _seed_position(
+                short_pos = _seed_position(
                     db,
                     card_id="c-btc-short",
                     symbol="BTCUSDT",
@@ -138,10 +165,10 @@ class TestAdvisorPositionMonitor(unittest.TestCase):
                     entry=50000.0,
                     initial_stop=52000.0,
                     est_liq=54500.0,
-                    take_profit=45000.0,
+                    take_profit=47000.0,
                     msg_id="m-1",
                 )
-                _seed_position(
+                long_pos = _seed_position(
                     db,
                     card_id="c-sol-long",
                     symbol="SOLUSDT",
@@ -152,37 +179,46 @@ class TestAdvisorPositionMonitor(unittest.TestCase):
                     take_profit=230.0,
                     msg_id="m-2",
                 )
+                self.assertAlmostEqual(short_pos["trail_stop"], 52000.0)
+                self.assertAlmostEqual(short_pos["extreme_price"], 50000.0)
+                self.assertAlmostEqual(long_pos["trail_stop"], 190.0)
+                self.assertAlmostEqual(long_pos["extreme_price"], 200.0)
 
                 # Let watcher record the 2 open positions first before monitor closes them
                 opened_events = watcher.poll_once(now_utc=t0 + timedelta(seconds=40))
                 self.assertEqual(len(opened_events), 2)
 
-                # Safe/TP-hit price -> TP is reference only, nothing closes
-                mon = AdvisorPositionMonitor(
+                # Safe prices (neither TP nor SL nor LIQ) -> nothing closes
+                mon_safe = AdvisorPositionMonitor(
                     db=db,
-                    price_fetcher=lambda syms: {"BTCUSDT": 44000.0, "SOLUSDT": 240.0},
+                    price_fetcher=lambda syms: {"BTCUSDT": 49000.0, "SOLUSDT": 210.0},
+                    klines_fetcher=None,
                 )
-                self.assertEqual(mon.check_once(now_utc=t0 + timedelta(minutes=1)), [])
+                self.assertEqual(mon_safe.check_once(now_utc=t0 + timedelta(minutes=1)), [])
                 self.assertEqual(len(db.list_open_paper_positions()), 2)
 
                 # Price fetch exception -> fail-safe no close
                 mon_err = AdvisorPositionMonitor(
                     db=db,
                     price_fetcher=lambda syms: (_ for _ in ()).throw(RuntimeError("network down")),
+                    klines_fetcher=None,
                 )
                 self.assertEqual(mon_err.check_once(now_utc=t0 + timedelta(minutes=2)), [])
                 self.assertEqual(len(db.list_open_paper_positions()), 2)
 
-                # BTC SHORT hits SL (52100 < 54500 liq) -> CLOSED_SL; SOL LONG hits LIQ (180 <= 182) -> CLOSED_LIQ
+                # Fixed TP hit: BTC SHORT hits TP (46566 <= 47000) -> CLOSED_TP / TAKE_PROFIT;
+                # SOL LONG hits LIQ (180 <= 182) -> CLOSED_LIQ
                 mon_hit = AdvisorPositionMonitor(
                     db=db,
-                    price_fetcher=lambda syms: {"BTCUSDT": 52100.0, "SOLUSDT": 180.0},
+                    price_fetcher=lambda syms: {"BTCUSDT": 46566.0, "SOLUSDT": 180.0},
+                    klines_fetcher=None,
                 )
                 closed = mon_hit.check_once(now_utc=t0 + timedelta(minutes=3))
                 self.assertEqual(len(closed), 2)
                 by_sym = {c["symbol"]: c for c in closed}
-                self.assertEqual(by_sym["BTCUSDT"]["status"], "CLOSED_SL")
-                self.assertAlmostEqual(by_sym["BTCUSDT"]["exit_price"], 52100.0)
+                self.assertEqual(by_sym["BTCUSDT"]["status"], "CLOSED_TP")
+                self.assertEqual(by_sym["BTCUSDT"]["exit_reason"], "TAKE_PROFIT")
+                self.assertAlmostEqual(by_sym["BTCUSDT"]["exit_price"], 46566.0)
                 self.assertEqual(by_sym["SOLUSDT"]["status"], "CLOSED_LIQ")
                 self.assertAlmostEqual(by_sym["SOLUSDT"]["exit_price"], 180.0)
                 self.assertEqual(db.list_open_paper_positions(), [])
@@ -190,6 +226,106 @@ class TestAdvisorPositionMonitor(unittest.TestCase):
                 # OpenBookWatcher picks up automated closes cleanly
                 events = watcher.poll_once(now_utc=t0 + timedelta(minutes=4))
                 self.assertGreaterEqual(len(events), 2)
+                joined = "\n".join(msg for _, msg in bot.sent)
+                self.assertIn("OPEN BOOK | CLOSED [ADVISOR] | TAKE_PROFIT", joined)
+                self.assertIn("OPEN BOOK | CLOSED [ADVISOR] | CLOSED_LIQ", joined)
+            finally:
+                db.close()
+
+    def test_4h_chandelier_ratchet_for_long_and_short_never_widens_and_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = AdvisorDB(Path(tmp) / "advisor.sqlite")
+            try:
+                t0 = datetime(2026, 12, 5, 12, 0, tzinfo=timezone.utc)
+                long_pos = _seed_position(
+                    db,
+                    card_id="c-eth-long",
+                    symbol="ETHUSDT",
+                    direction="LONG",
+                    entry=3000.0,
+                    initial_stop=2850.0,
+                    est_liq=2700.0,
+                    take_profit=None,
+                    msg_id="m-eth",
+                )
+                short_pos = _seed_position(
+                    db,
+                    card_id="c-btc-short-2",
+                    symbol="BTCUSDT",
+                    direction="SHORT",
+                    entry=50000.0,
+                    initial_stop=52000.0,
+                    est_liq=54500.0,
+                    take_profit=42000.0,
+                    msg_id="m-btc-2",
+                )
+
+                # 14 warm-up bars before t0 (range 40 for ETH, 500 for BTC), then 2 completed bars after t0
+                eth_bars = _make_4h_candles(
+                    [(3000.0, 3020.0, 2980.0, 3000.0)] * 14
+                    + [
+                        (3000.0, 3250.0, 2990.0, 3220.0),  # new high 3250 -> ratchets well above entry
+                        (3220.0, 3225.0, 3160.0, 3180.0),  # pullback -> must NOT widen
+                    ],
+                    start_utc=t0 - timedelta(hours=14 * 4),
+                )
+                btc_bars = _make_4h_candles(
+                    [(50000.0, 50250.0, 49750.0, 50000.0)] * 14
+                    + [
+                        (50000.0, 50100.0, 47000.0, 47500.0),  # new low 47000 -> ratchets below entry
+                        (47500.0, 48200.0, 47400.0, 48000.0),  # bounce -> must NOT widen
+                    ],
+                    start_utc=t0 - timedelta(hours=14 * 4),
+                )
+
+                def _klines(sym: str, end_ms: int) -> list[Candle]:
+                    if sym == "ETHUSDT":
+                        return eth_bars
+                    raise RuntimeError("transient Binance 4H outage")
+
+                mon = AdvisorPositionMonitor(
+                    db=db,
+                    price_fetcher=lambda syms: {},
+                    klines_fetcher=_klines,
+                )
+                # ETH succeeds while BTC klines error fails closed cleanly
+                updated = mon.ratchet_trails_once(now_utc=t0 + timedelta(hours=8, minutes=1))
+                self.assertEqual(len(updated), 1)
+                self.assertEqual(updated[0]["symbol"], "ETHUSDT")
+                self.assertAlmostEqual(updated[0]["extreme_price"], 3250.0)
+                self.assertGreater(updated[0]["trail_stop"], 2850.0)
+                eth_trail_after = updated[0]["trail_stop"]
+
+                # Re-running with ETH klines disabled and BTC working ratchets BTCUSDT cleanly
+                mon2 = AdvisorPositionMonitor(
+                    db=db,
+                    price_fetcher=lambda syms: {},
+                    klines_fetcher=lambda sym, end_ms: btc_bars if sym == "BTCUSDT" else eth_bars,
+                )
+                updated_btc = mon2.ratchet_trails_once(now_utc=t0 + timedelta(hours=8, minutes=2))
+                self.assertEqual(len(updated_btc), 1)
+                self.assertEqual(updated_btc[0]["symbol"], "BTCUSDT")
+                self.assertAlmostEqual(updated_btc[0]["extreme_price"], 47000.0)
+                self.assertLess(updated_btc[0]["trail_stop"], 50000.0)
+
+                # ETH trail remains strictly monotone (never widened)
+                eth_latest = next(p for p in db.list_open_paper_positions() if p["position_id"] == long_pos["position_id"])
+                self.assertAlmostEqual(eth_latest["trail_stop"], eth_trail_after)
+
+                # Rebound hits both tightened Chandelier trails -> CHANDELIER_TRAIL
+                btc_trail = updated_btc[0]["trail_stop"]
+                mon_close = AdvisorPositionMonitor(
+                    db=db,
+                    price_fetcher=lambda syms: {"ETHUSDT": eth_trail_after - 1.0, "BTCUSDT": btc_trail + 1.0},
+                    klines_fetcher=None,
+                )
+                closed = mon_close.check_once(now_utc=t0 + timedelta(hours=8, minutes=5))
+                self.assertEqual(len(closed), 2)
+                for row in closed:
+                    self.assertEqual(row["status"], "CLOSED_TRAIL")
+                    self.assertEqual(row["exit_reason"], "CHANDELIER_TRAIL")
+                    self.assertGreater(row["realized_pnl_usdt"], 0.0)
+                self.assertIsNotNone(short_pos["position_id"])
             finally:
                 db.close()
 
