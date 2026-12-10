@@ -1,0 +1,53 @@
+{
+  "spec": "docs/specs/telegram-mobile-formatting.md",
+  "feature": "telegram-mobile-formatting",
+  "branch": "feat/telegram-mobile-formatting",
+  "slices": [
+    {
+      "id": "slice-1-brief-mobile-layout",
+      "title": "Pre-NYC & On-Demand Report Mobile-First 4-Section Cards",
+      "depends_on": [],
+      "allowed_files": [
+        "advisor/brief_builder.py",
+        "advisor/ingestors/telegram_bot.py",
+        "advisor/cli.py",
+        "tests/test_advisor_brief.py",
+        "tests/test_multi_playbook.py"
+      ],
+      "verify_cmd": "python -m unittest tests.test_advisor_brief tests.test_multi_playbook -v"
+    },
+    {
+      "id": "slice-2-manual-card-mobile-layout",
+      "title": "Manual Execution Card 3-Section Mobile Layout & Clean Source URLs",
+      "depends_on": [
+        "slice-1-brief-mobile-layout"
+      ],
+      "allowed_files": [
+        "advisor/models.py",
+        "advisor/grader.py",
+        "advisor/card_formatter.py",
+        "advisor/ingestors/telegram_bot.py",
+        "tests/test_advisor_grader.py",
+        "tests/test_advisor_telethon_listener.py"
+      ],
+      "verify_cmd": "python -m unittest tests.test_advisor_grader tests.test_advisor_telethon_listener -v"
+    },
+    {
+      "id": "slice-3-openbook-lifecycle-and-post-close-equity",
+      "title": "Open-Book Lifecycle Cards & Post-Close Pool Equity / Free Margin",
+      "depends_on": [
+        "slice-2-manual-card-mobile-layout"
+      ],
+      "allowed_files": [
+        "advisor/storage.py",
+        "advisor/open_book_watcher.py",
+        "advisor/ingestors/telegram_bot.py",
+        "tests/test_advisor_open_book_watcher.py",
+        "tests/test_advisor_auto_book.py",
+        "tests/test_advisor_dropbox.py",
+        "tests/test_advisor_position_monitor.py"
+      ],
+      "verify_cmd": "python -m unittest tests.test_advisor_open_book_watcher tests.test_advisor_auto_book tests.test_advisor_dropbox tests.test_advisor_position_monitor -v"
+    }
+  ]
+}
