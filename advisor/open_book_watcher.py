@@ -20,6 +20,7 @@ BookEventType = Literal["OPENED", "LEG_ADDED", "CLOSED"]
 MAX_TRACKED_CLOSED_IDS = 500
 MAX_TRACKED_STALE_BAR_KEYS = 200
 ADVISOR_OPEN_GRACE_SEC = 30.0
+DIVIDER = "━━━━━━━━━━━━━━━━━━━━"
 
 
 class OpenBookSender(Protocol):
@@ -45,6 +46,14 @@ def _fmt_price(px: float) -> str:
     return f"${px:,.4f}"
 
 
+def _fmt_qty(qty: float) -> str:
+    if qty >= 100:
+        return f"{qty:,.2f}"
+    if qty >= 1:
+        return f"{qty:,.3f}"
+    return f"{qty:,.4f}"
+
+
 def _fmt_signed_usd(val: float) -> str:
     sign = "+" if val >= 0 else "-"
     return f"{sign}${abs(val):,.2f}"
@@ -55,10 +64,27 @@ def _fmt_signed_r(val: float) -> str:
     return f"{sign}{abs(val):.2f}R"
 
 
-def _source_tag(source: BookSource, sleeve: str | None = None) -> str:
-    if source == "CORE":
-        return f"[CORE/{(sleeve or 'CTA').upper()}]"
-    return "[ADVISOR]"
+def _format_hold_duration(seconds: float) -> str:
+    total_min = max(0, int(seconds // 60))
+    days, rem_min = divmod(total_min, 1440)
+    hours, mins = divmod(rem_min, 60)
+    if days > 0:
+        return f"{days}d {hours}h {mins}m"
+    if hours > 0:
+        return f"{hours}h {mins}m"
+    return f"{mins}m"
+
+
+def _book_tag(
+    source: BookSource,
+    playbook_label: str | None = None,
+    sleeve: str | None = None,
+) -> str:
+    if source == "ADVISOR":
+        return "[ADVISOR]"
+    if playbook_label:
+        return f"[{playbook_label}]"
+    return f"[CORE/{(sleeve or 'CTA').upper()}]"
 
 
 def _parse_positive_float(raw: Any) -> float | None:
@@ -71,11 +97,77 @@ def _parse_positive_float(raw: Any) -> float | None:
     return val if math.isfinite(val) and val > 0.0 else None
 
 
-def _format_tp_suffix(source: BookSource, pos: Mapping[str, Any]) -> str:
-    if source != "ADVISOR":
-        return ""
-    tp = _parse_positive_float(pos.get("take_profit"))
-    return f" | TP: {_fmt_price(tp)}" if tp is not None else ""
+def _compute_hold_seconds(source: BookSource, record: Mapping[str, Any]) -> float | None:
+    if source == "CORE":
+        o_ms = record.get("opened_at_ms")
+        c_ms = record.get("closed_at_ms")
+        if o_ms is not None and c_ms is not None and int(c_ms) >= int(o_ms) and int(o_ms) > 0:
+            return (int(c_ms) - int(o_ms)) / 1000.0
+        return None
+    o_raw = record.get("opened_at_utc")
+    c_raw = record.get("closed_at_utc")
+    if o_raw and c_raw:
+        try:
+            return max(0.0, (parse_iso_utc(str(c_raw)) - parse_iso_utc(str(o_raw))).total_seconds())
+        except ValueError:
+            return None
+    return None
+
+
+def _format_lifecycle_entry_card(
+    header_verb: str,
+    source: BookSource,
+    pos: Mapping[str, Any],
+    *,
+    playbook_label: str | None = None,
+    max_legs: int = 3,
+    available_margin_usdt: float | None = None,
+) -> str:
+    symbol = str(pos.get("symbol", "UNKNOWN")).upper()
+    base_asset = symbol[:-4] if symbol.endswith("USDT") else symbol
+    direction = str(pos.get("direction", "LONG")).upper()
+    leverage = int(round(float(pos.get("leverage", 5.0) or 5.0)))
+    default_legs = 2 if header_verb == "LEG ADDED" else 1
+    legs_filled = int(pos.get("legs_filled", default_legs) or default_legs)
+    entry = float(pos.get("entry_price" if source == "ADVISOR" else "entry", 0.0) or 0.0)
+    stop = float(
+        pos.get("trail_stop")
+        if pos.get("trail_stop") is not None
+        else pos.get("initial_stop", 0.0) or 0.0
+    )
+    sl_pct = (abs(entry - stop) / entry * 100.0) if entry > 0.0 else 0.0
+    notional = float(pos.get("notional_usdt" if source == "ADVISOR" else "notional", 0.0) or 0.0)
+    qty = float(pos.get("qty") or (notional / entry if entry > 0.0 else 0.0))
+    margin = float(pos.get("margin_allocated_usdt", 0.0) or 0.0)
+    risk = float(pos.get("risk_usdt", 0.0) or 0.0)
+    tag = _book_tag(source, playbook_label, str(pos.get("sleeve", "CTA")))
+
+    lines = [
+        f"🟢 {header_verb} · {tag}",
+        f"{symbol} · {direction} · {leverage}x ISOLATED (Leg {legs_filled}/{max_legs})",
+        "",
+        DIVIDER,
+        f"• Entry: {_fmt_price(entry)}",
+        f"• Stop Loss: {_fmt_price(stop)} (-{sl_pct:.2f}%)",
+    ]
+    if source == "ADVISOR":
+        tp = _parse_positive_float(pos.get("take_profit"))
+        if tp is not None:
+            tp_pct = (abs(tp - entry) / entry * 100.0) if entry > 0.0 else 0.0
+            sl_dist = abs(entry - stop)
+            rr = (abs(tp - entry) / sl_dist) if sl_dist > 0.0 else 0.0
+            lines.append(f"• Take Profit: {_fmt_price(tp)} (+{tp_pct:.2f}% · {rr:.2f}R)")
+    lines.extend(
+        [
+            f"• Size: {_fmt_qty(qty)} {base_asset} (${notional:,.2f} notional)",
+            f"• Margin / Risk: ${margin:,.2f} margin · ${risk:,.2f} risk",
+        ]
+    )
+    if available_margin_usdt is not None:
+        lines.append(f"• Pool Free Margin: ${available_margin_usdt:,.2f}")
+    if source == "ADVISOR" and pos.get("card_id"):
+        lines.append(f"• Card ID: {pos['card_id']}")
+    return "\n".join(lines)
 
 
 def format_open_book_opened(
@@ -84,33 +176,16 @@ def format_open_book_opened(
     *,
     playbook_label: str | None = None,
     max_legs: int = 3,
+    available_margin_usdt: float | None = None,
 ) -> str:
-    symbol = str(pos.get("symbol", "UNKNOWN")).upper()
-    direction = str(pos.get("direction", "LONG")).upper()
-    leverage = int(round(float(pos.get("leverage", 5.0) or 5.0)))
-    legs_filled = int(pos.get("legs_filled", 1) or 1)
-    entry = float(pos.get("entry_price" if source == "ADVISOR" else "entry", 0.0) or 0.0)
-    stop = float(
-        pos.get("trail_stop")
-        if pos.get("trail_stop") is not None
-        else pos.get("initial_stop", 0.0) or 0.0
+    return _format_lifecycle_entry_card(
+        "OPENED",
+        source,
+        pos,
+        playbook_label=playbook_label,
+        max_legs=max_legs,
+        available_margin_usdt=available_margin_usdt,
     )
-    notional = float(pos.get("notional_usdt" if source == "ADVISOR" else "notional", 0.0) or 0.0)
-    margin = float(pos.get("margin_allocated_usdt", 0.0) or 0.0)
-    risk = float(pos.get("risk_usdt", 0.0) or 0.0)
-    tag = _source_tag(source, str(pos.get("sleeve", "CTA")))
-    tp_suffix = _format_tp_suffix(source, pos)
-    prefix = f"[{playbook_label}] " if (source == "CORE" and playbook_label) else ""
-
-    lines = [
-        f"{prefix}OPEN BOOK | OPENED {tag}",
-        f"{symbol} {direction} | {leverage}x ISOLATED | LEG {legs_filled}/{max_legs}",
-        f"Entry: {_fmt_price(entry)} | Stop: {_fmt_price(stop)}{tp_suffix}",
-        f"Notional: ${notional:,.2f} | Margin: ${margin:,.2f} | Risk: ${risk:,.2f}",
-    ]
-    if source == "ADVISOR" and pos.get("card_id"):
-        lines.append(f"Card: {pos['card_id']}")
-    return "\n".join(lines)
 
 
 def format_open_book_leg_added(
@@ -119,31 +194,15 @@ def format_open_book_leg_added(
     *,
     playbook_label: str | None = None,
     max_legs: int = 3,
+    available_margin_usdt: float | None = None,
 ) -> str:
-    symbol = str(pos.get("symbol", "UNKNOWN")).upper()
-    direction = str(pos.get("direction", "LONG")).upper()
-    leverage = int(round(float(pos.get("leverage", 5.0) or 5.0)))
-    legs_filled = int(pos.get("legs_filled", 2) or 2)
-    entry = float(pos.get("entry_price" if source == "ADVISOR" else "entry", 0.0) or 0.0)
-    stop = float(
-        pos.get("trail_stop")
-        if pos.get("trail_stop") is not None
-        else pos.get("initial_stop", 0.0) or 0.0
-    )
-    notional = float(pos.get("notional_usdt" if source == "ADVISOR" else "notional", 0.0) or 0.0)
-    margin = float(pos.get("margin_allocated_usdt", 0.0) or 0.0)
-    risk = float(pos.get("risk_usdt", 0.0) or 0.0)
-    tag = _source_tag(source, str(pos.get("sleeve", "CTA")))
-    tp_suffix = _format_tp_suffix(source, pos)
-    prefix = f"[{playbook_label}] " if (source == "CORE" and playbook_label) else ""
-
-    return "\n".join(
-        [
-            f"{prefix}OPEN BOOK | LEG {legs_filled}/{max_legs} ADDED {tag}",
-            f"{symbol} {direction} | {leverage}x ISOLATED | LEG {legs_filled}/{max_legs}",
-            f"Avg Entry: {_fmt_price(entry)} | Stop: {_fmt_price(stop)}{tp_suffix}",
-            f"Notional: ${notional:,.2f} | Margin: ${margin:,.2f} | Risk: ${risk:,.2f}",
-        ]
+    return _format_lifecycle_entry_card(
+        "LEG ADDED",
+        source,
+        pos,
+        playbook_label=playbook_label,
+        max_legs=max_legs,
+        available_margin_usdt=available_margin_usdt,
     )
 
 
@@ -154,46 +213,57 @@ def format_open_book_closed(
     reason: str | None = None,
     playbook_label: str | None = None,
     max_legs: int = 3,
+    pool_equity_usdt: float | None = None,
+    pool_return_pct: float | None = None,
+    free_margin_usdt: float | None = None,
 ) -> str:
+    _ = max_legs
     symbol = str(record.get("symbol", "UNKNOWN")).upper()
     direction = str(record.get("direction", "LONG")).upper()
     leverage = int(round(float(record.get("leverage", 5.0) or 5.0)))
-    legs_filled = int(record.get("legs_filled", 1) or 1)
-    tag = _source_tag(source, str(record.get("sleeve", "CTA")))
+    tag = _book_tag(source, playbook_label, str(record.get("sleeve", "CTA")))
     exit_reason = str(
         reason
         or record.get("exit_reason")
         or record.get("status")
         or "CLOSED"
     ).upper()
-    prefix = f"[{playbook_label}] " if (source == "CORE" and playbook_label) else ""
 
     entry = float(record.get("entry_price" if source == "ADVISOR" else "entry", 0.0) or 0.0)
     exit_px_raw = record.get("exit_price" if source == "ADVISOR" else "exit")
+
+    lines = [
+        f"🔴 CLOSED · {tag} ({exit_reason})",
+        f"{symbol} · {direction} · {leverage}x ISOLATED",
+        "",
+        DIVIDER,
+    ]
     if exit_px_raw is None:
-        return "\n".join(
+        lines.append(f"• Entry → Exit: {_fmt_price(entry)} → Pending trade log sync")
+    else:
+        exit_px = float(exit_px_raw)
+        net_pnl = float(
+            record.get("realized_pnl_usdt" if source == "ADVISOR" else "net_pnl", 0.0) or 0.0
+        )
+        net_r = float(
+            record.get("realized_r_multiple" if source == "ADVISOR" else "net_r", 0.0) or 0.0
+        )
+        hold_sec = _compute_hold_seconds(source, record)
+        hold_str = _format_hold_duration(hold_sec) if hold_sec is not None else "n/a"
+        lines.extend(
             [
-                f"{prefix}OPEN BOOK | CLOSED {tag} | {exit_reason}",
-                f"{symbol} {direction} | {leverage}x ISOLATED | LEGS {legs_filled}/{max_legs}",
-                f"Last Entry: {_fmt_price(entry)} | Exit pending trade log sync",
+                f"• Entry → Exit: {_fmt_price(entry)} → {_fmt_price(exit_px)}",
+                f"• Realized PnL: {_fmt_signed_usd(net_pnl)} ({_fmt_signed_r(net_r)})",
+                f"• Hold Time: {hold_str}",
             ]
         )
 
-    exit_px = float(exit_px_raw)
-    net_pnl = float(
-        record.get("realized_pnl_usdt" if source == "ADVISOR" else "net_pnl", 0.0) or 0.0
-    )
-    net_r = float(
-        record.get("realized_r_multiple" if source == "ADVISOR" else "net_r", 0.0) or 0.0
-    )
-    return "\n".join(
-        [
-            f"{prefix}OPEN BOOK | CLOSED {tag} | {exit_reason}",
-            f"{symbol} {direction} | {leverage}x ISOLATED | LEGS {legs_filled}/{max_legs}",
-            f"Entry: {_fmt_price(entry)} -> Exit: {_fmt_price(exit_px)}",
-            f"Net PnL: {_fmt_signed_usd(net_pnl)} ({_fmt_signed_r(net_r)})",
-        ]
-    )
+    if pool_equity_usdt is not None:
+        ret_str = f" ({pool_return_pct:+.2f}%)" if pool_return_pct is not None else ""
+        lines.append(f"• Pool Equity: ${pool_equity_usdt:,.2f}{ret_str}")
+    if free_margin_usdt is not None:
+        lines.append(f"• Free Margin: ${free_margin_usdt:,.2f}")
+    return "\n".join(lines)
 
 
 def _core_state_key(pos: Mapping[str, Any]) -> str:
@@ -216,6 +286,7 @@ def _normalize_core_open(pos: Mapping[str, Any]) -> dict[str, Any]:
         "entry": float(pos.get("entry", 0.0) or 0.0),
         "trail_stop": float(pos.get("trail_stop", 0.0) or 0.0),
         "leverage": float(pos.get("leverage", 5.0) or 5.0),
+        "qty": float(pos.get("qty", 0.0) or 0.0),
         "notional": float(pos.get("notional", 0.0) or 0.0),
         "margin_allocated_usdt": float(pos.get("margin_allocated_usdt", 0.0) or 0.0),
         "risk_usdt": float(pos.get("risk_usdt", 0.0) or 0.0),
@@ -235,9 +306,11 @@ def _normalize_advisor_open(pos: Mapping[str, Any]) -> dict[str, Any]:
         "extreme_price": float(pos.get("extreme_price", pos.get("entry_price", 0.0)) or 0.0),
         "take_profit": _parse_positive_float(pos.get("take_profit")),
         "leverage": float(pos.get("leverage", 5.0) or 5.0),
+        "qty": float(pos.get("qty", 0.0) or 0.0),
         "notional_usdt": float(pos.get("notional_usdt", 0.0) or 0.0),
         "margin_allocated_usdt": float(pos.get("margin_allocated_usdt", 0.0) or 0.0),
         "risk_usdt": float(pos.get("risk_usdt", 0.0) or 0.0),
+        "opened_at_utc": str(pos.get("opened_at_utc", "")),
     }
 
 
@@ -518,6 +591,34 @@ class OpenBookWatcher:
 
             self.db.update_kv_atomic(OPEN_BOOK_WATCHER_KV_KEY, _migrate_legacy_kv, now_utc=now)
 
+        advisor_realized_pnl = float(self.db.sum_advisor_realized_pnl())
+        advisor_used_margin = sum(
+            float(p.get("margin_allocated_usdt", 0.0) or 0.0) for p in advisor_open_list
+        )
+
+        def _compute_pool_metrics(
+            pb_cfg: PlaybookConfig,
+            book_snap: Mapping[str, Any],
+            cur_open_map: Mapping[str, Mapping[str, Any]],
+        ) -> tuple[float, float, float]:
+            raw_start = book_snap.get("initial_equity_usdt")
+            start_eq = float(raw_start) if raw_start is not None else float(pb_cfg.initial_equity)
+            raw_eq = book_snap.get("equity_usdt")
+            core_eq = float(raw_eq) if raw_eq is not None else start_eq
+            core_margin = sum(
+                float(p.get("margin_allocated_usdt", 0.0) or 0.0) for p in cur_open_map.values()
+            )
+            if pb_cfg.shared_advisor_pool:
+                closed_eq = core_eq + advisor_realized_pnl
+                free_margin = max(0.0, closed_eq - core_margin - advisor_used_margin)
+            else:
+                closed_eq = core_eq
+                free_margin = max(0.0, closed_eq - core_margin)
+            ret_pct = ((closed_eq - start_eq) / start_eq * 100.0) if start_eq > 0.0 else 0.0
+            return closed_eq, ret_pct, free_margin
+
+        shared_pool_metrics: tuple[float, float, float] | None = None
+
         # 1. Per-Playbook Core Open Book transitions (silent seed for any newly added account_key)
         for pb in playbooks:
             snap = self._load_book_for_playbook(pb.account_key)
@@ -530,6 +631,9 @@ class OpenBookWatcher:
                 _playbook_pos_key(pb.account_key, pos): _normalize_core_open(pos)
                 for pos in snap.get("open_positions", [])
             }
+            pb_pool_eq, pb_ret_pct, pb_free_margin = _compute_pool_metrics(pb, snap, cur_open)
+            if pb.shared_advisor_pool or shared_pool_metrics is None:
+                shared_pool_metrics = (pb_pool_eq, pb_ret_pct, pb_free_margin)
             recent_trades = list(snap.get("recent_trades") or [])
 
             if pb.account_key not in seeded_set:
@@ -596,11 +700,26 @@ class OpenBookWatcher:
                     None,
                 )
                 if matched_trade is not None:
-                    msg = format_open_book_closed("CORE", matched_trade, playbook_label=pb.label, max_legs=max_legs)
+                    msg = format_open_book_closed(
+                        "CORE",
+                        matched_trade,
+                        playbook_label=pb.label,
+                        max_legs=max_legs,
+                        pool_equity_usdt=pb_pool_eq,
+                        pool_return_pct=pb_ret_pct,
+                        free_margin_usdt=pb_free_margin,
+                    )
                     closed_id = str(matched_trade["trade_id"])
                 else:
                     msg = format_open_book_closed(
-                        "CORE", old_pos, reason="EXIT_RECORD_PENDING", playbook_label=pb.label, max_legs=max_legs
+                        "CORE",
+                        old_pos,
+                        reason="EXIT_RECORD_PENDING",
+                        playbook_label=pb.label,
+                        max_legs=max_legs,
+                        pool_equity_usdt=pb_pool_eq,
+                        pool_return_pct=pb_ret_pct,
+                        free_margin_usdt=pb_free_margin,
                     )
                     closed_id = None
                 ev = OpenBookEvent(
@@ -640,7 +759,11 @@ class OpenBookWatcher:
                         direction=direction,
                         state_key=skey,
                         message_text=format_open_book_opened(
-                            "CORE", cur_pos, playbook_label=pb.label, max_legs=max_legs
+                            "CORE",
+                            cur_pos,
+                            playbook_label=pb.label,
+                            max_legs=max_legs,
+                            available_margin_usdt=pb_free_margin,
                         ),
                         account_key=pb.account_key,
                     )
@@ -661,7 +784,11 @@ class OpenBookWatcher:
                         direction=direction,
                         state_key=skey,
                         message_text=format_open_book_leg_added(
-                            "CORE", cur_pos, playbook_label=pb.label, max_legs=max_legs
+                            "CORE",
+                            cur_pos,
+                            playbook_label=pb.label,
+                            max_legs=max_legs,
+                            available_margin_usdt=pb_free_margin,
                         ),
                         account_key=pb.account_key,
                     )
@@ -688,6 +815,18 @@ class OpenBookWatcher:
                 alerted_stale_keys.add(s_id)
 
         # 2. Advisor Open Book transitions (strictly independent `[ADVISOR]` book)
+        if shared_pool_metrics is None:
+            shared_pb = next((p for p in playbooks if p.shared_advisor_pool), primary_pb)
+            shared_eq = float(shared_pb.initial_equity) + advisor_realized_pnl
+            shared_ret = (
+                ((shared_eq - shared_pb.initial_equity) / shared_pb.initial_equity * 100.0)
+                if shared_pb.initial_equity > 0.0
+                else 0.0
+            )
+            shared_free = max(0.0, shared_eq - advisor_used_margin)
+            shared_pool_metrics = (shared_eq, shared_ret, shared_free)
+        adv_pool_eq, adv_pool_ret_pct, adv_free_margin = shared_pool_metrics
+
         prev_adv_open: dict[str, dict[str, Any]] = dict(prev.get("advisor_open") or {})
         prev_adv_closed = set(prev.get("advisor_closed_ids") or [])
         raw_adv_by_id = {str(pos["position_id"]): pos for pos in advisor_open_list}
@@ -707,9 +846,22 @@ class OpenBookWatcher:
                 continue
             closed_row = closed_by_id.get(pid)
             msg = (
-                format_open_book_closed("ADVISOR", closed_row)
+                format_open_book_closed(
+                    "ADVISOR",
+                    closed_row,
+                    pool_equity_usdt=adv_pool_eq,
+                    pool_return_pct=adv_pool_ret_pct,
+                    free_margin_usdt=adv_free_margin,
+                )
                 if closed_row is not None
-                else format_open_book_closed("ADVISOR", old_pos, reason="CLOSED_MANUAL")
+                else format_open_book_closed(
+                    "ADVISOR",
+                    old_pos,
+                    reason="CLOSED_MANUAL",
+                    pool_equity_usdt=adv_pool_eq,
+                    pool_return_pct=adv_pool_ret_pct,
+                    free_margin_usdt=adv_free_margin,
+                )
             )
             ev = OpenBookEvent(
                 source="ADVISOR",
@@ -732,7 +884,13 @@ class OpenBookWatcher:
             reason_val = str(closed_row.get("exit_reason") or "").upper()
             if pid not in swept_closed_ids and reason_val not in auto_exit_reasons:
                 continue
-            msg = format_open_book_closed("ADVISOR", closed_row)
+            msg = format_open_book_closed(
+                "ADVISOR",
+                closed_row,
+                pool_equity_usdt=adv_pool_eq,
+                pool_return_pct=adv_pool_ret_pct,
+                free_margin_usdt=adv_free_margin,
+            )
             ev = OpenBookEvent(
                 source="ADVISOR",
                 event_type="CLOSED",
@@ -764,7 +922,9 @@ class OpenBookWatcher:
                     symbol=str(cur_pos["symbol"]),
                     direction=direction,
                     state_key=pid,
-                    message_text=format_open_book_opened("ADVISOR", cur_pos),
+                    message_text=format_open_book_opened(
+                        "ADVISOR", cur_pos, available_margin_usdt=adv_free_margin
+                    ),
                     account_key="advisor",
                 )
                 self._deliver_and_commit(ev, payload=cur_pos, closed_id=None, is_primary=False, now_utc=now)
@@ -776,7 +936,9 @@ class OpenBookWatcher:
                     symbol=str(cur_pos["symbol"]),
                     direction=direction,
                     state_key=pid,
-                    message_text=format_open_book_leg_added("ADVISOR", cur_pos),
+                    message_text=format_open_book_leg_added(
+                        "ADVISOR", cur_pos, available_margin_usdt=adv_free_margin
+                    ),
                     account_key="advisor",
                 )
                 self._deliver_and_commit(ev, payload=cur_pos, closed_id=None, is_primary=False, now_utc=now)

@@ -1296,6 +1296,13 @@ class AdvisorDB:
             ).fetchall()
             return [self._row_to_paper_position(row) for row in rows]
 
+    def sum_advisor_realized_pnl(self) -> float:
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT COALESCE(SUM(realized_pnl_usdt), 0.0) AS total_pnl FROM advisor_paper_positions WHERE status != 'OPEN'"
+            ).fetchone()
+            return float(row["total_pnl"] or 0.0) if row is not None else 0.0
+
     def add_pyramid_leg(
         self,
         position_id: str,
@@ -1942,6 +1949,10 @@ class ReadOnlyCoreReader:
                 conn = self._connect_ro()
                 try:
                     resolved_key = self._resolve_account_key(conn, account_key)
+                    acc_row = conn.execute(
+                        "SELECT initial_equity_usdt, equity_usdt FROM paper_account_state WHERE account_key = ? LIMIT 1",
+                        (resolved_key,),
+                    ).fetchone()
                     pos_rows = conn.execute(
                         """
                         SELECT pos_key, symbol, sleeve, tier, direction, leverage,
@@ -2013,6 +2024,16 @@ class ReadOnlyCoreReader:
                 return {
                     "healthy": True,
                     "source": "sqlite_ro",
+                    "initial_equity_usdt": (
+                        float(acc_row["initial_equity_usdt"])
+                        if (acc_row is not None and acc_row["initial_equity_usdt"] is not None)
+                        else None
+                    ),
+                    "equity_usdt": (
+                        float(acc_row["equity_usdt"])
+                        if (acc_row is not None and acc_row["equity_usdt"] is not None)
+                        else None
+                    ),
                     "open_positions": open_positions,
                     "recent_trades": recent_trades,
                 }
@@ -2083,6 +2104,16 @@ class ReadOnlyCoreReader:
             return {
                 "healthy": True,
                 "source": "paper_state_json",
+                "initial_equity_usdt": (
+                    float(paper_json["initial_equity_usdt"])
+                    if paper_json.get("initial_equity_usdt") is not None
+                    else None
+                ),
+                "equity_usdt": (
+                    float(paper_json["equity_usdt"])
+                    if paper_json.get("equity_usdt") is not None
+                    else None
+                ),
                 "open_positions": open_positions,
                 "recent_trades": recent_trades,
             }
@@ -2090,6 +2121,8 @@ class ReadOnlyCoreReader:
         return {
             "healthy": True,
             "source": "empty",
+            "initial_equity_usdt": None,
+            "equity_usdt": None,
             "open_positions": [],
             "recent_trades": [],
         }

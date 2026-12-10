@@ -227,8 +227,10 @@ class TestAdvisorPositionMonitor(unittest.TestCase):
                 events = watcher.poll_once(now_utc=t0 + timedelta(minutes=4))
                 self.assertGreaterEqual(len(events), 2)
                 joined = "\n".join(msg for _, msg in bot.sent)
-                self.assertIn("OPEN BOOK | CLOSED [ADVISOR] | TAKE_PROFIT", joined)
-                self.assertIn("OPEN BOOK | CLOSED [ADVISOR] | CLOSED_LIQ", joined)
+                self.assertIn("🔴 CLOSED · [ADVISOR] (TAKE_PROFIT)", joined)
+                self.assertIn("🔴 CLOSED · [ADVISOR] (CLOSED_LIQ)", joined)
+                self.assertIn("• Pool Equity:", joined)
+                self.assertIn("• Free Margin:", joined)
             finally:
                 db.close()
 

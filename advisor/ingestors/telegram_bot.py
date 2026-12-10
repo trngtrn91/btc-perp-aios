@@ -361,9 +361,26 @@ class DropBoxBotService:
             return
 
         try:
+            core_snap = self._load_primary_core_snapshot(now)
+            core_used_margin = sum(float(p.margin_allocated_usdt) for p in core_snap.open_positions)
+            adv_used_margin = sum(
+                float(p.get("margin_allocated_usdt", 0.0) or 0.0)
+                for p in self.db.list_open_paper_positions()
+            )
+            free_margin = max(
+                0.0,
+                float(core_snap.equity_usdt)
+                + float(self.db.sum_advisor_realized_pnl())
+                - core_used_margin
+                - adv_used_margin,
+            )
             self.bot_client.send_message(
                 chat_id,
-                format_open_book_opened("ADVISOR", position),
+                format_open_book_opened(
+                    "ADVISOR",
+                    position,
+                    available_margin_usdt=free_margin,
+                ),
             )
             self.db.record_notified_advisor_open(position, now_utc=now)
         except Exception as exc:
