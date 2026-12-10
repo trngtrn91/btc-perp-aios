@@ -167,7 +167,7 @@ class TestAdvisorTelethonListener(unittest.TestCase):
                 self.assertEqual(r_pass["grade"], "PASS")
                 self.assertEqual(len(bot.dms), 1)
                 self.assertEqual(bot.dms[0][0], "123456")
-                self.assertIn("PASS | MANUAL EXECUTION CARD", bot.dms[0][1])
+                self.assertIn("✅ PASS · MANUAL EXECUTION CARD", bot.dms[0][1])
 
                 # 4. Duplicate message_id -> idempotent skip, no extra LLM call or DM
                 calls_before = llm.calls

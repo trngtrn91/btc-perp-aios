@@ -105,6 +105,12 @@ class ManualExecutionCard:
     signal_tp_ref: float | None
     created_at_utc: datetime
     expires_at_utc: datetime
+    account_key: str = "v3.5-cta-core-h1"
+    bucket: str = "Shared Pool"
+    fr_z: float | None = None
+    macro_regime: str = "ALLOW"
+    heat_used_pct: float | None = None
+    heat_cap_pct: float | None = None
 
 
 @dataclass(frozen=True)

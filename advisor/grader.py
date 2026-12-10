@@ -594,6 +594,12 @@ def grade_signal(
         signal_tp_ref=round(valid_tp, 6) if valid_tp is not None else None,
         created_at_utc=now,
         expires_at_utc=now + timedelta(hours=SIGNAL_TTL_HOURS),
+        account_key=core_state.strategy_version or "v3.5-cta-core-h1",
+        bucket="Shared Pool",
+        fr_z=round(float(market.fr_z), 2),
+        macro_regime=macro_regime,
+        heat_used_pct=round(cur_dir_heat + cand_heat, 2),
+        heat_cap_pct=round(max_heat, 2),
     )
 
     return GradeEvaluation(
