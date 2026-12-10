@@ -43,11 +43,17 @@ from advisor.storage import AdvisorDB, PENDING_GRADE_TTL_MINUTES, ReadOnlyCoreRe
 _SAFE_USER_MESSAGE_PREFIXES = (
     "INTEL SAVED",
     "PASS | MANUAL EXECUTION CARD",
+    "✅ PASS · MANUAL EXECUTION CARD",
     "REJECT |",
     "NEEDS STOP-LOSS |",
     "PRE-NYC SESSION BRIEF",
+    "📊 PRE-NYC BRIEF",
+    "📊 ON-DEMAND REPORT",
     "STATUS |",
     "OPEN BOOK |",
+    "🟢 OPENED ·",
+    "🟢 LEG ADDED ·",
+    "🔴 CLOSED ·",
 )
 _SILENCED_DIAGNOSTIC_HEADER_RE = re.compile(
     r"^(?:\[[^\]]+\]\s*)?(?:CORE SCAN\s*\|\s*STALE BAR SKIPPED|[A-Z0-9]{2,20}\s*\|\s*(?:STALE_BAR_MISSED_CLOSE|ADVERSE_QUOTE_DRIFT_SKIP)\b)",
@@ -355,9 +361,26 @@ class DropBoxBotService:
             return
 
         try:
+            core_snap = self._load_primary_core_snapshot(now)
+            core_used_margin = sum(float(p.margin_allocated_usdt) for p in core_snap.open_positions)
+            adv_used_margin = sum(
+                float(p.get("margin_allocated_usdt", 0.0) or 0.0)
+                for p in self.db.list_open_paper_positions()
+            )
+            free_margin = max(
+                0.0,
+                float(core_snap.equity_usdt)
+                + float(self.db.sum_advisor_realized_pnl())
+                - core_used_margin
+                - adv_used_margin,
+            )
             self.bot_client.send_message(
                 chat_id,
-                format_open_book_opened("ADVISOR", position),
+                format_open_book_opened(
+                    "ADVISOR",
+                    position,
+                    available_margin_usdt=free_margin,
+                ),
             )
             self.db.record_notified_advisor_open(position, now_utc=now)
         except Exception as exc:
@@ -388,17 +411,21 @@ class DropBoxBotService:
             return fn(account_key=ACTIVE_PAPER_PROFILE, now_utc=now)
         return fn()
 
-    def _invoke_brief_runner(self, filter_token: str | None = None) -> str:
+    def _invoke_brief_runner(
+        self, filter_token: str | None = None, *, on_demand: bool = False
+    ) -> str:
         assert self.brief_runner is not None
         sig = inspect.signature(self.brief_runner)
         params = list(sig.parameters.values())
         kwargs: dict[str, Any] = {}
         if "persist" in sig.parameters:
             kwargs["persist"] = False
+        if "on_demand" in sig.parameters:
+            kwargs["on_demand"] = on_demand
         positional = [
             p for p in params
             if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
-            and p.name != "persist"
+            and p.name not in ("persist", "on_demand")
         ]
         if positional:
             return self.brief_runner(filter_token, **kwargs)
@@ -704,7 +731,7 @@ class DropBoxBotService:
         ) and self.brief_runner is not None:
             parts = text.split(None, 1)
             arg = parts[1].strip() if len(parts) > 1 and parts[1].strip() else None
-            self.bot_client.send_message(chat_id, self._invoke_brief_runner(arg))
+            self.bot_client.send_message(chat_id, self._invoke_brief_runner(arg, on_demand=True))
             return
 
         if text.startswith("/grade"):

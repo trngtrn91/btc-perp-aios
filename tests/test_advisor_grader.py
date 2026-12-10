@@ -155,9 +155,29 @@ class TestAdvisorGrader(unittest.TestCase):
         self.assertAlmostEqual(card.pyramid_legs[2].price, 100.0 + 1.60 * 4.5, places=4)
 
         rendered = format_manual_card(card)
-        self.assertIn("PASS | MANUAL EXECUTION CARD [v3.2-cta-core]", rendered)
-        self.assertIn("Leg 1 risk: 0.50R | Max 3-leg initial-stop risk: 1.56R", rendered)
-        self.assertIn("ADVISORY ONLY", rendered)
+        self.assertNotIn("|", rendered)
+        self.assertIn("✅ PASS · MANUAL EXECUTION CARD", rendered)
+        self.assertIn("Engine: v3.5-cta-core-h1 · Shared Pool", rendered)
+        self.assertIn("━━━━━━━━━━━━━━━━━━━━", rendered)
+        self.assertIn("1. SETUP & LEVELS", rendered)
+        self.assertIn("• Pair: SOLUSDT · LONG · 10x ISOLATED", rendered)
+        self.assertIn("• Entry: $100.00", rendered)
+        self.assertIn("• Stop Loss: $95.50 (-4.50% · floor 1.50%)", rendered)
+        self.assertIn("• Take Profit: $112.00 (+12.00% · 2.67R)", rendered)
+        self.assertIn("• Est. Liq: $90.40 (-9.60%)", rendered)
+        self.assertIn("2. POSITION SIZING (50 / 30 / 20)", rendered)
+        self.assertIn("• Equity / Risk: $10,000.00 · $500.00 (5.00%)", rendered)
+        self.assertIn("• Full Target:", rendered)
+        self.assertIn("▸ Leg 1 (50%):", rendered)
+        self.assertIn("▸ Leg 2 (30%):", rendered)
+        self.assertIn("▸ Leg 3 (20%):", rendered)
+        self.assertIn("• Risk Profile: Leg 1 = 0.50R · Full 3-Leg = 1.56R", rendered)
+        self.assertIn("3. GATES & SOURCE", rendered)
+        self.assertIn("• Gates: Core-6 ✓ · 4H EMA ✓ · Lev 10x ✓ · Macro ALLOW", rendered)
+        self.assertIn("• Flow / Heat: fr_z +0.25 (1.0x) · Heat 5.00% / 10.00% cap", rendered)
+        self.assertIn("• Warnings: None", rendered)
+        self.assertIn("• Source: Alpha Desk · Expires 2026-12-03 12:00 UTC", rendered)
+        self.assertIn("⚠️ ADVISORY ONLY — Verify mark price & isolated margin before submitting.", rendered)
 
     def test_g4_clamping_and_out_of_bounds_caller_leverage_and_5x_buffer_reject(self) -> None:
         now = datetime(2026, 12, 2, 12, 0, tzinfo=timezone.utc)
@@ -829,6 +849,7 @@ class TestAdvisorGrader(unittest.TestCase):
         self.assertLessEqual(ev_cap.card.leg1_notional_usdt, 7500.0)
         self.assertAlmostEqual(ev_cap.card.full_notional_usdt, 15000.0, places=2)
         self.assertAlmostEqual(ev_cap.card.leg1_notional_usdt, 7500.0, places=2)
+        self.assertIn("• Take Profit: Trailing Only (No fixed TP)", format_manual_card(ev_cap.card))
 
         # 4) Missing SL when G2 (stale/dislocated entry) or G3 (counter-trend 4H EMA) already failed -> REJECT (not NEEDS_SL)
         ev_counter_missing_sl = grade_signal(
@@ -851,6 +872,55 @@ class TestAdvisorGrader(unittest.TestCase):
         self.assertIn("STALE_OR_DISLOCATED_ENTRY", ev_counter_missing_sl.reject_reasons)
         self.assertIn("COUNTER_TREND_4H_EMA", ev_counter_missing_sl.reject_reasons)
         self.assertIn("MISSING_STOP_LOSS", ev_counter_missing_sl.reject_reasons)
+
+    def test_manual_card_zone_entry_and_clean_url_source_label(self) -> None:
+        now = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+        ev_zone = grade_signal(
+            ParsedSignal(
+                is_trade_signal=True,
+                symbol="SOLUSDT",
+                direction="LONG",
+                entry_low=99.5,
+                entry_high=100.5,
+                stop_loss=95.0,
+                take_profit=110.0,
+                confidence=0.92,
+            ),
+            market=_market("SOLUSDT", live_price=100.0, atr14_4h_pct=1.5),
+            core_state=_core_state(equity_usdt=10000.0, active_risk_pct=5.0),
+            macro_eval=_macro("ALLOW"),
+            source_label="Drop-Box X (https://x.com/AlphaTrader/status/18650012345?s=46&t=longTrackingTokenXYZ)",
+            now_utc=now,
+        )
+        self.assertEqual(ev_zone.grade, "PASS")
+        assert ev_zone.card is not None
+        rendered_x = format_manual_card(ev_zone.card)
+        self.assertIn("• Entry: $99.50 – $100.50 (Ref: $100.00)", rendered_x)
+        self.assertNotIn("?s=46", rendered_x)
+        self.assertNotIn("longTrackingTokenXYZ", rendered_x)
+        self.assertIn("@AlphaTrader", rendered_x)
+
+        ev_yt = grade_signal(
+            ParsedSignal(
+                is_trade_signal=True,
+                symbol="SOLUSDT",
+                direction="LONG",
+                entry_low=100.0,
+                entry_high=100.0,
+                stop_loss=95.0,
+                confidence=0.92,
+            ),
+            market=_market("SOLUSDT", live_price=100.0, atr14_4h_pct=1.5),
+            core_state=_core_state(equity_usdt=10000.0, active_risk_pct=5.0),
+            macro_eval=_macro("ALLOW"),
+            source_label="Drop-Box YOUTUBE (https://www.youtube.com/watch?v=dQw4w9WgXcQ&si=trackingParam999)",
+            now_utc=now,
+        )
+        self.assertEqual(ev_yt.grade, "PASS")
+        assert ev_yt.card is not None
+        rendered_yt = format_manual_card(ev_yt.card)
+        self.assertNotIn("&si=trackingParam999", rendered_yt)
+        self.assertIn("yt:dQw4w9WgXcQ", rendered_yt)
 
 
 if __name__ == "__main__":

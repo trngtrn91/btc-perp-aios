@@ -258,8 +258,8 @@ class TestAdvisorDropbox(unittest.TestCase):
                     }
                 )
                 self.assertEqual(len(bot_client.sent), 2)
-                self.assertIn("PASS | MANUAL EXECUTION CARD", bot_client.sent[0][1])
-                self.assertIn("OPEN BOOK | OPENED [ADVISOR]", bot_client.sent[1][1])
+                self.assertIn("✅ PASS · MANUAL EXECUTION CARD", bot_client.sent[0][1])
+                self.assertIn("🟢 OPENED · [ADVISOR]", bot_client.sent[1][1])
 
                 # Authorized X link -> saves intel item (no trade setup cue -> intel only)
                 svc.handle_update(
@@ -413,8 +413,8 @@ class TestAdvisorDropbox(unittest.TestCase):
 
                 self.assertEqual(len(bot_client.sent), 3)
                 self.assertIn("INTEL SAVED", bot_client.sent[0][1])
-                self.assertIn("PASS | MANUAL EXECUTION CARD", bot_client.sent[1][1])
-                self.assertIn("OPEN BOOK | OPENED [ADVISOR]", bot_client.sent[2][1])
+                self.assertIn("✅ PASS · MANUAL EXECUTION CARD", bot_client.sent[1][1])
+                self.assertIn("🟢 OPENED · [ADVISOR]", bot_client.sent[2][1])
                 self.assertEqual(len(db.list_open_paper_positions()), 1)
             finally:
                 db.close()
@@ -858,9 +858,9 @@ class TestAdvisorDropbox(unittest.TestCase):
                 self.assertAlmostEqual(float(cards[0]["sl_distance_pct"]), 6.36, places=2)
                 self.assertEqual(len(bot_client.sent), 3)
                 self.assertIn("INTEL SAVED", bot_client.sent[0][1])
-                self.assertIn("PASS | MANUAL EXECUTION CARD", bot_client.sent[1][1])
+                self.assertIn("✅ PASS · MANUAL EXECUTION CARD", bot_client.sent[1][1])
                 self.assertIn("6.36%", bot_client.sent[1][1])
-                self.assertIn("OPEN BOOK | OPENED [ADVISOR]", bot_client.sent[2][1])
+                self.assertIn("🟢 OPENED · [ADVISOR]", bot_client.sent[2][1])
             finally:
                 db.close()
 
@@ -1291,9 +1291,9 @@ class TestAdvisorDropbox(unittest.TestCase):
                     now_utc=now,
                 )
                 self.assertEqual(len(bot.sent), 5)
-                self.assertIn("PASS | MANUAL EXECUTION CARD", bot.sent[3][1])
+                self.assertIn("✅ PASS · MANUAL EXECUTION CARD", bot.sent[3][1])
                 self.assertIn("46,880.6", bot.sent[3][1])
-                self.assertIn("OPEN BOOK | OPENED [ADVISOR]", bot.sent[4][1])
+                self.assertIn("🟢 OPENED · [ADVISOR]", bot.sent[4][1])
                 self.assertEqual(len(db.list_open_paper_positions()), 1)
             finally:
                 db.close()

@@ -279,8 +279,10 @@ class TestAdvisorOpenBookWatcher(unittest.TestCase):
                 sdb.close()
                 ev1 = watcher.poll_once()
                 self.assertEqual(len(ev1), 1)
-                self.assertIn("OPEN BOOK | OPENED [CORE/CTA]", bot.sent[0][1])
-                self.assertIn("BTCUSDT LONG | 10x ISOLATED | LEG 1/3", bot.sent[0][1])
+                self.assertIn("🟢 OPENED · [Core H1 · $10k]", bot.sent[0][1])
+                self.assertIn("BTCUSDT · LONG · 10x ISOLATED (Leg 1/3)", bot.sent[0][1])
+                self.assertIn("━━━━━━━━━━━━━━━━━━━━", bot.sent[0][1])
+                self.assertIn("• Pool Free Margin:", bot.sent[0][1])
 
                 # 2) Idempotent re-poll -> 0 DMs
                 self.assertEqual(watcher.poll_once(), [])
@@ -300,7 +302,8 @@ class TestAdvisorOpenBookWatcher(unittest.TestCase):
                 sdb.close()
                 ev2 = watcher.poll_once()
                 self.assertEqual(len(ev2), 1)
-                self.assertIn("OPEN BOOK | LEG 2/3 ADDED [CORE/CTA]", bot.sent[1][1])
+                self.assertIn("🟢 LEG ADDED · [Core H1 · $10k]", bot.sent[1][1])
+                self.assertIn("(Leg 2/3)", bot.sent[1][1])
 
                 # 4) Close + immediate reopen on same (symbol, sleeve) with new opened_at_ms
                 sdb = StateDB(state_path)
@@ -326,9 +329,11 @@ class TestAdvisorOpenBookWatcher(unittest.TestCase):
                 ev3 = watcher.poll_once()
                 self.assertEqual(len(ev3), 2)
                 joined = "\n---\n".join(msg for _, msg in bot.sent[2:])
-                self.assertIn("OPEN BOOK | CLOSED [CORE/CTA] | TRAIL_STOP", joined)
+                self.assertIn("🔴 CLOSED · [Core H1 · $10k] (TRAIL_STOP)", joined)
                 self.assertIn("+$214.50 (+2.15R)", joined)
-                self.assertIn("OPEN BOOK | OPENED [CORE/CTA]", joined)
+                self.assertIn("• Pool Equity:", joined)
+                self.assertIn("• Free Margin:", joined)
+                self.assertIn("🟢 OPENED · [Core H1 · $10k]", joined)
 
                 # 5) Close without matching paper_trades row -> fallback EXIT_RECORD_PENDING
                 sdb = StateDB(state_path)
@@ -347,7 +352,7 @@ class TestAdvisorOpenBookWatcher(unittest.TestCase):
                 sdb.close()
                 ev4 = watcher.poll_once()
                 self.assertEqual(len(ev4), 1)
-                self.assertIn("OPEN BOOK | CLOSED [CORE/CTA] | EXIT_RECORD_PENDING", bot.sent[-1][1])
+                self.assertIn("🔴 CLOSED · [Core H1 · $10k] (EXIT_RECORD_PENDING)", bot.sent[-1][1])
             finally:
                 db.close()
 
@@ -376,20 +381,24 @@ class TestAdvisorOpenBookWatcher(unittest.TestCase):
                 now = _seed_advisor_card(db, card_id="card-sol-1", symbol="SOLUSDT", msg_id="m-1")
                 p1 = db.approve_card_to_paper("card-sol-1", fill_price=200.0, opened_at_utc=now)
                 watcher.poll_once(now_utc=now + timedelta(seconds=31))
-                self.assertIn("OPEN BOOK | OPENED [ADVISOR]", bot.sent[-1][1])
-                self.assertIn("Card: card-sol-1", bot.sent[-1][1])
+                self.assertIn("🟢 OPENED · [ADVISOR]", bot.sent[-1][1])
+                self.assertIn("• Card ID: card-sol-1", bot.sent[-1][1])
 
                 db.add_pyramid_leg(p1["position_id"], fill_price=204.0)
                 watcher.poll_once(now_utc=now + timedelta(seconds=40))
-                self.assertIn("OPEN BOOK | LEG 2/3 ADDED [ADVISOR]", bot.sent[-1][1])
+                self.assertIn("🟢 LEG ADDED · [ADVISOR]", bot.sent[-1][1])
+                self.assertIn("(Leg 2/3)", bot.sent[-1][1])
 
                 db.add_pyramid_leg(p1["position_id"], fill_price=208.0)
                 watcher.poll_once(now_utc=now + timedelta(seconds=50))
-                self.assertIn("OPEN BOOK | LEG 3/3 ADDED [ADVISOR]", bot.sent[-1][1])
+                self.assertIn("🟢 LEG ADDED · [ADVISOR]", bot.sent[-1][1])
+                self.assertIn("(Leg 3/3)", bot.sent[-1][1])
 
                 db.close_paper_position(p1["position_id"], exit_price=220.0, closed_at_utc=now + timedelta(hours=1))
                 watcher.poll_once(now_utc=now + timedelta(hours=1, seconds=5))
-                self.assertIn("OPEN BOOK | CLOSED [ADVISOR] | CLOSED_MANUAL", bot.sent[-1][1])
+                self.assertIn("🔴 CLOSED · [ADVISOR] (CLOSED_MANUAL)", bot.sent[-1][1])
+                self.assertIn("• Pool Equity:", bot.sent[-1][1])
+                self.assertIn("• Free Margin:", bot.sent[-1][1])
 
                 # Card 2: pre-recorded via record_notified_advisor_open -> watcher skips OPENED, still sends LEG 2/3
                 _seed_advisor_card(db, card_id="card-eth-2", symbol="ETHUSDT", msg_id="m-2")
@@ -402,7 +411,8 @@ class TestAdvisorOpenBookWatcher(unittest.TestCase):
                 db.add_pyramid_leg(p2["position_id"], fill_price=204.0)
                 watcher.poll_once(now_utc=now + timedelta(hours=1, seconds=20))
                 self.assertEqual(len(bot.sent), sent_before + 1)
-                self.assertIn("OPEN BOOK | LEG 2/3 ADDED [ADVISOR]", bot.sent[-1][1])
+                self.assertIn("🟢 LEG ADDED · [ADVISOR]", bot.sent[-1][1])
+                self.assertIn("(Leg 2/3)", bot.sent[-1][1])
             finally:
                 db.close()
 
@@ -500,7 +510,7 @@ class TestAdvisorOpenBookWatcher(unittest.TestCase):
                 # Past 30s grace window (t0 + 31s) without record_notified_advisor_open -> emits OPENED
                 events = watcher.poll_once(now_utc=t0 + timedelta(seconds=31))
                 self.assertEqual(len(events), 1)
-                self.assertIn("OPEN BOOK | OPENED [ADVISOR]", bot.sent[0][1])
+                self.assertIn("🟢 OPENED · [ADVISOR]", bot.sent[0][1])
             finally:
                 db.close()
 
@@ -534,8 +544,8 @@ class TestAdvisorOpenBookWatcher(unittest.TestCase):
 
                 events = watcher.poll_once()
                 self.assertEqual(len(events), 1)
-                self.assertIn("OPEN BOOK | OPENED [CORE/CTA]", bot.sent[0][1])
-                self.assertIn("BTCUSDT SHORT", bot.sent[0][1])
+                self.assertIn("🟢 OPENED · [Core H1 · $10k]", bot.sent[0][1])
+                self.assertIn("BTCUSDT · SHORT", bot.sent[0][1])
             finally:
                 db.close()
 
@@ -554,13 +564,14 @@ class TestAdvisorOpenBookWatcher(unittest.TestCase):
             "card_id": "card-tp-1",
         }
         opened_msg = format_open_book_opened("ADVISOR", adv_pos)
-        self.assertIn("TP: $49,380.00", opened_msg)
+        self.assertIn("• Take Profit: $49,380.00", opened_msg)
+        self.assertIn("• Card ID: card-tp-1", opened_msg)
         leg_msg = format_open_book_leg_added("ADVISOR", {**adv_pos, "legs_filled": 2})
-        self.assertIn("TP: $49,380.00", leg_msg)
+        self.assertIn("• Take Profit: $49,380.00", leg_msg)
 
         adv_no_tp = {**adv_pos, "take_profit": None}
-        self.assertNotIn("TP:", format_open_book_opened("ADVISOR", adv_no_tp))
-        self.assertNotIn("TP:", format_open_book_leg_added("ADVISOR", adv_no_tp))
+        self.assertNotIn("Take Profit:", format_open_book_opened("ADVISOR", adv_no_tp))
+        self.assertNotIn("Take Profit:", format_open_book_leg_added("ADVISOR", adv_no_tp))
 
         core_msg = format_open_book_opened(
             "CORE",
@@ -578,7 +589,8 @@ class TestAdvisorOpenBookWatcher(unittest.TestCase):
                 "risk_usdt": 100.0,
             },
         )
-        self.assertNotIn("TP:", core_msg)
+        self.assertNotIn("Take Profit:", core_msg)
+        self.assertNotIn("Card ID:", core_msg)
 
     def test_poll_once_advisor_alerts_preserve_take_profit_from_signal(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -611,13 +623,14 @@ class TestAdvisorOpenBookWatcher(unittest.TestCase):
                 )
                 ev_open = watcher.poll_once(now_utc=t0 + timedelta(seconds=31))
                 self.assertEqual(len(ev_open), 1)
-                self.assertIn("TP: $49,380.00", bot.sent[-1][1])
+                self.assertIn("• Take Profit: $49,380.00", bot.sent[-1][1])
 
                 db.add_pyramid_leg(pos["position_id"], fill_price=51500.0)
                 ev_leg = watcher.poll_once(now_utc=t0 + timedelta(seconds=35))
                 self.assertEqual(len(ev_leg), 1)
-                self.assertIn("LEG 2/3 ADDED [ADVISOR]", bot.sent[-1][1])
-                self.assertIn("TP: $49,380.00", bot.sent[-1][1])
+                self.assertIn("🟢 LEG ADDED · [ADVISOR]", bot.sent[-1][1])
+                self.assertIn("(Leg 2/3)", bot.sent[-1][1])
+                self.assertIn("• Take Profit: $49,380.00", bot.sent[-1][1])
             finally:
                 db.close()
 
@@ -756,7 +769,9 @@ class TestAdvisorOpenBookWatcher(unittest.TestCase):
                 self.assertEqual(closed1["status"], "CLOSED_TP")
                 self.assertEqual(closed1["exit_reason"], "TAKE_PROFIT")
                 self.assertAlmostEqual(closed1["exit_price"], 46566.0)
-                self.assertIn("OPEN BOOK | CLOSED [ADVISOR] | TAKE_PROFIT", bot.sent[-1][1])
+                self.assertIn("🔴 CLOSED · [ADVISOR] (TAKE_PROFIT)", bot.sent[-1][1])
+                self.assertIn("• Pool Equity:", bot.sent[-1][1])
+                self.assertIn("• Free Margin:", bot.sent[-1][1])
                 # Idempotent on re-poll
                 self.assertEqual(watcher.poll_once(now_utc=t0 + timedelta(seconds=30)), [])
 
@@ -804,7 +819,7 @@ class TestAdvisorOpenBookWatcher(unittest.TestCase):
                 self.assertEqual(closed2["status"], "CLOSED_TRAIL")
                 self.assertEqual(closed2["exit_reason"], "CHANDELIER_TRAIL")
                 self.assertGreater(closed2["realized_pnl_usdt"], 0.0)
-                self.assertIn("OPEN BOOK | CLOSED [ADVISOR] | CHANDELIER_TRAIL", bot.sent[-1][1])
+                self.assertIn("🔴 CLOSED · [ADVISOR] (CHANDELIER_TRAIL)", bot.sent[-1][1])
 
                 # Scenario 3: SHORT with TP = 42000 (not yet reached) ratchets trail_stop below entry_price
                 # on new 4H lows and locks in profit via CHANDELIER_TRAIL on reversal before 42000
@@ -844,7 +859,7 @@ class TestAdvisorOpenBookWatcher(unittest.TestCase):
                 self.assertEqual(closed3["status"], "CLOSED_TRAIL")
                 self.assertEqual(closed3["exit_reason"], "CHANDELIER_TRAIL")
                 self.assertGreater(closed3["realized_pnl_usdt"], 0.0)
-                self.assertIn("OPEN BOOK | CLOSED [ADVISOR] | CHANDELIER_TRAIL", bot.sent[-1][1])
+                self.assertIn("🔴 CLOSED · [ADVISOR] (CHANDELIER_TRAIL)", bot.sent[-1][1])
             finally:
                 db.close()
 
@@ -889,8 +904,169 @@ class TestAdvisorOpenBookWatcher(unittest.TestCase):
                 # Next poll retries and delivers CLOSED DM exactly once
                 ev = watcher.poll_once(now_utc=t0 + timedelta(seconds=25))
                 self.assertEqual(len(ev), 1)
-                self.assertIn("OPEN BOOK | CLOSED [ADVISOR] | TAKE_PROFIT", bot.sent[-1][1])
+                self.assertIn("🔴 CLOSED · [ADVISOR] (TAKE_PROFIT)", bot.sent[-1][1])
                 self.assertEqual(watcher.poll_once(now_utc=t0 + timedelta(seconds=40)), [])
+            finally:
+                db.close()
+
+    def test_closed_alerts_include_post_close_equity_and_free_margin_across_all_books(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_path = root / "state.sqlite"
+            t0 = datetime(2026, 12, 8, 12, 0, tzinfo=timezone.utc)
+
+            sdb = StateDB(state_path)
+            sdb.save_paper_state(
+                {
+                    "strategy_version": "v3.5-cta-core-h1",
+                    "mode": "PAPER",
+                    "initial_equity_usdt": 10000.0,
+                    "equity_usdt": 10000.0,
+                    "open_positions": {
+                        "BTCUSDT:CTA": _core_pos(symbol="BTCUSDT", opened_at_ms=1000, margin=400.0),
+                    },
+                    "closed_trades": [],
+                },
+                account_key="v3.5-cta-core-h1",
+            )
+            sdb.save_paper_state(
+                {
+                    "strategy_version": "cta-s2-500",
+                    "mode": "PAPER",
+                    "initial_equity_usdt": 500.0,
+                    "equity_usdt": 500.0,
+                    "open_positions": {
+                        "ETHUSDT": _core_pos(symbol="ETHUSDT", opened_at_ms=2000, margin=50.0, entry=3000.0, trail_stop=2900.0),
+                    },
+                    "closed_trades": [],
+                },
+                account_key="cta-s2-500",
+            )
+            sdb.close()
+
+            db = AdvisorDB(root / "advisor.sqlite")
+            try:
+                bot = _FakeNotifier()
+                watcher = OpenBookWatcher(
+                    db=db,
+                    core_reader=ReadOnlyCoreReader(state_path),
+                    bot_client=bot,
+                    allowed_user_id="123456",
+                    repo_root=Path(__file__).resolve().parent.parent,
+                )
+                self.assertEqual(watcher.poll_once(now_utc=t0), [])
+
+                # 1) Open two Advisor positions (SOLUSDT margin=100, XRPUSDT margin=150), close SOLUSDT (+$150-ish)
+                _seed_advisor_card(
+                    db,
+                    card_id="c-adv-sol",
+                    symbol="SOLUSDT",
+                    direction="LONG",
+                    entry_ref=200.0,
+                    initial_stop=190.0,
+                    msg_id="m-adv-1",
+                    created_at_utc=t0,
+                )
+                p_sol = db.approve_card_to_paper("c-adv-sol", fill_price=200.0, opened_at_utc=t0)
+                db.record_notified_advisor_open(p_sol, now_utc=t0)
+
+                _seed_advisor_card(
+                    db,
+                    card_id="c-adv-xrp",
+                    symbol="XRPUSDT",
+                    direction="LONG",
+                    entry_ref=2.0,
+                    initial_stop=1.9,
+                    msg_id="m-adv-2",
+                    created_at_utc=t0,
+                )
+                p_xrp = db.approve_card_to_paper("c-adv-xrp", fill_price=2.0, opened_at_utc=t0)
+                db.record_notified_advisor_open(p_xrp, now_utc=t0)
+
+                closed_sol = db.close_paper_position(
+                    p_sol["position_id"],
+                    exit_price=230.0,
+                    status="CLOSED_TP",
+                    exit_reason="TAKE_PROFIT",
+                    closed_at_utc=t0 + timedelta(hours=2),
+                )
+                adv_realized = float(closed_sol["realized_pnl_usdt"])
+                expected_shared_eq = 10000.0 + adv_realized
+                expected_shared_ret = (expected_shared_eq - 10000.0) / 10000.0 * 100.0
+                # Open remaining in shared pool: Core H1 BTCUSDT (400) + Advisor XRPUSDT (100)
+                expected_shared_free = expected_shared_eq - 400.0 - float(p_xrp["margin_allocated_usdt"])
+
+                ev_adv = watcher.poll_once(now_utc=t0 + timedelta(hours=2, seconds=10))
+                self.assertEqual(len(ev_adv), 1)
+                adv_msg = bot.sent[-1][1]
+                self.assertIn("🔴 CLOSED · [ADVISOR] (TAKE_PROFIT)", adv_msg)
+                self.assertIn(f"• Pool Equity: ${expected_shared_eq:,.2f} ({expected_shared_ret:+.2f}%)", adv_msg)
+                self.assertIn(f"• Free Margin: ${expected_shared_free:,.2f}", adv_msg)
+
+                # 2) Close Core H1 BTCUSDT (+$300 net) & CTA S2 ETHUSDT (+$25 net)
+                sdb = StateDB(state_path)
+                sdb.save_paper_state(
+                    {
+                        "strategy_version": "v3.5-cta-core-h1",
+                        "mode": "PAPER",
+                        "initial_equity_usdt": 10000.0,
+                        "equity_usdt": 10300.0,
+                        "open_positions": {},
+                        "closed_trades": [
+                            _core_trade(
+                                trade_id="t-h1-1",
+                                symbol="BTCUSDT",
+                                opened_at_ms=1000,
+                                closed_at_ms=7201000,
+                                net_pnl=300.0,
+                                net_r=1.5,
+                                exit_reason="TRAIL_STOP",
+                            )
+                        ],
+                    },
+                    account_key="v3.5-cta-core-h1",
+                )
+                sdb.save_paper_state(
+                    {
+                        "strategy_version": "cta-s2-500",
+                        "mode": "PAPER",
+                        "initial_equity_usdt": 500.0,
+                        "equity_usdt": 525.0,
+                        "open_positions": {},
+                        "closed_trades": [
+                            _core_trade(
+                                trade_id="t-s2-1",
+                                symbol="ETHUSDT",
+                                opened_at_ms=2000,
+                                closed_at_ms=3602000,
+                                entry=3000.0,
+                                exit_px=3100.0,
+                                net_pnl=25.0,
+                                net_r=3.33,
+                                exit_reason="TRAIL_STOP",
+                            )
+                        ],
+                    },
+                    account_key="cta-s2-500",
+                )
+                sdb.close()
+
+                ev_core = watcher.poll_once(now_utc=t0 + timedelta(hours=3))
+                self.assertEqual(len(ev_core), 2)
+                h1_msg = next(m for _, m in bot.sent[-2:] if "[Core H1 · $10k]" in m)
+                s2_msg = next(m for _, m in bot.sent[-2:] if "[CTA S2 · $500]" in m)
+
+                exp_h1_eq = 10300.0 + adv_realized
+                exp_h1_ret = (exp_h1_eq - 10000.0) / 10000.0 * 100.0
+                exp_h1_free = exp_h1_eq - float(p_xrp["margin_allocated_usdt"])
+                self.assertIn("🔴 CLOSED · [Core H1 · $10k] (TRAIL_STOP)", h1_msg)
+                self.assertIn(f"• Pool Equity: ${exp_h1_eq:,.2f} ({exp_h1_ret:+.2f}%)", h1_msg)
+                self.assertIn(f"• Free Margin: ${exp_h1_free:,.2f}", h1_msg)
+
+                # CTA S2 ($500) stays strictly isolated (no Advisor PnL / margin contamination)
+                self.assertIn("🔴 CLOSED · [CTA S2 · $500] (TRAIL_STOP)", s2_msg)
+                self.assertIn("• Pool Equity: $525.00 (+5.00%)", s2_msg)
+                self.assertIn("• Free Margin: $525.00", s2_msg)
             finally:
                 db.close()
 

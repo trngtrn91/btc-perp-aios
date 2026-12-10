@@ -186,8 +186,9 @@ class TestAdvisorAutoBook(unittest.TestCase):
                     now_utc=now,
                 )
                 self.assertEqual(len(bot.sent), 2)
-                self.assertIn("PASS | MANUAL EXECUTION CARD", bot.sent[0][1])
-                self.assertIn("OPEN BOOK | OPENED [ADVISOR]", bot.sent[1][1])
+                self.assertIn("✅ PASS · MANUAL EXECUTION CARD", bot.sent[0][1])
+                self.assertIn("🟢 OPENED · [ADVISOR]", bot.sent[1][1])
+                self.assertIn("• Pool Free Margin:", bot.sent[1][1])
                 open_pos = db.list_open_paper_positions()
                 self.assertEqual(len(open_pos), 1)
                 self.assertEqual(open_pos[0]["symbol"], "BTCUSDT")
@@ -238,8 +239,8 @@ class TestAdvisorAutoBook(unittest.TestCase):
                     now_utc=now,
                 )
                 self.assertEqual(len(bot.sent), 5)
-                self.assertIn("PASS | MANUAL EXECUTION CARD", bot.sent[3][1])
-                self.assertIn("OPEN BOOK | OPENED [ADVISOR]", bot.sent[4][1])
+                self.assertIn("✅ PASS · MANUAL EXECUTION CARD", bot.sent[3][1])
+                self.assertIn("🟢 OPENED · [ADVISOR]", bot.sent[4][1])
                 self.assertEqual(len(db.list_open_paper_positions()), 2)
                 self.assertEqual(watcher.poll_once(now_utc=now), [])
             finally:
@@ -281,11 +282,11 @@ class TestAdvisorAutoBook(unittest.TestCase):
                     },
                     now_utc=now,
                 )
-                # INTEL SAVED + Manual Card + OPEN BOOK | OPENED [ADVISOR]
+                # INTEL SAVED + Manual Card + 🟢 OPENED · [ADVISOR]
                 self.assertEqual(len(bot.sent), 3)
                 self.assertIn("INTEL SAVED", bot.sent[0][1])
-                self.assertIn("PASS | MANUAL EXECUTION CARD", bot.sent[1][1])
-                self.assertIn("OPEN BOOK | OPENED [ADVISOR]", bot.sent[2][1])
+                self.assertIn("✅ PASS · MANUAL EXECUTION CARD", bot.sent[1][1])
+                self.assertIn("🟢 OPENED · [ADVISOR]", bot.sent[2][1])
                 self.assertEqual(len(db.list_open_paper_positions()), 1)
                 self.assertEqual(watcher.poll_once(now_utc=now), [])
 
@@ -312,7 +313,7 @@ class TestAdvisorAutoBook(unittest.TestCase):
                     now_utc=now,
                 )
                 self.assertEqual(len(bot.sent), 6)
-                self.assertIn("OPEN BOOK | OPENED [ADVISOR]", bot.sent[5][1])
+                self.assertIn("🟢 OPENED · [ADVISOR]", bot.sent[5][1])
                 self.assertEqual(len(db.list_open_paper_positions()), 2)
                 self.assertEqual(watcher.poll_once(now_utc=now), [])
 
@@ -395,12 +396,12 @@ class TestAdvisorAutoBook(unittest.TestCase):
                 )
                 db.approve_card_to_paper = original_approve  # type: ignore[method-assign]
                 self.assertEqual(len(bot_a.sent), 2)
-                self.assertIn("PASS | MANUAL EXECUTION CARD", bot_a.sent[0][1])
+                self.assertIn("✅ PASS · MANUAL EXECUTION CARD", bot_a.sent[0][1])
                 self.assertIn("AUTO-BOOK SKIPPED | BTCUSDT", bot_a.sent[1][1])
                 self.assertEqual(db.list_open_paper_positions(), [])
 
                 # Case B: Confirmation DM send failure -> position remains open, watcher sends on next poll
-                bot_b = _FakeBotClient(fail_on_substring="OPEN BOOK | OPENED")
+                bot_b = _FakeBotClient(fail_on_substring="🟢 OPENED")
                 watcher = OpenBookWatcher(
                     db=db,
                     core_reader=ReadOnlyCoreReader(root / "state.sqlite"),
@@ -432,12 +433,12 @@ class TestAdvisorAutoBook(unittest.TestCase):
                 # Card sent, confirmation DM failed once -> position IS open, watcher retries & sends
                 self.assertEqual(len(db.list_open_paper_positions()), 1)
                 self.assertEqual(len(bot_b.sent), 1)
-                self.assertIn("PASS | MANUAL EXECUTION CARD", bot_b.sent[0][1])
+                self.assertIn("✅ PASS · MANUAL EXECUTION CARD", bot_b.sent[0][1])
 
                 events = watcher.poll_once(now_utc=now + timedelta(seconds=31))
                 self.assertEqual(len(events), 1)
                 self.assertEqual(len(bot_b.sent), 2)
-                self.assertIn("OPEN BOOK | OPENED [ADVISOR]", bot_b.sent[1][1])
+                self.assertIn("🟢 OPENED · [ADVISOR]", bot_b.sent[1][1])
 
                 # Case C: Missing live price fails closed (does not book at stale card entry_ref)
                 bot_c = _FakeBotClient()
@@ -644,9 +645,9 @@ class TestAdvisorAutoBook(unittest.TestCase):
                     now_utc=now + timedelta(minutes=5),
                 )
                 self.assertEqual(len(bot.sent), sent_before + 2)
-                self.assertIn("PASS | MANUAL EXECUTION CARD", bot.sent[-2][1])
+                self.assertIn("✅ PASS · MANUAL EXECUTION CARD", bot.sent[-2][1])
                 self.assertIn("$66,000.00", bot.sent[-2][1])
-                self.assertIn("OPEN BOOK | OPENED [ADVISOR]", bot.sent[-1][1])
+                self.assertIn("🟢 OPENED · [ADVISOR]", bot.sent[-1][1])
                 self.assertIsNone(db.get_kv(pending_grade_kv_key("123456")))
                 open_pos = db.list_open_paper_positions()
                 self.assertEqual(len(open_pos), 2)
@@ -782,7 +783,7 @@ class TestAdvisorAutoBook(unittest.TestCase):
                     },
                     now_utc=now + timedelta(minutes=54),
                 )
-                self.assertIn("OPEN BOOK | OPENED [ADVISOR]", bot.sent[-1][1])
+                self.assertIn("🟢 OPENED · [ADVISOR]", bot.sent[-1][1])
                 self.assertEqual(len(db.list_open_paper_positions()), 2)
 
                 # Duplicate SL reply must NOT open a second position
@@ -807,6 +808,10 @@ class TestAdvisorAutoBook(unittest.TestCase):
                 self.assertTrue(is_silenced_diagnostic_message("BTCUSDT | STALE_BAR_MISSED_CLOSE (90m old)"))
                 self.assertTrue(is_silenced_diagnostic_message("BTCUSDT | ADVERSE_QUOTE_DRIFT_SKIP (+80 bps)"))
                 self.assertFalse(is_silenced_diagnostic_message("INTEL SAVED #1 [X/x_oembed]\nDiscusses STALE_BAR_MISSED_CLOSE"))
+                self.assertFalse(is_silenced_diagnostic_message("🟢 OPENED · [ADVISOR]\nBTCUSDT"))
+                self.assertFalse(is_silenced_diagnostic_message("🔴 CLOSED · [ADVISOR] (TAKE_PROFIT)"))
+                self.assertFalse(is_silenced_diagnostic_message("📊 ON-DEMAND REPORT · 2026-12-08 19:15 ICT"))
+                self.assertFalse(is_silenced_diagnostic_message("✅ PASS · MANUAL EXECUTION CARD"))
 
                 tg_client = TelegramBotClient("dummy-token")
                 with patch("advisor.ingestors.telegram_bot.urllib.request.urlopen") as mock_urlopen:

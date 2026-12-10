@@ -828,7 +828,9 @@ class TestAdvisorMultiPlaybookAndTelegram(unittest.TestCase):
                     bot_client=_Bot(),
                     core_reader=ReadOnlyCoreReader(state_path, core_data_dir=root),
                     market_provider=_FakeMarket(),
-                    brief_runner=lambda flt=None: builder.build(playbook_filter=flt).rendered_text,
+                    brief_runner=lambda flt=None, on_demand=False: builder.build(
+                        playbook_filter=flt, on_demand=on_demand
+                    ).rendered_text,
                 )
                 svc.handle_update({"update_id": 1, "message": {"message_id": 1, "from": {"id": 123456}, "chat": {"id": 123456}, "text": "report s2"}})
                 svc.handle_update({"update_id": 2, "message": {"message_id": 2, "from": {"id": 123456}, "chat": {"id": 123456}, "text": "/report h1"}})
@@ -840,10 +842,12 @@ class TestAdvisorMultiPlaybookAndTelegram(unittest.TestCase):
                 self.assertIn("[Core H1 · $10k]", sent[1][1])
                 self.assertNotIn("[CTA S2 · $500]", sent[1][1])
                 for _, body in sent:
-                    self.assertIn("1. Market Analysis", body)
-                    self.assertIn("2. The Play", body)
-                    self.assertIn("3. The Plan", body)
-                    self.assertIn("4. Current Entry", body)
+                    self.assertIn("📊 ON-DEMAND REPORT ·", body)
+                    self.assertIn("1. MARKET ANALYSIS", body)
+                    self.assertIn("2. THE PLAY", body)
+                    self.assertIn("3. THE PLAN", body)
+                    self.assertIn("4. CURRENT ENTRY", body)
+                    self.assertNotIn("|", body)
                     self.assertNotIn("ACTIVE DROP-BOX INTEL", body)
                 # On-demand report MUST NOT touch advisor_briefs (persist=False)
                 self.assertIsNone(db.get_latest_brief())

@@ -213,30 +213,65 @@ class TestAdvisorBrief(unittest.TestCase):
                 )
                 payload = builder.build(now_utc=now, persist=False)
                 self.assertEqual(payload.brief_date_ict, "2026-12-02")
-                self.assertIn("PRE-NYC SESSION BRIEF", payload.rendered_text)
-                self.assertIn("19:15 ICT", payload.rendered_text)
-                # Exact 4 sections, zero Section 5 DROP-BOX INTEL
-                self.assertIn("1. Market Analysis", payload.rendered_text)
-                self.assertIn("2. The Play", payload.rendered_text)
-                self.assertIn("3. The Plan", payload.rendered_text)
-                self.assertIn("4. Current Entry", payload.rendered_text)
+                self.assertIn("📊 PRE-NYC BRIEF · 2026-12-02 19:15 ICT", payload.rendered_text)
+                self.assertIn("Engine: v3.5-cta-core-h1 (PAPER · NORMAL_5PCT)", payload.rendered_text)
+                # Exact 4 sections with crisp dividers, zero pipe tables, zero ACTIVE DROP-BOX INTEL
+                self.assertIn("━━━━━━━━━━━━━━━━━━━━", payload.rendered_text)
+                self.assertNotIn("|", payload.rendered_text)
+                self.assertIn("1. MARKET ANALYSIS", payload.rendered_text)
+                self.assertIn("2. THE PLAY", payload.rendered_text)
+                self.assertIn("3. THE PLAN", payload.rendered_text)
+                self.assertIn("4. CURRENT ENTRY", payload.rendered_text)
                 self.assertNotIn("ACTIVE DROP-BOX INTEL", payload.rendered_text)
                 self.assertNotIn("Fresh active SOL intel.", payload.rendered_text)
                 self.assertNotIn("Expired stale ETH intel.", payload.rendered_text)
 
-                self.assertIn("US NFP", payload.rendered_text)
-                self.assertIn("LINKUSDT: unavailable", payload.rendered_text)
-                self.assertIn("PASS=1 | REJECT=1", payload.rendered_text)
-                self.assertIn("UNIVERSE_OUT_OF_SCOPE", payload.rendered_text)
-                self.assertIn("SHORT Entry Watch", payload.rendered_text)
-                self.assertIn("LONG Entry Watch", payload.rendered_text)
-                self.assertIn("10.00%", payload.rendered_text)
-                self.assertIn("15m", payload.rendered_text)
-                self.assertIn("65 bps", payload.rendered_text)
-                self.assertIn("Funding", payload.rendered_text)
-                self.assertIn("Locked", payload.rendered_text)
-                self.assertIn("Flat", payload.rendered_text)
+                # Section 1 bullets
+                self.assertIn("• Macro Gate: ALLOW (1.0x)", payload.rendered_text)
+                self.assertIn("↳ Next Tier-1: US NFP", payload.rendered_text)
+                self.assertIn("• Trend (Core-6):", payload.rendered_text)
+                self.assertIn("↳ Unavailable: LINKUSDT", payload.rendered_text)
+                self.assertIn("• Spot vs. Perp ($12.50B OI):", payload.rendered_text)
+                self.assertIn("↳ Basis:", payload.rendered_text)
+                self.assertIn("↳ CB Prem:", payload.rendered_text)
+                self.assertIn("↳ Short-Covering:", payload.rendered_text)
+                self.assertIn("↳ Longs Rebuilding:", payload.rendered_text)
+                self.assertIn("• 24h Signal Filter: 1 PASS / 1 REJECT (UNIVERSE_OUT_OF_SCOPE", payload.rendered_text)
+
+                # Section 2 bullets & stacked coin cards
+                self.assertIn("• Bias:", payload.rendered_text)
+                self.assertIn("• Longs:", payload.rendered_text)
+                self.assertIn("▸ BTCUSDT ·", payload.rendered_text)
+                self.assertIn("• Short Fade:", payload.rendered_text)
+                self.assertIn("• Short Break:", payload.rendered_text)
+                self.assertIn("• Long Reclaim:", payload.rendered_text)
+
+                # Section 3 bullets & capacity
+                self.assertIn("• Active Trails:", payload.rendered_text)
+                self.assertIn("• Next Entry Window:", payload.rendered_text)
+                self.assertIn("15m lag", payload.rendered_text)
+                self.assertIn("65 bps drift", payload.rendered_text)
+                self.assertIn("• Risk & Capacity:", payload.rendered_text)
+                self.assertIn("▸ Core H1 · $10k", payload.rendered_text)
+                self.assertIn("▸ CTA S2 · $500", payload.rendered_text)
+                self.assertIn("10.00% cap", payload.rendered_text)
+
+                # Section 4 current entries
+                self.assertIn("▸ [Core H1 · $10k]", payload.rendered_text)
+                self.assertIn("BTCUSDT LONG · 15x (2/3 Legs)", payload.rendered_text)
+                self.assertIn("• Avg Entry:", payload.rendered_text)
+                self.assertIn("• Mark / uPnL:", payload.rendered_text)
+                self.assertIn("• Size / Margin:", payload.rendered_text)
+                self.assertIn("• Trail Stop:", payload.rendered_text)
+                self.assertIn("▸ [CTA S2 · $500]", payload.rendered_text)
+                self.assertIn("• Flat — 0/3 slots open ($500.00 available)", payload.rendered_text)
                 self.assertIsNone(db.get_latest_brief())
+
+                # On-demand header variant
+                on_demand_text = builder.build(now_utc=now, persist=False, on_demand=True).rendered_text
+                self.assertIn("📊 ON-DEMAND REPORT · 2026-12-02 19:15 ICT", on_demand_text)
+                self.assertNotIn("📊 PRE-NYC BRIEF", on_demand_text)
+                self.assertNotIn("|", on_demand_text)
 
                 # BRAKE_2_5PCT switches H1 heat cap display from 10.00% to 5.00%
                 builder_brake = PreNycBriefBuilder(
@@ -246,7 +281,7 @@ class TestAdvisorBrief(unittest.TestCase):
                     repo_root=Path(__file__).resolve().parent.parent,
                 )
                 brake_text = builder_brake.build(now_utc=now, persist=False).rendered_text
-                self.assertIn("5.00%", brake_text)
+                self.assertIn("5.00% cap", brake_text)
                 self.assertNotIn("10.00%", brake_text)
 
                 for chunk in payload.chunks:
