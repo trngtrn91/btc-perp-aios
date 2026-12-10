@@ -18,6 +18,8 @@ from advisor.market_context import MarketContextProvider
 from advisor.models import BriefPayload, CoreStateSnapshot
 from advisor.storage import AdvisorDB, ReadOnlyCoreReader, load_enabled_playbooks
 
+DIVIDER = "━━━━━━━━━━━━━━━━━━━━"
+
 
 def split_telegram_message(text: str, max_len: int = 3900) -> list[str]:
     """Split a brief into Telegram-safe chunks (<4096 chars) along \\n\\n / newline boundaries."""
@@ -73,10 +75,10 @@ def _select_watch_symbols(market_snapshots: dict[str, dict[str, Any]]) -> list[t
 def _derive_directional_bias(
     market_snapshots: dict[str, dict[str, Any]],
     positioning: dict[str, Any],
-) -> str:
+) -> tuple[str, int, int, int]:
     valid = [s for s in market_snapshots.values() if isinstance(s, dict) and "error" not in s]
     if not valid:
-        return "NEUTRAL (live market context unavailable)"
+        return "NEUTRAL (live market context unavailable)", 0, 0, 0
     bull_4h = sum(1 for s in valid if s.get("trend_4h") == "BULL")
     bear_4h = sum(1 for s in valid if s.get("trend_4h") == "BEAR")
     total = len(valid)
@@ -84,15 +86,15 @@ def _derive_directional_bias(
     cb_prem = positioning.get("coinbase_premium_bps")
     flow_notes: list[str] = []
     if isinstance(basis, (int, float)):
-        flow_notes.append(f"perp-spot basis {float(basis):+.1f} bps")
+        flow_notes.append(f"Basis {float(basis):+.1f} bps")
     if isinstance(cb_prem, (int, float)):
-        flow_notes.append(f"CB prem {float(cb_prem):+.1f} bps")
-    flow_str = f" | Flow: {', '.join(flow_notes)}" if flow_notes else ""
+        flow_notes.append(f"CB {float(cb_prem):+.1f} bps")
+    flow_str = f" · {', '.join(flow_notes)}" if flow_notes else ""
     if bear_4h > bull_4h:
-        return f"BEARISH ({bear_4h}/{total} Core-6 4H BEAR){flow_str}"
+        return f"BEARISH ({bear_4h}/{total} Core-6 4H BEAR){flow_str}", bull_4h, bear_4h, total
     if bull_4h > bear_4h:
-        return f"BULLISH ({bull_4h}/{total} Core-6 4H BULL){flow_str}"
-    return f"MIXED / ROTATIONAL ({bull_4h}/{total} BULL vs {bear_4h}/{total} BEAR){flow_str}"
+        return f"BULLISH ({bull_4h}/{total} Core-6 4H BULL){flow_str}", bull_4h, bear_4h, total
+    return f"MIXED / ROTATIONAL ({bull_4h}/{total} BULL vs {bear_4h}/{total} BEAR){flow_str}", bull_4h, bear_4h, total
 
 
 class PreNycBriefBuilder:
@@ -131,6 +133,7 @@ class PreNycBriefBuilder:
         now_utc: datetime | None = None,
         playbook_filter: str | None = None,
         persist: bool = False,
+        on_demand: bool = False,
     ) -> BriefPayload:
         _ = persist  # build() is always side-effect-free; scheduler.run_brief_once controls persistence
         now = (now_utc or datetime.now(tz=timezone.utc)).astimezone(timezone.utc)
@@ -143,7 +146,11 @@ class PreNycBriefBuilder:
         primary_snap = self._load_snapshot_for(primary_pb, now_utc=now)
 
         selected_playbooks = match_playbook_filter(all_playbooks, playbook_filter)
-        filter_tag = f" [FILTER: {playbook_filter.strip().upper()}]" if playbook_filter and playbook_filter.strip() else ""
+        filter_suffix = (
+            f" · Filter: {playbook_filter.strip().upper()}"
+            if playbook_filter and playbook_filter.strip()
+            else ""
+        )
 
         macro = self.market_provider.get_macro_evaluation(
             now_utc=now, sentinel_override=primary_snap.macro_sentinel_override
@@ -156,29 +163,57 @@ class PreNycBriefBuilder:
 
         # Collect Core-6 live snapshots
         market_snapshots: dict[str, dict[str, Any]] = {}
-        core6_lines: list[str] = []
+        valid_snaps: list[tuple[str, dict[str, Any]]] = []
+        failed_syms: list[str] = []
         for sym in V32_CTA_CORE_PROFILE.core_symbols:
             try:
                 snap = self.market_provider.get_symbol_context(sym, now_utc=now)
-                market_snapshots[sym] = snap.to_dict()
-                oi_txt = f"{snap.oi_change_24h_pct:+.1f}%" if snap.oi_change_24h_pct is not None else "n/a"
-                core6_lines.append(
-                    f"   - {sym[:-4]}: {_fmt_px(snap.live_price)} ({snap.change_24h_pct:+.2f}%) | "
-                    f"4H {snap.trend_4h} | 1H {snap.trend_1h} (RSI {snap.rsi14_1h:.0f}) | "
-                    f"fr_z {snap.fr_z:+.2f} | OI {oi_txt}"
-                )
+                snap_dict = snap.to_dict()
+                market_snapshots[sym] = snap_dict
+                valid_snaps.append((sym, snap_dict))
             except Exception as exc:
                 market_snapshots[sym] = {"error": str(exc)}
-                core6_lines.append(f"   - {sym}: unavailable ({exc})")
+                failed_syms.append(sym)
+
+        if valid_snaps:
+            b4 = sum(1 for _, s in valid_snaps if s.get("trend_4h") == "BULL")
+            r4 = sum(1 for _, s in valid_snaps if s.get("trend_4h") == "BEAR")
+            b1 = sum(1 for _, s in valid_snaps if s.get("trend_1h") == "BULL")
+            r1 = sum(1 for _, s in valid_snaps if s.get("trend_1h") == "BEAR")
+            rsis = [float(s.get("rsi14_1h", 50.0)) for _, s in valid_snaps]
+            trend_summary = (
+                f"4H {b4} BULL/{r4} BEAR · 1H {b1} BULL/{r1} BEAR (RSI {min(rsis):.0f}–{max(rsis):.0f})"
+            )
+            short_cov = [
+                f"{sym[:-4]} ({float(s.get('change_24h_pct') or 0.0):+.1f}%)"
+                for sym, s in valid_snaps
+                if float(s.get("change_24h_pct") or 0.0) > 0.0
+                and s.get("oi_change_24h_pct") is not None
+                and float(s["oi_change_24h_pct"]) < 0.0
+            ]
+            longs_reb = [
+                f"{sym[:-4]} ({float(s.get('change_24h_pct') or 0.0):+.1f}%)"
+                for sym, s in valid_snaps
+                if float(s.get("change_24h_pct") or 0.0) > 0.0
+                and s.get("oi_change_24h_pct") is not None
+                and float(s["oi_change_24h_pct"]) > 0.0
+            ]
+        else:
+            trend_summary = "Unavailable (live Core-6 market data offline)"
+            short_cov = []
+            longs_reb = []
 
         pos = primary_snap.positioning or {}
-        pos_line: str | None = None
-        if pos:
-            oi_usd = pos.get("total_open_interest_usd")
-            basis = pos.get("perp_spot_basis_bps")
-            cb_prem = pos.get("coinbase_premium_bps")
-            oi_b = f"${float(oi_usd) / 1e9:.2f}B" if oi_usd is not None else "n/a"
-            pos_line = f"   Multi-Exch: Global OI {oi_b} | Perp-Spot Basis {basis} bps | CB Prem {cb_prem} bps"
+        oi_usd = pos.get("total_open_interest_usd")
+        basis_raw = pos.get("perp_spot_basis_bps")
+        cb_prem_raw = pos.get("coinbase_premium_bps")
+        oi_b = f"${float(oi_usd) / 1e9:.2f}B" if isinstance(oi_usd, (int, float)) else "n/a"
+        basis_str = f"{float(basis_raw):+.1f} bps" if isinstance(basis_raw, (int, float)) else "n/a"
+        cb_prem_str = f"{float(cb_prem_raw):+.1f} bps" if isinstance(cb_prem_raw, (int, float)) else "n/a"
+        if isinstance(basis_raw, (int, float)):
+            flow_summary = "Perp discount (spot-led)" if float(basis_raw) < 0 else "Perp premium (leveraged bid)"
+        else:
+            flow_summary = "Positioning snapshot limited"
 
         since_24h = now - timedelta(hours=24)
         recent_sigs = self.db.list_recent_signals(since_24h, now)
@@ -188,36 +223,67 @@ class PreNycBriefBuilder:
             if row.get("grade") == "REJECT":
                 for reason in json.loads(row.get("reject_reasons_json") or "[]"):
                     reject_reason_counts[str(reason)] += 1
+        top_rej = (
+            ", ".join(f"{k} ({v})" for k, v in reject_reason_counts.most_common(3))
+            if reject_reason_counts
+            else "no rejections"
+        )
 
-        # Section 1: Market Analysis
+        # Header + Section 1: Market Analysis
+        header_title = (
+            f"📊 ON-DEMAND REPORT · {now_ict.strftime('%Y-%m-%d %H:%M')} ICT"
+            if on_demand
+            else f"📊 PRE-NYC BRIEF · {now_ict.strftime('%Y-%m-%d %H:%M')} ICT"
+        )
         sec1_lines: list[str] = [
-            f"PRE-NYC SESSION BRIEF{filter_tag} | {now_ict.strftime('%Y-%m-%d %H:%M ICT')} ({now.strftime('%H:%M UTC')})",
-            "============================================",
-            "1. Market Analysis",
-            f"   Macro Gate: {macro.get('regime', 'ALLOW')} ({float(macro.get('size_multiplier', 1.0)):.1f}x) | Next Tier-1: {next_ev_str}",
-            *core6_lines,
+            header_title,
+            f"Engine: {primary_pb.account_key} ({primary_snap.mode} · {primary_snap.h1_tier}){filter_suffix}",
+            "",
+            DIVIDER,
+            "1. MARKET ANALYSIS",
+            DIVIDER,
+            f"• Macro Gate: {macro.get('regime', 'ALLOW')} ({float(macro.get('size_multiplier', 1.0)):.1f}x)",
+            f"  ↳ Next Tier-1: {next_ev_str}",
+            f"• Trend (Core-6): {trend_summary}",
         ]
-        if pos_line:
-            sec1_lines.append(pos_line)
-        sig_line = f"   Signals (24h): PASS={grade_counts['PASS']} | REJECT={grade_counts['REJECT']} | IGNORED={grade_counts['IGNORED']}"
-        if reject_reason_counts:
-            top_rej = ", ".join(f"{k}({v})" for k, v in reject_reason_counts.most_common(4))
-            sig_line += f" | Top Rejects: {top_rej}"
-        sec1_lines.append(sig_line)
+        if failed_syms:
+            sec1_lines.append(f"  ↳ Unavailable: {', '.join(failed_syms)}")
+        sec1_lines.extend(
+            [
+                f"• Spot vs. Perp ({oi_b} OI): {flow_summary}",
+                f"  ↳ Basis: {basis_str}",
+                f"  ↳ CB Prem: {cb_prem_str}",
+                f"  ↳ Short-Covering: {', '.join(short_cov) if short_cov else 'None'}",
+                f"  ↳ Longs Rebuilding: {', '.join(longs_reb) if longs_reb else 'None'}",
+                f"• 24h Signal Filter: {grade_counts['PASS']} PASS / {grade_counts['REJECT']} REJECT ({top_rej})",
+            ]
+        )
 
-        # Section 2: The Play (Directional Bias + Live 4H Structural Entry Watch)
-        bias_summary = _derive_directional_bias(market_snapshots, pos)
+        # Section 2: The Play (Directional Bias + Stacked Coin Cards)
+        bias_summary, bull_4h, bear_4h, total_valid = _derive_directional_bias(market_snapshots, pos)
+        if total_valid == 0:
+            longs_status = "LOCKED — market data unavailable"
+        elif bear_4h > bull_4h:
+            longs_status = "LOCKED — require 4H close > EMA50/150"
+        elif bull_4h > bear_4h:
+            longs_status = f"ACTIVE — {bull_4h}/{total_valid} Core-6 4H EMA50 > EMA150"
+        else:
+            longs_status = "SELECTIVE — 4H close > EMA50/150 required"
+
         sec2_lines: list[str] = [
-            "2. The Play",
-            f"   Primary Bias: {bias_summary}",
-            "   Short & Long Entry Watch (Live 4H Structure: EMA50 / EMA150 / Donchian24 / 7d VA):",
+            DIVIDER,
+            "2. THE PLAY",
+            DIVIDER,
+            f"• Bias: {bias_summary} · 4H close discipline only",
+            f"• Longs: {longs_status}",
         ]
         watch_setups = _select_watch_symbols(market_snapshots)
         if not watch_setups:
-            sec2_lines.append("   - Structural watch unavailable (no live 4H snapshots).")
+            sec2_lines.append("• Focus Setups: Unavailable (no live 4H snapshots)")
         else:
             for sym, s in watch_setups:
                 px = float(s["live_price"])
+                chg_pct = float(s.get("change_24h_pct") or 0.0)
                 ema50 = float(s["ema50_4h"])
                 ema150 = float(s["ema150_4h"])
                 atr_pct = float(s.get("atr14_4h_pct") or 1.5)
@@ -238,32 +304,40 @@ class PreNycBriefBuilder:
                 fade_hi = max(ema50, vah, d24_hi)
                 brk_lvl = min(d24_lo, val)
                 reclaim_lvl = max(ema50, ema150)
+                setup_driver = f"4H {s['trend_4h']} · 1H {s['trend_1h']} (RSI {float(s.get('rsi14_1h', 50.0)):.0f})"
 
-                sec2_lines.append(f"   - {sym[:-4]} ({_fmt_px(px)} | 4H {s['trend_4h']}):")
-                sec2_lines.append(
-                    f"     SHORT Entry Watch: Fade {_fmt_px(fade_lo)}-{_fmt_px(fade_hi)} (EMA50/VAH/D24H) | Breakdown < {_fmt_px(brk_lvl)} (D24L/VAL close)"
-                )
-                sec2_lines.append(
-                    f"     LONG Entry Watch:  Reclaim 4H close > {_fmt_px(reclaim_lvl)} (EMA50/150) & {_fmt_px(d24_hi)} (D24H)"
-                )
+                sec2_lines.append("")
+                sec2_lines.append(f"▸ {sym} · {_fmt_px(px)} ({chg_pct:+.2f}%) — {setup_driver}")
+                sec2_lines.append(f"  • Short Fade: {_fmt_px(fade_lo)} – {_fmt_px(fade_hi)} (EMA50 / VAH / D24H)")
+                sec2_lines.append(f"  • Short Break: 4H Close < {_fmt_px(brk_lvl)} (D24L / VAL)")
+                sec2_lines.append(f"  • Long Reclaim: 4H Close > {_fmt_px(reclaim_lvl)} (EMA50/150)")
 
         # Section 3: The Plan (Discipline, 4H Close Window & Per-Playbook Capacity / Heat Budgets)
         next_close_utc = _next_4h_close_utc(now)
         next_close_ict = next_close_utc.astimezone(ict_tz())
-        mins_to_close = max(0, int((next_close_utc - now).total_seconds() // 60))
         sec3_lines: list[str] = [
-            "3. The Plan",
-            "   Discipline: Hands-off Chandelier 3*ATR14 trail — never widen initial stops or override automated exits.",
+            DIVIDER,
+            "3. THE PLAN",
+            DIVIDER,
+            "• Active Trails: Hands-off — let Chandelier stops manage exits",
             (
-                f"   Next 4H Bar Close: {next_close_utc.strftime('%H:%M UTC')} / {next_close_ict.strftime('%H:%M ICT')} "
-                f"(in {mins_to_close}m) | Guardrails: <= 15m bar lag, <= 65 bps adverse quote drift"
+                f"• Next Entry Window: {next_close_ict.strftime('%H:%M')} ICT "
+                f"({next_close_utc.strftime('%H:%M')} UTC) 4H close (≤15m lag, ≤65 bps drift)"
             ),
+            "• Risk & Capacity:",
         ]
+
+        advisor_open_list = (
+            self.db.list_open_paper_positions() if hasattr(self.db, "list_open_paper_positions") else []
+        )
+        advisor_realized = (
+            float(self.db.sum_advisor_realized_pnl()) if hasattr(self.db, "sum_advisor_realized_pnl") else 0.0
+        )
 
         pb_snapshots: list[tuple[PlaybookConfig, CoreStateSnapshot, dict[str, Any]]] = []
         if not selected_playbooks:
             sec3_lines.append(
-                f"   - No enabled playbook matched '{playbook_filter}'. Available: {', '.join(p.account_key for p in all_playbooks)}"
+                f"  • No enabled playbook matched '{playbook_filter}'. Available: {', '.join(p.account_key for p in all_playbooks)}"
             )
         else:
             for pb in selected_playbooks:
@@ -271,61 +345,72 @@ class PreNycBriefBuilder:
                 metrics = self._load_metrics_for(pb)
                 pb_snapshots.append((pb, snap, metrics))
 
-                eq = float(metrics.get("equity_usdt", snap.equity_usdt) or pb.initial_equity)
-                mtm_eq = (
-                    float(metrics["mtm_equity_usdt"])
-                    if metrics.get("mtm_equity_usdt") is not None
-                    else eq
-                )
-                net_pct = float(
-                    metrics.get(
-                        "net_return_pct",
-                        ((mtm_eq - pb.initial_equity) / pb.initial_equity) * 100.0
-                        if pb.initial_equity > 0
-                        else 0.0,
-                    )
+                base_eq = float(metrics.get("equity_usdt", snap.equity_usdt) or pb.initial_equity)
+                closed_eq = base_eq + (advisor_realized if pb.shared_advisor_pool else 0.0)
+                closed_ret_pct = (
+                    ((closed_eq - pb.initial_equity) / pb.initial_equity) * 100.0
+                    if pb.initial_equity > 0
+                    else 0.0
                 )
                 dd_pct = float(metrics.get("mtm_dd_pct", 0.0))
-                soak = str(metrics.get("soak_status", "PASS"))
-                open_cnt = len(snap.open_positions)
-                long_heat = (
-                    sum(p.risk_usdt for p in snap.open_positions if p.direction == "LONG") / eq * 100.0
-                    if eq > 0
-                    else 0.0
+                pool_adv_open = advisor_open_list if pb.shared_advisor_pool else []
+                open_cnt = len(snap.open_positions) + len(pool_adv_open)
+                long_risk = sum(p.risk_usdt for p in snap.open_positions if p.direction == "LONG") + sum(
+                    float(p.get("risk_usdt", 0.0) or 0.0)
+                    for p in pool_adv_open
+                    if str(p.get("direction", "")).upper() == "LONG"
                 )
-                short_heat = (
-                    sum(p.risk_usdt for p in snap.open_positions if p.direction == "SHORT") / eq * 100.0
-                    if eq > 0
-                    else 0.0
+                short_risk = sum(p.risk_usdt for p in snap.open_positions if p.direction == "SHORT") + sum(
+                    float(p.get("risk_usdt", 0.0) or 0.0)
+                    for p in pool_adv_open
+                    if str(p.get("direction", "")).upper() == "SHORT"
                 )
+                long_heat = (long_risk / closed_eq * 100.0) if closed_eq > 0 else 0.0
+                short_heat = (short_risk / closed_eq * 100.0) if closed_eq > 0 else 0.0
+                max_used = max(long_heat, short_heat)
+
                 if pb.strategy_module == "cta_h1_profile":
                     active_risk_pct, heat_cap_pct = resolve_h1_risk_and_heat(snap)
-                    slot_cap = f"3 (+1 BTC/ETH burst | {active_risk_pct:.1f}% risk · {snap.h1_tier})"
+                    tier_tag = f"{snap.h1_tier} · {active_risk_pct:.1f}% risk"
+                    slot_note = "+1 BTC/ETH burst"
                 else:
                     heat_cap_pct = float(pb.max_same_dir_heat_pct)
-                    slot_cap = f"3 ({pb.risk_pct:.1f}% risk · {pb.max_leverage}x max)"
-                pool_tag = "Shared Advisor Pool" if pb.shared_advisor_pool else "Pure Automated"
+                    tier_tag = f"{pb.risk_pct:.1f}% risk · {pb.max_leverage}x max"
+                    slot_note = "pure automated"
+
+                sec3_lines.append(f"▸ {pb.label} ({tier_tag})")
+                sec3_lines.append(f"  • Closed Equity: ${closed_eq:,.2f} ({closed_ret_pct:+.2f}%) · DD {dd_pct:.2f}%")
                 sec3_lines.append(
-                    f"   [{pb.label}] ({pb.account_key} | {pool_tag} | {snap.source})"
+                    f"  • Heat: {max_used:.2f}% / {heat_cap_pct:.2f}% cap (L {long_heat:.2f}% · S {short_heat:.2f}%)"
                 )
-                sec3_lines.append(
-                    f"     Equity: ${mtm_eq:,.2f} ({net_pct:+.2f}%) | MTM DD: {dd_pct:.2f}% | Soak: {soak} | CB Locked: {snap.cb_locked}"
-                )
-                sec3_lines.append(
-                    f"     Slots: {open_cnt}/{slot_cap} | Heat: LONG {long_heat:.2f}% / SHORT {short_heat:.2f}% (cap {heat_cap_pct:.2f}%)"
-                )
+                sec3_lines.append(f"  • Slots: {open_cnt}/3 open ({slot_note})")
 
         # Section 4: Current Entry (Grouped by Playbook Label)
-        sec4_lines: list[str] = ["4. Current Entry"]
+        sec4_lines: list[str] = [DIVIDER, "4. CURRENT ENTRY", DIVIDER]
         if not pb_snapshots:
-            sec4_lines.append("   Flat")
+            sec4_lines.append("• Flat")
         else:
-            for pb, snap, _ in pb_snapshots:
+            show_advisor_group = False
+            for pb, snap, metrics in pb_snapshots:
                 max_legs = max(1, len(pb.pyramid_weights))
+                base_eq = float(metrics.get("equity_usdt", snap.equity_usdt) or pb.initial_equity)
+                closed_eq = base_eq + (advisor_realized if pb.shared_advisor_pool else 0.0)
+                core_margin = sum(float(p.margin_allocated_usdt) for p in snap.open_positions)
+                adv_margin = (
+                    sum(float(p.get("margin_allocated_usdt", 0.0) or 0.0) for p in advisor_open_list)
+                    if pb.shared_advisor_pool
+                    else 0.0
+                )
+                if pb.shared_advisor_pool and advisor_open_list:
+                    show_advisor_group = True
+
+                sec4_lines.append(f"▸ [{pb.label}]")
                 if not snap.open_positions:
-                    sec4_lines.append(f"   [{pb.label}]: Flat")
+                    avail = max(0.0, closed_eq - core_margin - adv_margin)
+                    open_slots = len(advisor_open_list) if pb.shared_advisor_pool else 0
+                    sec4_lines.append(f"  • Flat — {open_slots}/3 slots open (${avail:,.2f} available)")
                     continue
-                sec4_lines.append(f"   [{pb.label}] ({len(snap.open_positions)} open):")
+
                 for p in snap.open_positions:
                     mkt_px = (market_snapshots.get(p.symbol) or {}).get("live_price")
                     mark_px = float(mkt_px) if mkt_px is not None else float(p.mark_price or p.entry)
@@ -339,23 +424,70 @@ class PreNycBriefBuilder:
                         gross_u = (mark_px - p.entry) * p.qty if p.direction == "LONG" else (p.entry - mark_px) * p.qty
                         upnl = gross_u - (p.notional * pb.fee_rt) + funding_pnl
 
+                    roe_pct = (
+                        (upnl / p.margin_allocated_usdt) * 100.0
+                        if p.margin_allocated_usdt > 0
+                        else 0.0
+                    )
                     if p.direction == "LONG":
                         locked_gross = (p.trail_stop - p.entry) * p.qty
+                        buf_pct = ((mark_px - p.trail_stop) / mark_px) * 100.0 if mark_px > 0 else 0.0
                     else:
                         locked_gross = (p.entry - p.trail_stop) * p.qty
+                        buf_pct = ((p.trail_stop - mark_px) / mark_px) * 100.0 if mark_px > 0 else 0.0
                     locked_net = locked_gross - (p.notional * pb.fee_rt) + funding_pnl
                     legs_filled = int(getattr(p, "legs_filled", 1) or 1)
+                    base_asset = p.symbol[:-4] if p.symbol.endswith("USDT") else p.symbol
 
+                    sec4_lines.append(f"  {p.symbol} {p.direction} · {int(p.leverage)}x ({legs_filled}/{max_legs} Legs)")
+                    sec4_lines.append(f"  • Avg Entry: {_fmt_px(p.entry)}")
                     sec4_lines.append(
-                        f"   - [{pb.label}] {p.symbol} {p.direction} {int(p.leverage)}x | Legs {legs_filled}/{max_legs} | "
-                        f"Qty {_fmt_qty(p.qty)} | Notional ${p.notional:,.2f} | Margin ${p.margin_allocated_usdt:,.2f}"
+                        f"  • Mark / uPnL: {_fmt_px(mark_px)} · {_fmt_signed_usd(upnl)} ({roe_pct:+.1f}% ROE · Fund {_fmt_signed_usd(funding_pnl)})"
                     )
                     sec4_lines.append(
-                        f"     Avg Entry {_fmt_px(p.entry)} | Mark {_fmt_px(mark_px)} | uPnL {_fmt_signed_usd(upnl)} "
-                        f"(Funding {_fmt_signed_usd(funding_pnl)})"
+                        f"  • Size / Margin: {_fmt_qty(p.qty)} {base_asset} (${p.notional:,.2f}) · ${p.margin_allocated_usdt:,.2f} margin"
                     )
                     sec4_lines.append(
-                        f"     Trail Stop {_fmt_px(p.trail_stop)} | Locked Floor: Gross {_fmt_signed_usd(locked_gross)} / Net {_fmt_signed_usd(locked_net)}"
+                        f"  • Trail Stop: {_fmt_px(p.trail_stop)} ({buf_pct:.2f}% buf · Locked {_fmt_signed_usd(locked_gross)} / {_fmt_signed_usd(locked_net)} net)"
+                    )
+
+            if show_advisor_group:
+                sec4_lines.append("▸ [ADVISOR]")
+                for ap in advisor_open_list:
+                    sym = str(ap["symbol"]).upper()
+                    direction = str(ap["direction"]).upper()
+                    entry = float(ap["entry_price"])
+                    qty = float(ap["qty"])
+                    notional = float(ap["notional_usdt"])
+                    margin = float(ap["margin_allocated_usdt"])
+                    trail = float(ap.get("trail_stop") or ap["initial_stop"])
+                    lev = int(round(float(ap.get("leverage", 5.0) or 5.0)))
+                    legs_filled = int(ap.get("legs_filled", 1) or 1)
+                    fees_paid = float(ap.get("fees_paid_usdt", 0.0) or 0.0)
+                    mkt_px = (market_snapshots.get(sym) or {}).get("live_price")
+                    mark_px = float(mkt_px) if mkt_px is not None else entry
+                    gross_u = (mark_px - entry) * qty if direction == "LONG" else (entry - mark_px) * qty
+                    upnl = gross_u - (fees_paid * 2.0)
+                    roe_pct = (upnl / margin * 100.0) if margin > 0 else 0.0
+                    if direction == "LONG":
+                        locked_gross = (trail - entry) * qty
+                        buf_pct = ((mark_px - trail) / mark_px) * 100.0 if mark_px > 0 else 0.0
+                    else:
+                        locked_gross = (entry - trail) * qty
+                        buf_pct = ((trail - mark_px) / mark_px) * 100.0 if mark_px > 0 else 0.0
+                    locked_net = locked_gross - (fees_paid * 2.0)
+                    base_asset = sym[:-4] if sym.endswith("USDT") else sym
+
+                    sec4_lines.append(f"  {sym} {direction} · {lev}x ({legs_filled}/3 Legs)")
+                    sec4_lines.append(f"  • Avg Entry: {_fmt_px(entry)}")
+                    sec4_lines.append(
+                        f"  • Mark / uPnL: {_fmt_px(mark_px)} · {_fmt_signed_usd(upnl)} ({roe_pct:+.1f}% ROE)"
+                    )
+                    sec4_lines.append(
+                        f"  • Size / Margin: {_fmt_qty(qty)} {base_asset} (${notional:,.2f}) · ${margin:,.2f} margin"
+                    )
+                    sec4_lines.append(
+                        f"  • Trail Stop: {_fmt_px(trail)} ({buf_pct:.2f}% buf · Locked {_fmt_signed_usd(locked_gross)} / {_fmt_signed_usd(locked_net)} net)"
                     )
 
         rendered = "\n\n".join(

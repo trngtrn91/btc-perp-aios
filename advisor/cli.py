@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import subprocess
+import sys
 import threading
 import time
 from collections.abc import Awaitable, Callable
@@ -132,7 +133,9 @@ def cmd_bot(config: AdvisorConfig) -> int:
             core_reader=core_reader,
             market_provider=market_provider,
             llm_client=llm_client,
-            brief_runner=lambda flt=None: brief_builder.build(playbook_filter=flt, persist=False).rendered_text,
+            brief_runner=lambda flt=None, on_demand=False: brief_builder.build(
+                playbook_filter=flt, persist=False, on_demand=on_demand
+            ).rendered_text,
         )
         print("[advisor.bot] Listening for private Drop-Box messages...", flush=True)
         svc.run_forever()
@@ -270,7 +273,9 @@ async def _run_daemon_async(config: AdvisorConfig) -> None:
             core_reader=core_reader,
             market_provider=market_provider,
             llm_client=llm_client,
-            brief_runner=lambda flt=None: brief_builder.build(playbook_filter=flt, persist=False).rendered_text,
+            brief_runner=lambda flt=None, on_demand=False: brief_builder.build(
+                playbook_filter=flt, persist=False, on_demand=on_demand
+            ).rendered_text,
         )
         monitor = AdvisorPositionMonitor(db=db)
         watcher = OpenBookWatcher(
@@ -386,7 +391,19 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _ensure_utf8_stdio() -> None:
+    """Reconfigure stdout/stderr to UTF-8 on Windows so emojis and box-drawing chars print cleanly."""
+    for stream in (sys.stdout, sys.stderr):
+        reconf = getattr(stream, "reconfigure", None)
+        if callable(reconf):
+            try:
+                reconf(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
 def main(argv: list[str] | None = None) -> int:
+    _ensure_utf8_stdio()
     parser = build_parser()
     args = parser.parse_args(argv)
     config = load_config()
