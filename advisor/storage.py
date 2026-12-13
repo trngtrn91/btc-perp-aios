@@ -524,7 +524,9 @@ class AdvisorDB:
     def _validate_event_payload(cls, value: Any, path: str = "payload") -> None:
         if isinstance(value, Mapping):
             for key, child in value.items():
-                normalized = str(key).strip().lower().replace("-", "_")
+                if not isinstance(key, str):
+                    raise ValueError(f"Event payload object keys must be strings: {path}")
+                normalized = key.strip().lower().replace("-", "_")
                 if normalized in cls._EVENT_SECRET_KEYS:
                     raise ValueError(f"Secret-bearing field is not allowed in event payload: {path}.{key}")
                 cls._validate_event_payload(child, f"{path}.{key}")
