@@ -1167,10 +1167,12 @@ class TestAdvisorEventLedger(unittest.TestCase):
                     expires_at_utc=now + timedelta(hours=24),
                 )
                 self.assertTrue(inserted)
+                signal_events = db.list_aggregate_events("signal", str(signal_id))
                 self.assertEqual(
-                    [event["event_type"] for event in db.list_aggregate_events("signal", str(signal_id))],
+                    [event["event_type"] for event in signal_events],
                     ["advisor.signal.recorded.v1", "advisor.signal.graded.v1"],
                 )
+                self.assertTrue(all("test-chat" not in event["idempotency_key"] for event in signal_events))
 
                 _, duplicate = db.record_signal(
                     source_type="CLI",
