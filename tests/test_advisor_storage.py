@@ -1245,5 +1245,181 @@ class TestAdvisorEventLedger(unittest.TestCase):
                 db.close()
 
 
+    def test_paper_position_lifecycle_emits_open_update_and_close_events(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = AdvisorDB(Path(tmp) / "advisor.sqlite")
+            now = datetime(2026, 12, 13, 12, 0, tzinfo=timezone.utc)
+            try:
+                signal_id, _ = db.record_signal(
+                    source_type="CLI",
+                    source_chat_id="paper-chat",
+                    source_message_id="paper-signal",
+                    raw_text="BTC long",
+                    parsed_signal=ParsedSignal(is_trade_signal=True, symbol="BTCUSDT", direction="LONG"),
+                    grade="PASS",
+                    reject_reasons=[],
+                    market_snapshot={},
+                    created_at_utc=now,
+                    expires_at_utc=now + timedelta(days=1),
+                )
+                card = ManualExecutionCard(
+                    card_id="event-card-1",
+                    symbol="BTCUSDT",
+                    tier="CORE",
+                    direction="LONG",
+                    entry_low=60000.0,
+                    entry_high=61000.0,
+                    entry_ref=60500.0,
+                    initial_stop=58000.0,
+                    sl_distance_pct=4.13,
+                    atr14_pct=1.2,
+                    suggested_leverage=10.0,
+                    est_liq_price=54000.0,
+                    equity_snapshot_usdt=10000.0,
+                    risk_pct_applied=1.0,
+                    macro_size_mult=1.0,
+                    funding_size_mult=1.0,
+                    risk_usdt=100.0,
+                    full_notional_usdt=2000.0,
+                    full_qty=2000.0 / 60500.0,
+                    leg1_notional_usdt=1000.0,
+                    leg1_qty=1000.0 / 60500.0,
+                    leg1_margin_usdt=100.0,
+                    pyramid_legs=(
+                        PyramidLeg(leg_num=1, allocation_pct=50, price=60500.0, qty=1000.0 / 60500.0, notional_usdt=1000.0, margin_usdt=100.0),
+                        PyramidLeg(leg_num=2, allocation_pct=30, price=62500.0, qty=600.0 / 62500.0, notional_usdt=600.0, margin_usdt=60.0),
+                        PyramidLeg(leg_num=3, allocation_pct=20, price=64500.0, qty=400.0 / 64500.0, notional_usdt=400.0, margin_usdt=40.0),
+                    ),
+                    warnings=(),
+                    gate_summary="test fixture",
+                    source_label="test",
+                    signal_tp_ref=65000.0,
+                    created_at_utc=now,
+                    expires_at_utc=now + timedelta(days=1),
+                )
+                db.record_manual_card(card, signal_id, "card text")
+                position = db.approve_card_to_paper(
+                    card.card_id,
+                    fill_price=60500.0,
+                    opened_at_utc=now + timedelta(minutes=1),
+                )
+                position_id = position["position_id"]
+                self.assertEqual(
+                    db.list_aggregate_events("paper_position", position_id)[0]["event_type"],
+                    "advisor.paper_position.opened.v1",
+                )
+
+                db.add_pyramid_leg(position_id, fill_price=62500.0, expected_leg=2)
+                db.update_paper_position_trail(
+                    position_id,
+                    extreme_price=64000.0,
+                    trail_stop=62000.0,
+                    last_trail_bar_ms=1797163200000,
+                )
+                db.apply_paper_position_funding(
+                    position_id,
+                    funding_delta_usdt=-1.25,
+                    last_funding_ms=1797163200000,
+                    expected_last_funding_ms=None,
+                )
+                db.close_paper_position(
+                    position_id,
+                    exit_price=63000.0,
+                    status="CLOSED_MANUAL",
+                    closed_at_utc=now + timedelta(hours=1),
+                )
+                events = db.list_aggregate_events("paper_position", position_id)
+                self.assertEqual(
+                    [event["event_type"] for event in events],
+                    [
+                        "advisor.paper_position.opened.v1",
+                        "advisor.paper_position.updated.v1",
+                        "advisor.paper_position.updated.v1",
+                        "advisor.paper_position.updated.v1",
+                        "advisor.paper_position.closed.v1",
+                    ],
+                )
+                self.assertEqual(events[1]["payload"]["change"], "PYRAMID_LEG_FILLED")
+                self.assertEqual(events[2]["payload"]["change"], "TRAIL_UPDATED")
+                self.assertEqual(events[3]["payload"]["change"], "FUNDING_APPLIED")
+                self.assertEqual(events[4]["payload"]["status"], "CLOSED_MANUAL")
+            finally:
+                db.close()
+
+    def test_paper_position_event_failure_rolls_back_domain_mutation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = AdvisorDB(Path(tmp) / "advisor.sqlite")
+            now = datetime(2026, 12, 13, 12, 0, tzinfo=timezone.utc)
+            try:
+                signal_id, _ = db.record_signal(
+                    source_type="CLI",
+                    source_chat_id="rollback-chat",
+                    source_message_id="rollback-signal",
+                    raw_text="BTC long",
+                    parsed_signal=ParsedSignal(is_trade_signal=True, symbol="BTCUSDT", direction="LONG"),
+                    grade="PASS",
+                    reject_reasons=[],
+                    market_snapshot={},
+                    created_at_utc=now,
+                    expires_at_utc=now + timedelta(days=1),
+                )
+                card = ManualExecutionCard(
+                    card_id="rollback-card",
+                    symbol="BTCUSDT",
+                    tier="CORE",
+                    direction="LONG",
+                    entry_low=60000.0,
+                    entry_high=61000.0,
+                    entry_ref=60500.0,
+                    initial_stop=58000.0,
+                    sl_distance_pct=4.13,
+                    atr14_pct=1.2,
+                    suggested_leverage=10.0,
+                    est_liq_price=54000.0,
+                    equity_snapshot_usdt=10000.0,
+                    risk_pct_applied=1.0,
+                    macro_size_mult=1.0,
+                    funding_size_mult=1.0,
+                    risk_usdt=100.0,
+                    full_notional_usdt=2000.0,
+                    full_qty=2000.0 / 60500.0,
+                    leg1_notional_usdt=1000.0,
+                    leg1_qty=1000.0 / 60500.0,
+                    leg1_margin_usdt=100.0,
+                    pyramid_legs=(
+                        PyramidLeg(leg_num=1, allocation_pct=50, price=60500.0, qty=1000.0 / 60500.0, notional_usdt=1000.0, margin_usdt=100.0),
+                    ),
+                    warnings=(),
+                    gate_summary="test fixture",
+                    source_label="test",
+                    signal_tp_ref=65000.0,
+                    created_at_utc=now,
+                    expires_at_utc=now + timedelta(days=1),
+                )
+                db.record_manual_card(card, signal_id, "card text")
+                original_append = db._append_event_on_connection
+
+                def fail_event(_event: AdvisorEvent) -> dict:
+                    raise RuntimeError("simulated ledger write failure")
+
+                db._append_event_on_connection = fail_event
+                with self.assertRaisesRegex(RuntimeError, "simulated ledger write failure"):
+                    db.approve_card_to_paper(
+                        card.card_id,
+                        fill_price=60500.0,
+                        opened_at_utc=now + timedelta(minutes=1),
+                    )
+                db._append_event_on_connection = original_append
+                self.assertEqual(db.list_open_paper_positions(), [])
+                self.assertEqual(
+                    db.conn.execute(
+                        "SELECT COUNT(*) FROM advisor_events WHERE aggregate_type='paper_position'"
+                    ).fetchone()[0],
+                    0,
+                )
+            finally:
+                db.close()
+
+
 if __name__ == "__main__":
     unittest.main()
