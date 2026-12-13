@@ -986,7 +986,6 @@ class AdvisorDB:
                     payload={
                         "intel_id": intel_id,
                         "source_type": source_type,
-                        "source_url": source_url,
                         "canonical_url_hash": url_hash,
                         "ticker": ticker,
                         "bias": bias,
