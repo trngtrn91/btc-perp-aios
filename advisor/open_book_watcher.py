@@ -356,6 +356,15 @@ class OpenBookWatcher:
         self.counterfactual_evaluator = counterfactual_evaluator
         self._supports_account_key = "account_key" in inspect.signature(core_reader.load_open_book_state).parameters
 
+    @staticmethod
+    def _build_advisor_pos_markup(position_id: str, legs_filled: int) -> dict[str, Any]:
+        row: list[dict[str, str]] = []
+        if int(legs_filled) < 3:
+            nxt = int(legs_filled) + 1
+            row.append({"text": f"➕ Leg {nxt}", "callback_data": f"leg:{position_id}:{nxt}"})
+        row.append({"text": "🔴 Close @ Mark", "callback_data": f"cls:{position_id}"})
+        return {"inline_keyboard": [row]}
+
     def _active_playbooks(self) -> tuple[PlaybookConfig, ...]:
         if self._explicit_playbooks is not None:
             return self._explicit_playbooks
@@ -531,9 +540,24 @@ class OpenBookWatcher:
         is_primary: bool = True,
         legacy_core_key: str | None = None,
         now_utc: datetime,
+        reply_markup: dict[str, Any] | None = None,
     ) -> None:
         if self.bot_client is not None and self.allowed_user_id:
-            self.bot_client.send_message(self.allowed_user_id, event.message_text)
+            sent = False
+            if reply_markup is not None:
+                try:
+                    sig = inspect.signature(self.bot_client.send_message)
+                    if "reply_markup" in sig.parameters or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                    ):
+                        self.bot_client.send_message(
+                            self.allowed_user_id, event.message_text, reply_markup=reply_markup
+                        )
+                        sent = True
+                except (TypeError, ValueError):
+                    pass
+            if not sent:
+                self.bot_client.send_message(self.allowed_user_id, event.message_text)
         self._commit_event(
             event,
             payload=payload,
@@ -1030,7 +1054,14 @@ class OpenBookWatcher:
                     ),
                     account_key="advisor",
                 )
-                self._deliver_and_commit(ev, payload=cur_pos, closed_id=None, is_primary=False, now_utc=now)
+                self._deliver_and_commit(
+                    ev,
+                    payload=cur_pos,
+                    closed_id=None,
+                    is_primary=False,
+                    now_utc=now,
+                    reply_markup=self._build_advisor_pos_markup(pid, int(cur_pos.get("legs_filled", 1))),
+                )
                 emitted.append(ev)
             elif int(cur_pos.get("legs_filled", 1)) > int(old_pos.get("legs_filled", 1)):
                 ev = OpenBookEvent(
@@ -1044,7 +1075,14 @@ class OpenBookWatcher:
                     ),
                     account_key="advisor",
                 )
-                self._deliver_and_commit(ev, payload=cur_pos, closed_id=None, is_primary=False, now_utc=now)
+                self._deliver_and_commit(
+                    ev,
+                    payload=cur_pos,
+                    closed_id=None,
+                    is_primary=False,
+                    now_utc=now,
+                    reply_markup=self._build_advisor_pos_markup(pid, int(cur_pos.get("legs_filled", 1))),
+                )
                 emitted.append(ev)
 
         return emitted

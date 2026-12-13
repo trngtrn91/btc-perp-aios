@@ -17,6 +17,7 @@ from advisor.ingestors.signal_extractor import (
     extract_trade_signal,
     passes_signal_prefilter,
 )
+from advisor.ingestors.telegram_bot import build_approve_keyboard, send_with_optional_markup
 from advisor.llm_client import LLMClient
 from advisor.market_context import MarketContextProvider
 from advisor.models import ParsedSignal
@@ -199,7 +200,13 @@ class TelethonSignalProcessor:
             rendered = format_manual_card(evaluation.card)
             card_id = self.db.record_manual_card(evaluation.card, sig_id, rendered)
             if self.bot_notifier is not None and self.config.allowed_user_id:
-                dm_msg_id = self.bot_notifier.dispatch_dm(self.config.allowed_user_id, rendered)
+                dm_msg_id = send_with_optional_markup(
+                    self.bot_notifier,
+                    "dispatch_dm",
+                    self.config.allowed_user_id,
+                    rendered,
+                    reply_markup=build_approve_keyboard(card_id),
+                )
                 self.db.mark_card_delivered(card_id, dm_msg_id, now)
             return {"status": "PROCESSED", "grade": "PASS", "card_id": card_id}
 

@@ -592,6 +592,14 @@ class AdvisorDB:
                 (telegram_message_id, to_iso_utc(delivered_at_utc), card_id),
             )
 
+    def get_manual_card(self, card_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT * FROM advisor_manual_cards WHERE card_id = ? LIMIT 1",
+                (str(card_id),),
+            ).fetchone()
+            return dict(row) if row is not None else None
+
     def record_intel_item(
         self,
         *,
@@ -1345,6 +1353,20 @@ class AdvisorDB:
                 f"{self._PAPER_POSITION_SELECT} WHERE p.status = 'OPEN' ORDER BY p.opened_at_utc DESC"
             ).fetchall()
             return [self._row_to_paper_position(row) for row in rows]
+
+    def get_paper_position(self, position_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._select_paper_position_by_id(str(position_id))
+            return self._row_to_paper_position(row) if row is not None else None
+
+    def get_open_paper_position_by_symbol(self, symbol: str) -> dict[str, Any] | None:
+        clean_sym = str(symbol or "").upper().strip()
+        with self._lock:
+            row = self.conn.execute(
+                f"{self._PAPER_POSITION_SELECT} WHERE p.symbol = ? AND p.status = 'OPEN' LIMIT 1",
+                (clean_sym,),
+            ).fetchone()
+            return self._row_to_paper_position(row) if row is not None else None
 
     def list_closed_paper_positions(self, limit: int = 20) -> list[dict[str, Any]]:
         with self._lock:

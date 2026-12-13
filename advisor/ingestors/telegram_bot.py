@@ -14,6 +14,7 @@ from typing import Any, Callable, Protocol
 
 from engine.strategy.profiles import ACTIVE_PAPER_PROFILE
 
+from advisor.analytics import format_stats_card
 from advisor.card_formatter import format_manual_card, format_reject_summary
 from advisor.config import AdvisorConfig, SIGNAL_TTL_HOURS
 from advisor.grader import grade_signal, normalize_symbol
@@ -36,8 +37,8 @@ from advisor.ingestors.signal_extractor import (
 from advisor.llm_client import LLMClient, LLMQuotaExceededError
 from advisor.market_context import MarketContextProvider
 from advisor.models import IntelItem, ManualExecutionCard, ParsedSignal, SymbolMarketSnapshot
-from advisor.open_book_watcher import format_open_book_opened
-from advisor.storage import AdvisorDB, PENDING_GRADE_TTL_MINUTES, ReadOnlyCoreReader
+from advisor.open_book_watcher import DIVIDER, format_open_book_opened
+from advisor.storage import ADVISOR_SIDE_FRICTION, AdvisorDB, PENDING_GRADE_TTL_MINUTES, ReadOnlyCoreReader
 
 
 _SAFE_USER_MESSAGE_PREFIXES = (
@@ -135,6 +136,39 @@ class BotNotifier(Protocol):
     def send_message(self, chat_id: str, text: str) -> str | None: ...
 
 
+def build_approve_keyboard(card_id: str) -> dict[str, Any]:
+    return {"inline_keyboard": [[{"text": "✅ Approve", "callback_data": f"appr:{card_id}"}]]}
+
+
+def build_position_keyboard(position_id: str, legs_filled: int) -> dict[str, Any]:
+    row: list[dict[str, str]] = []
+    if int(legs_filled) < 3:
+        next_leg = int(legs_filled) + 1
+        row.append({"text": f"➕ Leg {next_leg}", "callback_data": f"leg:{position_id}:{next_leg}"})
+    row.append({"text": "🔴 Close @ Mark", "callback_data": f"cls:{position_id}"})
+    return {"inline_keyboard": [row]}
+
+
+def send_with_optional_markup(
+    sender: Any,
+    method_name: str,
+    chat_id: str,
+    text: str,
+    reply_markup: dict[str, Any] | None = None,
+) -> str | None:
+    fn = getattr(sender, method_name)
+    if reply_markup is not None:
+        try:
+            sig = inspect.signature(fn)
+            if "reply_markup" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            ):
+                return fn(chat_id, text, reply_markup=reply_markup)
+        except (TypeError, ValueError):
+            pass
+    return fn(chat_id, text)
+
+
 def split_telegram_text(text: str, max_len: int = 3900) -> list[str]:
     if max_len < 1:
         raise ValueError("max_len must be >= 1")
@@ -209,7 +243,10 @@ class TelegramBotClient:
         raise RuntimeError(f"Telegram Bot API {method} failed")
 
     def get_updates(self, *, offset: int | None = None, timeout_sec: int = 30) -> list[dict[str, Any]]:
-        payload: dict[str, Any] = {"timeout": timeout_sec, "allowed_updates": ["message"]}
+        payload: dict[str, Any] = {
+            "timeout": timeout_sec,
+            "allowed_updates": ["message", "callback_query"],
+        }
         if offset is not None:
             payload["offset"] = offset
         res = self._api_call("getUpdates", payload, timeout=timeout_sec + 10)
@@ -263,29 +300,80 @@ class TelegramBotClient:
             raise ValueError("Telegram file is not a valid supported image")
         return raw, mime
 
-    def send_message(self, chat_id: str, text: str) -> str | None:
+    def send_message(
+        self,
+        chat_id: str,
+        text: str,
+        *,
+        reply_markup: dict[str, Any] | None = None,
+    ) -> str | None:
         if is_silenced_diagnostic_message(text):
             first_line = str(text or "").splitlines()[0][:120] if text else ""
             print(f"[advisor.bot] silenced diagnostic DM: {first_line}", flush=True)
             return None
         last_msg_id: str | None = None
+        chunks = split_telegram_text(text)
         with self._send_lock:
-            for chunk in split_telegram_text(text):
+            for idx, chunk in enumerate(chunks):
                 elapsed = time.monotonic() - self._last_send_ts
                 if elapsed < self.min_send_interval_sec:
                     time.sleep(self.min_send_interval_sec - elapsed)
-                res = self._api_call(
-                    "sendMessage",
-                    {"chat_id": str(chat_id), "text": chunk, "disable_web_page_preview": True},
-                    timeout=15,
-                )
+                payload: dict[str, Any] = {
+                    "chat_id": str(chat_id),
+                    "text": chunk,
+                    "disable_web_page_preview": True,
+                }
+                if reply_markup is not None and idx == len(chunks) - 1:
+                    payload["reply_markup"] = reply_markup
+                res = self._api_call("sendMessage", payload, timeout=15)
                 self._last_send_ts = time.monotonic()
                 if isinstance(res, dict) and res.get("message_id") is not None:
                     last_msg_id = str(res["message_id"])
         return last_msg_id
 
-    def dispatch_dm(self, chat_id: str, text: str) -> str | None:
-        return self.send_message(chat_id, text)
+    def dispatch_dm(
+        self,
+        chat_id: str,
+        text: str,
+        *,
+        reply_markup: dict[str, Any] | None = None,
+    ) -> str | None:
+        return self.send_message(chat_id, text, reply_markup=reply_markup)
+
+    def answer_callback_query(
+        self,
+        callback_query_id: str,
+        *,
+        text: str | None = None,
+        show_alert: bool = False,
+    ) -> None:
+        payload: dict[str, Any] = {
+            "callback_query_id": str(callback_query_id),
+            "show_alert": bool(show_alert),
+        }
+        if text:
+            payload["text"] = str(text)[:200]
+        try:
+            self._api_call("answerCallbackQuery", payload, timeout=10)
+        except Exception as exc:
+            print(f"[advisor.bot] answerCallbackQuery error: {exc}", flush=True)
+
+    def edit_message_reply_markup(
+        self,
+        chat_id: str,
+        message_id: str | int,
+        *,
+        reply_markup: dict[str, Any] | None = None,
+    ) -> None:
+        payload: dict[str, Any] = {
+            "chat_id": str(chat_id),
+            "message_id": int(message_id) if str(message_id).isdigit() else message_id,
+            "reply_markup": reply_markup if reply_markup is not None else {"inline_keyboard": []},
+        }
+        try:
+            self._api_call("editMessageReplyMarkup", payload, timeout=10)
+        except Exception as exc:
+            print(f"[advisor.bot] editMessageReplyMarkup error: {exc}", flush=True)
 
 
 class DropBoxBotService:
@@ -323,6 +411,61 @@ class DropBoxBotService:
         from_id = str((msg.get("from") or {}).get("id", "")).strip()
         chat_id = str((msg.get("chat") or {}).get("id", "")).strip()
         return from_id == allowed and chat_id == allowed
+
+    def _compute_advisor_free_margin(self, now: datetime) -> float:
+        core_snap = self._load_primary_core_snapshot(now)
+        core_used_margin = sum(float(p.margin_allocated_usdt) for p in core_snap.open_positions)
+        adv_used_margin = sum(
+            float(p.get("margin_allocated_usdt", 0.0) or 0.0)
+            for p in self.db.list_open_paper_positions()
+        )
+        return max(
+            0.0,
+            float(core_snap.equity_usdt)
+            + float(self.db.sum_advisor_realized_pnl())
+            - core_used_margin
+            - adv_used_margin,
+        )
+
+    def _resolve_fail_closed_mark(self, symbol: str) -> float | None:
+        if not hasattr(self.market_provider, "get_live_mark_price"):
+            return None
+        raw = self.market_provider.get_live_mark_price(symbol)
+        if raw is None or isinstance(raw, bool):
+            return None
+        try:
+            val = float(raw)
+        except (TypeError, ValueError):
+            return None
+        return val if math.isfinite(val) and val > 0.0 else None
+
+    def _notify_advisor_opened_position(
+        self,
+        *,
+        position: dict[str, Any],
+        chat_id: str,
+        now: datetime,
+    ) -> None:
+        try:
+            free_margin = self._compute_advisor_free_margin(now)
+            kb = build_position_keyboard(
+                str(position["position_id"]),
+                int(position.get("legs_filled", 1) or 1),
+            )
+            send_with_optional_markup(
+                self.bot_client,
+                "send_message",
+                chat_id,
+                format_open_book_opened(
+                    "ADVISOR",
+                    position,
+                    available_margin_usdt=free_margin,
+                ),
+                reply_markup=kb,
+            )
+            self.db.record_notified_advisor_open(position, now_utc=now)
+        except Exception as exc:
+            print(f"[advisor.bot] open-book notify error (watcher will retry): {exc}", flush=True)
 
     def _auto_book_and_notify(
         self,
@@ -364,31 +507,7 @@ class DropBoxBotService:
             )
             return
 
-        try:
-            core_snap = self._load_primary_core_snapshot(now)
-            core_used_margin = sum(float(p.margin_allocated_usdt) for p in core_snap.open_positions)
-            adv_used_margin = sum(
-                float(p.get("margin_allocated_usdt", 0.0) or 0.0)
-                for p in self.db.list_open_paper_positions()
-            )
-            free_margin = max(
-                0.0,
-                float(core_snap.equity_usdt)
-                + float(self.db.sum_advisor_realized_pnl())
-                - core_used_margin
-                - adv_used_margin,
-            )
-            self.bot_client.send_message(
-                chat_id,
-                format_open_book_opened(
-                    "ADVISOR",
-                    position,
-                    available_margin_usdt=free_margin,
-                ),
-            )
-            self.db.record_notified_advisor_open(position, now_utc=now)
-        except Exception as exc:
-            print(f"[advisor.bot] open-book notify error (watcher will retry): {exc}", flush=True)
+        self._notify_advisor_opened_position(position=position, chat_id=chat_id, now=now)
 
     def _dispatch_graded_outcome(
         self,
@@ -675,11 +794,213 @@ class DropBoxBotService:
                 return prompt, None, live_px, None
         return format_reject_summary(evaluation), None, live_px, None
 
+    def _answer_cb(
+        self, cb_id: str, text: str | None = None, *, show_alert: bool = False
+    ) -> None:
+        fn = getattr(self.bot_client, "answer_callback_query", None)
+        if callable(fn):
+            fn(cb_id, text=text, show_alert=show_alert)
+
+    def _clear_or_update_cb_markup(
+        self,
+        chat_id: str,
+        message_id: Any,
+        reply_markup: dict[str, Any] | None = None,
+    ) -> None:
+        if message_id is None:
+            return
+        fn = getattr(self.bot_client, "edit_message_reply_markup", None)
+        if callable(fn):
+            fn(
+                chat_id,
+                message_id,
+                reply_markup=reply_markup if reply_markup is not None else {"inline_keyboard": []},
+            )
+
+    def _handle_callback_query(self, cb: dict[str, Any], now: datetime) -> None:
+        cb_id = str(cb.get("id") or "").strip()
+        if not cb_id:
+            return
+        allowed = self.config.allowed_user_id.strip()
+        from_id = str((cb.get("from") or {}).get("id", "")).strip()
+        msg = cb.get("message") or {}
+        chat_id = str((msg.get("chat") or {}).get("id", "")).strip()
+        message_id = msg.get("message_id")
+        if not allowed or from_id != allowed or chat_id != allowed:
+            self._answer_cb(cb_id, "Unauthorized", show_alert=True)
+            return
+
+        data = str(cb.get("data") or "").strip()
+        parts = data.split(":")
+        action = parts[0] if parts else ""
+
+        if action == "appr" and len(parts) == 2:
+            card_id = parts[1].strip()
+            card_row = self.db.get_manual_card(card_id)
+            if card_row is None:
+                self._clear_or_update_cb_markup(chat_id, message_id)
+                self._answer_cb(cb_id, "Card not found", show_alert=True)
+                return
+            sym = str(card_row["symbol"]).upper()
+            mark = self._resolve_fail_closed_mark(sym)
+            if mark is None:
+                self._answer_cb(cb_id, f"Live mark price unavailable for {sym}", show_alert=True)
+                return
+            try:
+                position = self.db.approve_card_to_paper(
+                    card_id, fill_price=mark, opened_at_utc=now
+                )
+            except (ValueError, KeyError) as exc:
+                self._clear_or_update_cb_markup(chat_id, message_id)
+                self._answer_cb(cb_id, str(exc)[:180], show_alert=True)
+                return
+            self._clear_or_update_cb_markup(chat_id, message_id)
+            self._notify_advisor_opened_position(position=position, chat_id=chat_id, now=now)
+            self._answer_cb(cb_id, f"Opened {sym} @ ${mark:,.2f}")
+            return
+
+        if action == "leg" and len(parts) == 3:
+            pid = parts[1].strip()
+            try:
+                expected_leg = int(parts[2])
+            except ValueError:
+                self._answer_cb(cb_id, "Invalid leg target", show_alert=True)
+                return
+            pos = self.db.get_paper_position(pid)
+            if pos is None or pos.get("status") != "OPEN":
+                self._clear_or_update_cb_markup(chat_id, message_id)
+                self._answer_cb(cb_id, "Position already closed", show_alert=True)
+                return
+            sym = str(pos["symbol"]).upper()
+            mark = self._resolve_fail_closed_mark(sym)
+            if mark is None:
+                self._answer_cb(cb_id, f"Live mark price unavailable for {sym}", show_alert=True)
+                return
+            try:
+                updated = self.db.add_pyramid_leg(
+                    pid, fill_price=mark, expected_leg=expected_leg
+                )
+            except (ValueError, KeyError) as exc:
+                latest = self.db.get_paper_position(pid)
+                if latest and latest.get("status") == "OPEN":
+                    self._clear_or_update_cb_markup(
+                        chat_id, message_id, build_position_keyboard(pid, int(latest["legs_filled"]))
+                    )
+                else:
+                    self._clear_or_update_cb_markup(chat_id, message_id)
+                self._answer_cb(cb_id, str(exc)[:180], show_alert=True)
+                return
+            self._clear_or_update_cb_markup(
+                chat_id, message_id, build_position_keyboard(pid, int(updated["legs_filled"]))
+            )
+            self._answer_cb(cb_id, f"Leg {updated['legs_filled']}/3 filled @ ${mark:,.2f}")
+            return
+
+        if action == "cls" and len(parts) == 2:
+            pid = parts[1].strip()
+            pos = self.db.get_paper_position(pid)
+            if pos is None or pos.get("status") != "OPEN":
+                self._clear_or_update_cb_markup(chat_id, message_id)
+                self._answer_cb(cb_id, "Position already closed", show_alert=True)
+                return
+            sym = str(pos["symbol"]).upper()
+            mark = self._resolve_fail_closed_mark(sym)
+            if mark is None:
+                self._answer_cb(cb_id, f"Live mark price unavailable for {sym}", show_alert=True)
+                return
+            try:
+                closed = self.db.close_paper_position(
+                    pid,
+                    exit_price=mark,
+                    status="CLOSED_MANUAL",
+                    exit_reason="MANUAL_TG",
+                    closed_at_utc=now,
+                )
+            except (ValueError, KeyError) as exc:
+                self._clear_or_update_cb_markup(chat_id, message_id)
+                self._answer_cb(cb_id, str(exc)[:180], show_alert=True)
+                return
+            self._clear_or_update_cb_markup(chat_id, message_id)
+            pnl = float(closed.get("realized_pnl_usdt") or 0.0)
+            sign = "+" if pnl >= 0 else "-"
+            self._answer_cb(cb_id, f"Closed {sym} @ ${mark:,.2f} ({sign}${abs(pnl):,.2f})")
+            return
+
+        self._answer_cb(cb_id, "Unsupported action", show_alert=True)
+
+    def _send_positions_cockpit(self, chat_id: str, now: datetime) -> None:
+        core_snap = self._load_primary_core_snapshot(now)
+        adv_open = self.db.list_open_paper_positions()
+        free_margin = self._compute_advisor_free_margin(now)
+        header = [
+            "📘 OPEN POSITIONS · LIVE DESK",
+            f"Shared Pool Free Margin: ${free_margin:,.2f}",
+            "",
+            DIVIDER,
+            f"CORE ({core_snap.strategy_version})",
+            DIVIDER,
+        ]
+        if not core_snap.open_positions:
+            header.append("• Flat (0 open Core positions)")
+        else:
+            for cp in core_snap.open_positions:
+                upnl_s = (
+                    f"{'+' if cp.unrealized_pnl_usdt >= 0 else '-'}${abs(cp.unrealized_pnl_usdt):,.2f}"
+                    if cp.unrealized_pnl_usdt is not None
+                    else "n/a"
+                )
+                header.append(
+                    f"• {cp.symbol} {cp.direction} · {int(round(cp.leverage))}x ({cp.legs_filled}/3) · "
+                    f"Entry ${cp.entry:,.2f} · Trail ${cp.trail_stop:,.2f} · uPnL {upnl_s}"
+                )
+        if not adv_open:
+            header.extend(["", DIVIDER, "ADVISOR SIDECAR", DIVIDER, "• Flat (0 open Advisor positions)"])
+            self.bot_client.send_message(chat_id, "\n".join(header))
+            return
+
+        self.bot_client.send_message(chat_id, "\n".join(header))
+        for pos in adv_open:
+            sym = str(pos["symbol"]).upper()
+            mark = self._resolve_fail_closed_mark(sym)
+            entry = float(pos["entry_price"])
+            qty = float(pos["qty"])
+            fees = float(pos["fees_paid_usdt"])
+            funding = float(pos.get("funding_paid_usdt", 0.0) or 0.0)
+            stop = float(pos["trail_stop"])
+            if mark is not None:
+                gross = (mark - entry) * qty if pos["direction"] == "LONG" else (entry - mark) * qty
+                upnl = gross - fees - (mark * qty * ADVISOR_SIDE_FRICTION) - funding
+                upnl_s = f"{'+' if upnl >= 0 else '-'}${abs(upnl):,.2f}"
+                mark_s = f"${mark:,.2f}"
+            else:
+                upnl_s = "n/a"
+                mark_s = "unavailable"
+            card_lines = [
+                f"🟢 [ADVISOR] {sym} · {pos['direction']} · {int(round(float(pos['leverage'])))}x (Leg {pos['legs_filled']}/3)",
+                DIVIDER,
+                f"• Entry: ${entry:,.2f} · Mark: {mark_s}",
+                f"• Stop / Trail: ${stop:,.2f} · uPnL: {upnl_s}",
+                f"• Size: ${float(pos['notional_usdt']):,.2f} · Margin: ${float(pos['margin_allocated_usdt']):,.2f}",
+            ]
+            kb = build_position_keyboard(str(pos["position_id"]), int(pos["legs_filled"]))
+            send_with_optional_markup(
+                self.bot_client,
+                "send_message",
+                chat_id,
+                "\n".join(card_lines),
+                reply_markup=kb,
+            )
+
     def handle_update(self, update: dict[str, Any], *, now_utc: datetime | None = None) -> None:
         now = (now_utc or datetime.now(tz=timezone.utc)).astimezone(timezone.utc)
         update_id = update.get("update_id")
         if update_id is not None:
             self.db.set_kv("bot_last_update_id", int(update_id), now)
+
+        cb = update.get("callback_query")
+        if isinstance(cb, dict):
+            self._handle_callback_query(cb, now)
+            return
 
         msg = update.get("message") or {}
         if not msg or not self._is_authorized(msg):
@@ -699,7 +1020,10 @@ class DropBoxBotService:
                 "Advisor Drop-Box (Read-Only Core + Multi-Playbook)\n"
                 "- Send any X/Twitter or YouTube URL to distill into active intel\n"
                 "- /grade <signal text> -> grade setup against Core H1 ($10k) Shared Pool\n"
-                "- /status -> RO primary core desk & advisor stats\n"
+                "- /positions (or /book) -> open Core & Advisor positions with inline controls\n"
+                "- /addleg <SYMBOL> | /close <SYMBOL> -> manage open Advisor position @ live mark\n"
+                "- /stats -> Advisor PnL, top Telegram sources & gate counterfactuals\n"
+                "- /status -> RO primary core desk & macro calendar status\n"
                 "- /brief or report [h1|500|s2] -> multi-playbook session brief",
             )
             return
@@ -730,6 +1054,79 @@ class DropBoxBotService:
             return
 
         lower_text = text.lower()
+        if lower_text in ("/positions", "/book") or lower_text.startswith(("/positions ", "/book ")):
+            self._send_positions_cockpit(chat_id, now)
+            return
+
+        if lower_text == "/stats" or lower_text.startswith("/stats "):
+            self.bot_client.send_message(chat_id, format_stats_card(self.db))
+            return
+
+        if lower_text.startswith("/close"):
+            raw_sym = text[len("/close") :].strip()
+            sym = normalize_symbol(raw_sym)
+            if not sym:
+                self.bot_client.send_message(chat_id, "Usage: /close <SYMBOL>")
+                return
+            pos = self.db.get_open_paper_position_by_symbol(sym)
+            if pos is None:
+                self.bot_client.send_message(chat_id, f"No open Advisor paper position for {sym}.")
+                return
+            mark = self._resolve_fail_closed_mark(sym)
+            if mark is None:
+                self.bot_client.send_message(
+                    chat_id, f"LIVE PRICE UNAVAILABLE | Cannot close {sym} safely."
+                )
+                return
+            closed = self.db.close_paper_position(
+                str(pos["position_id"]),
+                exit_price=mark,
+                status="CLOSED_MANUAL",
+                exit_reason="MANUAL_TG",
+                closed_at_utc=now,
+            )
+            pnl = float(closed.get("realized_pnl_usdt") or 0.0)
+            r_mult = float(closed.get("realized_r_multiple") or 0.0)
+            sign = "+" if pnl >= 0 else "-"
+            self.bot_client.send_message(
+                chat_id,
+                f"✅ CLOSED | {sym} @ ${mark:,.2f} (PnL {sign}${abs(pnl):,.2f} · {r_mult:+.2f}R)",
+            )
+            return
+
+        if lower_text.startswith("/addleg"):
+            raw_sym = text[len("/addleg") :].strip()
+            sym = normalize_symbol(raw_sym)
+            if not sym:
+                self.bot_client.send_message(chat_id, "Usage: /addleg <SYMBOL>")
+                return
+            pos = self.db.get_open_paper_position_by_symbol(sym)
+            if pos is None:
+                self.bot_client.send_message(chat_id, f"No open Advisor paper position for {sym}.")
+                return
+            cur_legs = int(pos.get("legs_filled", 1) or 1)
+            if cur_legs >= 3:
+                self.bot_client.send_message(chat_id, f"{sym} already has all 3 legs filled.")
+                return
+            mark = self._resolve_fail_closed_mark(sym)
+            if mark is None:
+                self.bot_client.send_message(
+                    chat_id, f"LIVE PRICE UNAVAILABLE | Cannot add leg on {sym} safely."
+                )
+                return
+            updated = self.db.add_pyramid_leg(
+                str(pos["position_id"]), fill_price=mark, expected_leg=cur_legs + 1
+            )
+            kb = build_position_keyboard(str(updated["position_id"]), int(updated["legs_filled"]))
+            send_with_optional_markup(
+                self.bot_client,
+                "send_message",
+                chat_id,
+                f"✅ LEG {updated['legs_filled']}/3 ADDED | {sym} @ ${mark:,.2f} (Avg ${float(updated['entry_price']):,.2f})",
+                reply_markup=kb,
+            )
+            return
+
         if lower_text.startswith("/brief") and self.brief_runner is not None:
             arg = text[len("/brief") :].strip() or None
             self.bot_client.send_message(chat_id, self._invoke_brief_runner(arg))
