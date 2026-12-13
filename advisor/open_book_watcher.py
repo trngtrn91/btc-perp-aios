@@ -257,6 +257,11 @@ def format_open_book_closed(
                 f"• Hold Time: {hold_str}",
             ]
         )
+        if source == "ADVISOR":
+            funding_paid = float(record.get("funding_paid_usdt", 0.0) or 0.0)
+            if abs(funding_paid) >= 0.01:
+                # positive funding_paid means cost paid by position (-$X.XX)
+                lines.append(f"• Funding: {_fmt_signed_usd(-funding_paid)}")
 
     if pool_equity_usdt is not None:
         ret_str = f" ({pool_return_pct:+.2f}%)" if pool_return_pct is not None else ""
@@ -618,6 +623,22 @@ class OpenBookWatcher:
                     f"[advisor.open_book_watcher] position monitor check error: {exc}",
                     flush=True,
                 )
+            if hasattr(self.position_monitor, "check_pyramid_triggers_once"):
+                try:
+                    self.position_monitor.check_pyramid_triggers_once(now_utc=now)
+                except Exception as exc:
+                    print(
+                        f"[advisor.open_book_watcher] auto-pyramid error: {exc}",
+                        flush=True,
+                    )
+            if hasattr(self.position_monitor, "settle_funding_once"):
+                try:
+                    self.position_monitor.settle_funding_once(now_utc=now)
+                except Exception as exc:
+                    print(
+                        f"[advisor.open_book_watcher] funding settle error: {exc}",
+                        flush=True,
+                    )
             try:
                 self.position_monitor.ratchet_trails_once(now_utc=now)
             except Exception as exc:

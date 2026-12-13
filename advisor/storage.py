@@ -169,6 +169,8 @@ CREATE TABLE IF NOT EXISTS advisor_paper_positions (
     margin_allocated_usdt REAL NOT NULL,
     risk_usdt REAL NOT NULL,
     fees_paid_usdt REAL NOT NULL DEFAULT 0.0,
+    funding_paid_usdt REAL NOT NULL DEFAULT 0.0,
+    last_funding_ms INTEGER,
     opened_at_utc TEXT NOT NULL,
     closed_at_utc TEXT,
     exit_price REAL,
@@ -306,6 +308,16 @@ class AdvisorDB:
         if "exit_reason" not in cols:
             self.conn.execute("ALTER TABLE advisor_paper_positions ADD COLUMN exit_reason TEXT")
             added_col = True
+        if "funding_paid_usdt" not in cols:
+            self.conn.execute(
+                "ALTER TABLE advisor_paper_positions ADD COLUMN funding_paid_usdt REAL NOT NULL DEFAULT 0.0"
+            )
+            added_col = True
+        if "last_funding_ms" not in cols:
+            self.conn.execute(
+                "ALTER TABLE advisor_paper_positions ADD COLUMN last_funding_ms INTEGER"
+            )
+            added_col = True
         if added_col:
             self.conn.commit()
 
@@ -359,6 +371,8 @@ class AdvisorDB:
                     margin_allocated_usdt REAL NOT NULL,
                     risk_usdt REAL NOT NULL,
                     fees_paid_usdt REAL NOT NULL DEFAULT 0.0,
+                    funding_paid_usdt REAL NOT NULL DEFAULT 0.0,
+                    last_funding_ms INTEGER,
                     opened_at_utc TEXT NOT NULL,
                     closed_at_utc TEXT,
                     exit_price REAL,
@@ -1070,6 +1084,16 @@ class AdvisorDB:
             "margin_allocated_usdt": float(row["margin_allocated_usdt"]),
             "risk_usdt": float(row["risk_usdt"]),
             "fees_paid_usdt": float(row["fees_paid_usdt"]),
+            "funding_paid_usdt": (
+                float(row["funding_paid_usdt"])
+                if ("funding_paid_usdt" in cols and row["funding_paid_usdt"] is not None)
+                else 0.0
+            ),
+            "last_funding_ms": (
+                int(row["last_funding_ms"])
+                if ("last_funding_ms" in cols and row["last_funding_ms"] is not None)
+                else None
+            ),
             "opened_at_utc": str(row["opened_at_utc"]),
             "closed_at_utc": str(row["closed_at_utc"]) if row["closed_at_utc"] is not None else None,
             "exit_price": float(row["exit_price"]) if row["exit_price"] is not None else None,
@@ -1319,6 +1343,7 @@ class AdvisorDB:
         position_id: str,
         *,
         fill_price: float | None = None,
+        expected_leg: int | None = None,
     ) -> dict[str, Any]:
         with self._lock:
             self.conn.execute("BEGIN IMMEDIATE")
@@ -1333,6 +1358,10 @@ class AdvisorDB:
                     raise ValueError(f"Position {position_id} is not OPEN")
 
                 legs_filled = int(row["legs_filled"])
+                if expected_leg is not None and int(expected_leg) != legs_filled + 1:
+                    raise ValueError(
+                        f"Expected Leg {expected_leg} but position is currently on Leg {legs_filled}"
+                    )
                 if legs_filled >= 3:
                     raise ValueError(f"Position {position_id} already has all 3 legs filled")
 
@@ -1471,6 +1500,45 @@ class AdvisorDB:
                 self.conn.rollback()
                 raise
 
+    def apply_paper_position_funding(
+        self,
+        position_id: str,
+        *,
+        funding_delta_usdt: float,
+        last_funding_ms: int,
+        expected_last_funding_ms: int | None,
+    ) -> dict[str, Any] | None:
+        delta = float(funding_delta_usdt)
+        next_ms = int(last_funding_ms)
+        if not math.isfinite(delta):
+            raise ValueError("funding_delta_usdt must be finite")
+        if next_ms <= 0:
+            raise ValueError("last_funding_ms must be positive")
+        expected_val = int(expected_last_funding_ms) if expected_last_funding_ms is not None else 0
+
+        with self._lock:
+            self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = self.conn.execute(
+                    """
+                    UPDATE advisor_paper_positions
+                    SET funding_paid_usdt = funding_paid_usdt + ?,
+                        last_funding_ms = ?
+                    WHERE position_id = ? AND status = 'OPEN' AND COALESCE(last_funding_ms, 0) = ?
+                    """,
+                    (delta, next_ms, position_id, expected_val),
+                )
+                if cur.rowcount != 1:
+                    self.conn.rollback()
+                    return None
+                updated = self._select_paper_position_by_id(position_id)
+                result = self._row_to_paper_position(updated) if updated is not None else None
+                self.conn.commit()
+                return result
+            except Exception:
+                self.conn.rollback()
+                raise
+
     def close_paper_position(
         self,
         position_id: str,
@@ -1516,11 +1584,16 @@ class AdvisorDB:
                 risk_usdt = float(row["risk_usdt"])
                 exit_fees = resolved_exit * qty * ADVISOR_SIDE_FRICTION
                 total_fees = float(row["fees_paid_usdt"]) + exit_fees
+                funding_paid = (
+                    float(row["funding_paid_usdt"])
+                    if ("funding_paid_usdt" in row.keys() and row["funding_paid_usdt"] is not None)
+                    else 0.0
+                )
                 if str(row["direction"]) == "LONG":
                     gross_pnl = (resolved_exit - entry) * qty
                 else:
                     gross_pnl = (entry - resolved_exit) * qty
-                net_pnl = gross_pnl - total_fees
+                net_pnl = gross_pnl - total_fees - funding_paid
                 net_r = (net_pnl / risk_usdt) if risk_usdt > 0.0 else 0.0
 
                 cur = self.conn.execute(

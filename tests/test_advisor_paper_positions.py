@@ -195,6 +195,10 @@ class TestAdvisorPaperPositions(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     db.add_pyramid_leg(pid, fill_price=55000.0)
 
+                # Mismatched expected_leg raises ValueError
+                with self.assertRaises(ValueError):
+                    db.add_pyramid_leg(pid, fill_price=55000.0, expected_leg=2)
+
                 # Close LONG @ 56000
                 closed_long = db.close_paper_position(
                     pid, exit_price=56000.0, closed_at_utc=now + timedelta(hours=3)

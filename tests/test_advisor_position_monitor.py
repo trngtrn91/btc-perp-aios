@@ -331,6 +331,125 @@ class TestAdvisorPositionMonitor(unittest.TestCase):
             finally:
                 db.close()
 
+    def test_8h_funding_settlement_long_cost_short_rebate_and_idempotency(self) -> None:
+        from engine.models import FundingPoint
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = AdvisorDB(Path(tmp) / "advisor.sqlite")
+            try:
+                t0 = datetime(2026, 12, 5, 12, 0, tzinfo=timezone.utc)
+                t0_ms = int(t0.timestamp() * 1000)
+                long_pos = _seed_position(
+                    db,
+                    card_id="c-fund-long",
+                    symbol="ETHUSDT",
+                    direction="LONG",
+                    entry=3000.0,
+                    initial_stop=2850.0,
+                    est_liq=2700.0,
+                    msg_id="m-fl",
+                )
+                short_pos = _seed_position(
+                    db,
+                    card_id="c-fund-short",
+                    symbol="BTCUSDT",
+                    direction="SHORT",
+                    entry=50000.0,
+                    initial_stop=52000.0,
+                    est_liq=54500.0,
+                    msg_id="m-fs",
+                )
+                funding_events = {
+                    "ETHUSDT": [
+                        FundingPoint(funding_time_ms=t0_ms - 1000, funding_rate=0.001),  # pre-open ignored
+                        FundingPoint(funding_time_ms=t0_ms + 8 * 3600 * 1000, funding_rate=0.0005),  # +$1.00 cost
+                    ],
+                    "BTCUSDT": [
+                        FundingPoint(funding_time_ms=t0_ms + 8 * 3600 * 1000, funding_rate=0.0005),  # -$1.00 rebate
+                    ],
+                }
+                mon = AdvisorPositionMonitor(
+                    db=db,
+                    price_fetcher=lambda syms: {},
+                    klines_fetcher=None,
+                    funding_fetcher=lambda sym, s_ms, e_ms: funding_events.get(sym, []),
+                )
+                settled = mon.settle_funding_once(now_utc=t0 + timedelta(hours=9))
+                self.assertEqual(len(settled), 2)
+                by_sym = {p["symbol"]: p for p in db.list_open_paper_positions()}
+                # notional=500, rate=0.0005 -> 0.25
+                self.assertAlmostEqual(by_sym["ETHUSDT"]["funding_paid_usdt"], 0.25)
+                self.assertAlmostEqual(by_sym["BTCUSDT"]["funding_paid_usdt"], -0.25)
+
+                # Re-running at same timestamp is strictly idempotent
+                self.assertEqual(mon.settle_funding_once(now_utc=t0 + timedelta(hours=9)), [])
+
+                # Close ETHUSDT at entry (0 gross PnL) -> net_pnl = -fees - 0.25
+                closed = db.close_paper_position(
+                    str(long_pos["position_id"]),
+                    exit_price=3000.0,
+                    closed_at_utc=t0 + timedelta(hours=10),
+                )
+                self.assertAlmostEqual(closed["funding_paid_usdt"], 0.25)
+                self.assertAlmostEqual(
+                    closed["realized_pnl_usdt"],
+                    -(closed["fees_paid_usdt"] + 0.25),
+                )
+                self.assertIsNotNone(short_pos["position_id"])
+            finally:
+                db.close()
+
+    def test_auto_pyramid_triggers_long_and_short_legs_and_respects_opt_out(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = AdvisorDB(Path(tmp) / "advisor.sqlite")
+            try:
+                t0 = datetime(2026, 12, 5, 12, 0, tzinfo=timezone.utc)
+                long_pos = _seed_position(
+                    db,
+                    card_id="c-pyr-long",
+                    symbol="ETHUSDT",
+                    direction="LONG",
+                    entry=3000.0,
+                    initial_stop=2850.0,
+                    est_liq=2700.0,
+                    msg_id="m-pl",
+                )
+                # Leg 2 trigger in _seed_position is entry*1.02 = 3060, Leg 3 is entry*1.04 = 3120
+                short_pos = _seed_position(
+                    db,
+                    card_id="c-pyr-short",
+                    symbol="BTCUSDT",
+                    direction="SHORT",
+                    entry=50000.0,
+                    initial_stop=52000.0,
+                    est_liq=54500.0,
+                    msg_id="m-ps",
+                )
+                # Opt-out disables auto-pyramid
+                mon_off = AdvisorPositionMonitor(
+                    db=db,
+                    price_fetcher=lambda syms: {"ETHUSDT": 3070.0, "BTCUSDT": 48900.0},
+                    klines_fetcher=None,
+                    funding_fetcher=None,
+                    auto_pyramid=False,
+                )
+                self.assertEqual(mon_off.check_pyramid_triggers_once(now_utc=t0), [])
+
+                # Default auto_pyramid=True fills Leg 2 when mark crosses trigger
+                mon_on = AdvisorPositionMonitor(
+                    db=db,
+                    price_fetcher=lambda syms: {"ETHUSDT": 3070.0, "BTCUSDT": 48900.0},
+                    klines_fetcher=None,
+                    funding_fetcher=None,
+                )
+                added = mon_on.check_pyramid_triggers_once(now_utc=t0 + timedelta(minutes=5))
+                self.assertEqual(len(added), 2)
+                by_id = {p["position_id"]: p for p in db.list_open_paper_positions()}
+                self.assertEqual(by_id[str(long_pos["position_id"])]["legs_filled"], 2)
+                self.assertEqual(by_id[str(short_pos["position_id"])]["legs_filled"], 2)
+            finally:
+                db.close()
+
 
 if __name__ == "__main__":
     unittest.main()

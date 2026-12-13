@@ -736,6 +736,7 @@ class TestAdvisorOpenBookWatcher(unittest.TestCase):
                     db=db,
                     price_fetcher=lambda syms: {s: mark_by_sym[s] for s in syms if s in mark_by_sym},
                     klines_fetcher=lambda sym, end_ms: bars_by_sym.get(sym, []),
+                    auto_pyramid=False,
                 )
                 watcher = OpenBookWatcher(
                     db=db,

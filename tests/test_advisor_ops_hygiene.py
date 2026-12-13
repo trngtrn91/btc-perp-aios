@@ -81,6 +81,8 @@ class TestAdvisorOpsHygiene(unittest.TestCase):
 
         cli_src = (REPO_ROOT / "advisor" / "cli.py").read_text(encoding="utf-8")
         self.assertIn("heartbeat_max_age_min=config.paper_heartbeat_max_age_min", cli_src)
+        self.assertIn("funding_fetcher=default_funding_fetcher", cli_src)
+        self.assertIn("auto_pyramid=config.auto_pyramid", cli_src)
 
     def test_advisor_db_checkpoint_wal_and_calendar_coverage_days(self) -> None:
         import tempfile
