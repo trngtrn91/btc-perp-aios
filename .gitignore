@@ -9,3 +9,5 @@ web/tsconfig.tsbuildinfo
 .env.*
 !.env.example
 *.sqlite*
+*.session
+*.patch

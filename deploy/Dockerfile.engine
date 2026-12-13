@@ -11,9 +11,9 @@ COPY config/ ./config/
 COPY pyproject.toml ./
 
 # Run 5 minutes after every Binance 4H candle close (00:05, 04:05, 08:05, 12:05, 16:05, 20:05 UTC)
-RUN printf "5 */4 * * * cd /app && /usr/local/bin/python -m engine.cli positioning >> /app/data/cron.log 2>&1 && /usr/local/bin/python -m engine.execution.paper_loop >> /app/data/cron.log 2>&1\n" > /etc/cron.d/btcperp-4h \
+RUN printf "5 */4 * * * cd /app && /usr/local/bin/python -m engine.cli positioning >> /app/data/cron.log 2>&1 && /usr/local/bin/python -m engine.execution.paper_loop --all-playbooks >> /app/data/cron.log 2>&1\n" > /etc/cron.d/btcperp-4h \
     && chmod 0644 /etc/cron.d/btcperp-4h \
     && crontab /etc/cron.d/btcperp-4h
 
 # On container boot, run one immediate scan then keep cron in foreground
-CMD ["sh", "-c", "mkdir -p /app/data && python -m engine.cli positioning && python -m engine.execution.paper_loop && cron -f"]
+CMD ["sh", "-c", "mkdir -p /app/data && python -m engine.cli positioning && python -m engine.execution.paper_loop --all-playbooks && cron -f"]

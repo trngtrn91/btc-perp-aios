@@ -1,9 +1,8 @@
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { PROJECT_ROOT } from "@/lib/advisorDb";
 import { NextResponse } from "next/server";
-
-const PROJECT_ROOT = path.resolve(process.cwd(), "..");
 
 export async function POST() {
   const run = spawnSync("python", ["-m", "engine.cli", "positioning"], {
