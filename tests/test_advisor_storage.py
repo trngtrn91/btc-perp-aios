@@ -995,7 +995,7 @@ class TestAdvisorEventLedger(unittest.TestCase):
                 reopened = AdvisorDB(path)
                 self.assertEqual(
                     reopened.conn.execute("SELECT COUNT(*) FROM advisor_events").fetchone()[0],
-                    0,
+                    2,
                 )
             finally:
                 reopened.close()
