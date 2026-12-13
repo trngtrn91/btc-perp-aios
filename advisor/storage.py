@@ -881,6 +881,15 @@ class AdvisorDB:
         return result
 
     def _append_event_on_connection(self, event: AdvisorEvent) -> dict[str, Any]:
+        """Append one validated event on the active connection.
+
+        Idempotency comparison includes normalized UTC `occurred_at_utc` alongside
+        `(event_type, schema_version, aggregate_type, aggregate_id, actor,
+        correlation_id, causation_id, canonical payload_json)` because
+        `occurred_at_utc` is a domain fact, whereas per-attempt `event_id` and
+        ledger-assigned `recorded_at_utc` are write-attempt metadata excluded so
+        legitimate retries succeed.
+        """
         values = self._event_values(event)
         cur = self.conn.execute(
             """
@@ -904,6 +913,7 @@ class AdvisorDB:
                     int(row["schema_version"]),
                     str(row["aggregate_type"]),
                     str(row["aggregate_id"]),
+                    str(row["occurred_at_utc"]),
                     str(row["actor"]),
                     row["correlation_id"],
                     row["causation_id"],
@@ -914,6 +924,7 @@ class AdvisorDB:
                     values[2],
                     values[3],
                     values[4],
+                    values[5],
                     values[8],
                     values[9],
                     values[10],
@@ -933,7 +944,7 @@ class AdvisorDB:
         return self._event_row_to_dict(row)
 
     def append_event(self, event: AdvisorEvent) -> dict[str, Any]:
-        """Append one immutable event; retries with the same source/key return the original row."""
+        """Append one immutable event; matching retries return the original row, conflicts raise EventIdempotencyConflictError."""
         return self.append_events([event])[0]
 
     def append_events(self, events: Sequence[AdvisorEvent]) -> list[dict[str, Any]]:

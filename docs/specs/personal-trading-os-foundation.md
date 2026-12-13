@@ -196,6 +196,8 @@ Implemented event families:
 
 The ledger exposes typed append and bounded read methods, uses source-scoped idempotency, and protects rows with SQLite update/delete triggers. Domain-state writes and their events share the existing Advisor DB transaction. The ledger does not backfill old rows, expose an HTTP endpoint, or authorize exchange execution.
 
+On `(source, idempotency_key)` collision, the ledger compares `(event_type, schema_version, aggregate_type, aggregate_id, occurred_at_utc [normalized UTC], actor, correlation_id, causation_id, canonical payload_json)` against the persisted event. Including normalized `occurred_at_utc` treats event occurrence time as part of the immutable domain fact (same instant in different timezone offsets still deduplicates), while excluding per-attempt `event_id` and ledger-assigned `recorded_at_utc` so legitimate retries return the original row. Reusing an idempotency key with different identity, occurrence time, or payload raises `EventIdempotencyConflictError` and rolls back any enclosing transaction.
+
 ## 14. Approved decisions
 
 1. The Advisor SQLite database is the initial ledger owner; revisit a separate system-wide database only if a second persistence owner is introduced.

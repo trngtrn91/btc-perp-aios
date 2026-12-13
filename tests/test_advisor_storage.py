@@ -1241,14 +1241,16 @@ class TestAdvisorEventLedger(unittest.TestCase):
             db = AdvisorDB(Path(tmp) / "advisor.sqlite")
             try:
                 first = db.append_event(self._event("retry-1"))
-                # Legitimate retry: new event_id + new occurred_at_utc, same logical identity & payload
+                # Legitimate retry: new event_id + equivalent instant in another timezone (+07:00 == +00:00)
+                same_instant_bangkok = datetime(2026, 12, 13, 19, 0, tzinfo=timezone(timedelta(hours=7)))
                 duplicate = db.append_event(self._event(
                     "retry-1",
-                    occurred_at_utc=datetime(2026, 12, 13, 12, 5, tzinfo=timezone.utc),
+                    occurred_at_utc=same_instant_bangkok,
                 ))
                 trimmed = db.append_event(self._event(" retry-1 ", aggregate_id="signal-retry-1"))
                 self.assertEqual(first["event_id"], duplicate["event_id"])
                 self.assertEqual(first["sequence"], duplicate["sequence"])
+                self.assertEqual(first["occurred_at_utc"], duplicate["occurred_at_utc"])
                 self.assertEqual(first["event_id"], trimmed["event_id"])
                 self.assertEqual(duplicate["payload"], first["payload"])
 
@@ -1257,6 +1259,13 @@ class TestAdvisorEventLedger(unittest.TestCase):
                     db.append_event(self._event(
                         "retry-1",
                         payload=self._signal_recorded_payload(signal_id=999, symbol="ETHUSDT"),
+                    ))
+
+                # Same key with different occurred_at_utc instant -> explicit conflict
+                with self.assertRaises(EventIdempotencyConflictError):
+                    db.append_event(self._event(
+                        "retry-1",
+                        occurred_at_utc=datetime(2026, 12, 13, 12, 5, tzinfo=timezone.utc),
                     ))
 
                 # Same key with different event_type -> explicit conflict
@@ -1306,6 +1315,55 @@ class TestAdvisorEventLedger(unittest.TestCase):
                     db.conn.execute("SELECT COUNT(*) FROM advisor_events").fetchone()[0],
                     4,
                 )
+            finally:
+                db.close()
+
+    def test_idempotency_conflict_rejects_different_event_type_and_aggregate_identity(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = AdvisorDB(Path(tmp) / "advisor.sqlite")
+            base_ts = datetime(2026, 12, 13, 12, 0, tzinfo=timezone.utc)
+            try:
+                original = db.append_event(self._event(
+                    "id-conflict-1",
+                    aggregate_type="signal",
+                    aggregate_id="sig-1",
+                    occurred_at_utc=base_ts,
+                ))
+                with self.assertRaises(EventIdempotencyConflictError):
+                    db.append_event(self._event(
+                        "id-conflict-1",
+                        event_type="advisor.signal.graded.v1",
+                        aggregate_type="signal",
+                        aggregate_id="sig-1",
+                        occurred_at_utc=base_ts,
+                        payload=self._signal_graded_payload(),
+                    ))
+                with self.assertRaises(EventIdempotencyConflictError):
+                    db.append_event(self._event(
+                        "id-conflict-1",
+                        aggregate_type="manual_card",
+                        aggregate_id="sig-1",
+                        occurred_at_utc=base_ts,
+                    ))
+                with self.assertRaises(EventIdempotencyConflictError):
+                    db.append_event(self._event(
+                        "id-conflict-1",
+                        aggregate_type="signal",
+                        aggregate_id="sig-2",
+                        occurred_at_utc=base_ts,
+                    ))
+                with self.assertRaises(EventIdempotencyConflictError):
+                    db.append_event(self._event(
+                        "id-conflict-1",
+                        aggregate_type="signal",
+                        aggregate_id="sig-1",
+                        occurred_at_utc=base_ts + timedelta(seconds=1),
+                    ))
+                self.assertEqual(
+                    db.conn.execute("SELECT COUNT(*) FROM advisor_events").fetchone()[0],
+                    1,
+                )
+                self.assertEqual(db.get_event(original["event_id"]), original)
             finally:
                 db.close()
 
@@ -1423,6 +1481,42 @@ class TestAdvisorEventLedger(unittest.TestCase):
                         "SELECT 1 FROM advisor_briefs WHERE brief_date_ict = '2026-12-25'"
                     ).fetchone()
                 )
+
+                # Pre-insert conflicting graded event under signal:<hash>:graded so record_signal fails on 2nd insert
+                # and rolls back BOTH advisor_signals and the 1st advisor.signal.recorded.v1 event
+                conflict_msg_key = AdvisorDB._source_message_key("idem-rb-chat", "idem-rb-msg")
+                db.append_event(AdvisorEvent(
+                    event_type="advisor.signal.graded.v1",
+                    aggregate_type="signal",
+                    aggregate_id="9999",
+                    occurred_at_utc=now,
+                    source="advisor.storage",
+                    actor="system",
+                    correlation_id="signal:9999",
+                    idempotency_key=f"signal:{conflict_msg_key}:graded",
+                    payload=self._signal_graded_payload(signal_id=9999, grade="REJECT", reject_reasons=["PREEXISTING"]),
+                ))
+                before_sig_events = db.conn.execute(
+                    "SELECT COUNT(*) FROM advisor_events WHERE event_type = 'advisor.signal.recorded.v1'"
+                ).fetchone()[0]
+                with self.assertRaises(EventIdempotencyConflictError):
+                    db.record_signal(
+                        source_type="CLI",
+                        source_chat_id="idem-rb-chat",
+                        source_message_id="idem-rb-msg",
+                        raw_text="BTC long",
+                        parsed_signal=ParsedSignal(is_trade_signal=True, symbol="BTCUSDT", direction="LONG"),
+                        grade="PASS",
+                        reject_reasons=[],
+                        market_snapshot={},
+                        created_at_utc=now,
+                        expires_at_utc=now + timedelta(days=1),
+                    )
+                self.assertFalse(db.has_signal("idem-rb-chat", "idem-rb-msg"))
+                after_sig_events = db.conn.execute(
+                    "SELECT COUNT(*) FROM advisor_events WHERE event_type = 'advisor.signal.recorded.v1'"
+                ).fetchone()[0]
+                self.assertEqual(after_sig_events, before_sig_events)
             finally:
                 db.close()
 
