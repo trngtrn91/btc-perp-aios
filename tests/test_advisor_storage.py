@@ -1054,6 +1054,8 @@ class TestAdvisorEventLedger(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     db.append_event(self._event("secret", payload={"api_key": "do-not-store"}))
                 with self.assertRaises(ValueError):
+                    db.append_event(self._event("non-string-key", payload={1: "not-json-object"}))
+                with self.assertRaises(ValueError):
                     db.append_event(self._event("naive", payload={"at": "ok"}).__class__(
                         event_type="advisor.signal.recorded.v1",
                         aggregate_type="signal",
