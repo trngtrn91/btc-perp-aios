@@ -19,7 +19,7 @@ from advisor.models import (
     ParsedSignal,
     PyramidLeg,
 )
-from advisor.storage import AdvisorDB, ReadOnlyCoreReader
+from advisor.storage import AdvisorDB, EventIdempotencyConflictError, ReadOnlyCoreReader
 
 
 class TestAdvisorStorage(unittest.TestCase):
@@ -953,15 +953,52 @@ class TestAdvisorStorage(unittest.TestCase):
 
 
 class TestAdvisorEventLedger(unittest.TestCase):
-    def _event(self, key: str | None = None, *, payload: dict | None = None) -> AdvisorEvent:
+    @staticmethod
+    def _signal_recorded_payload(signal_id: int = 1, *, symbol: str = "BTCUSDT", grade: str = "PASS") -> dict:
+        return {
+            "signal_id": signal_id,
+            "source_type": "CLI",
+            "symbol": symbol,
+            "direction": "LONG",
+            "grade": grade,
+            "confidence": 0.85,
+            "created_at_utc": "2026-12-13T12:00:00+00:00",
+            "expires_at_utc": "2026-12-14T12:00:00+00:00",
+        }
+
+    @staticmethod
+    def _signal_graded_payload(signal_id: int = 1, *, grade: str = "PASS", reject_reasons: list[str] | None = None) -> dict:
+        return {
+            "signal_id": signal_id,
+            "grade": grade,
+            "reject_reasons": reject_reasons if reject_reasons is not None else [],
+            "confidence": 0.85,
+        }
+
+    def _event(
+        self,
+        key: str | None = None,
+        *,
+        payload: dict | None = None,
+        event_type: str = "advisor.signal.recorded.v1",
+        aggregate_type: str = "signal",
+        aggregate_id: str | None = None,
+        source: str = "test",
+        actor: str = "system",
+        correlation_id: str | None = None,
+        causation_id: str | None = None,
+        occurred_at_utc: datetime | None = None,
+    ) -> AdvisorEvent:
         return AdvisorEvent(
-            event_type="advisor.signal.recorded.v1",
-            aggregate_type="signal",
-            aggregate_id=f"signal-{key or 'one'}",
-            occurred_at_utc=datetime(2026, 12, 13, 12, 0, tzinfo=timezone.utc),
-            source="test",
-            actor="system",
-            payload=payload if payload is not None else {"symbol": "BTCUSDT", "direction": "LONG"},
+            event_type=event_type,
+            aggregate_type=aggregate_type,
+            aggregate_id=aggregate_id if aggregate_id is not None else f"signal-{key or 'one'}",
+            occurred_at_utc=occurred_at_utc or datetime(2026, 12, 13, 12, 0, tzinfo=timezone.utc),
+            source=source,
+            actor=actor,
+            correlation_id=correlation_id,
+            causation_id=causation_id,
+            payload=payload if payload is not None else self._signal_recorded_payload(),
             idempotency_key=key,
         )
 
@@ -1161,6 +1198,7 @@ class TestAdvisorEventLedger(unittest.TestCase):
             try:
                 bangkok = timezone(timedelta(hours=7))
                 non_utc = datetime(2026, 12, 13, 19, 30, tzinfo=bangkok)
+                expected_payload = self._signal_recorded_payload(signal_id=101)
                 first = db.append_event(AdvisorEvent(
                     event_type="advisor.signal.recorded.v1",
                     aggregate_type="signal",
@@ -1168,7 +1206,7 @@ class TestAdvisorEventLedger(unittest.TestCase):
                     occurred_at_utc=non_utc,
                     source="test.producer",
                     actor="operator",
-                    payload={"symbol": "BTCUSDT", "direction": "LONG"},
+                    payload=expected_payload,
                     schema_version=1,
                     correlation_id="corr-1",
                     causation_id="cause-1",
@@ -1183,7 +1221,7 @@ class TestAdvisorEventLedger(unittest.TestCase):
                 self.assertEqual(first["causation_id"], "cause-1")
                 self.assertEqual(first["idempotency_key"], "first")
                 self.assertEqual(first["occurred_at_utc"], "2026-12-13T12:30:00+00:00")
-                self.assertEqual(first["payload"], {"symbol": "BTCUSDT", "direction": "LONG"})
+                self.assertEqual(first["payload"], expected_payload)
                 self.assertIsNotNone(first["recorded_at_utc"])
                 self.assertLess(first["sequence"], second["sequence"])
                 self.assertEqual(db.get_event(first["event_id"]), first)
@@ -1203,22 +1241,59 @@ class TestAdvisorEventLedger(unittest.TestCase):
             db = AdvisorDB(Path(tmp) / "advisor.sqlite")
             try:
                 first = db.append_event(self._event("retry-1"))
-                duplicate = db.append_event(self._event("retry-1", payload={"different": True}))
-                trimmed = db.append_event(self._event(" retry-1 "))
+                # Legitimate retry: new event_id + new occurred_at_utc, same logical identity & payload
+                duplicate = db.append_event(self._event(
+                    "retry-1",
+                    occurred_at_utc=datetime(2026, 12, 13, 12, 5, tzinfo=timezone.utc),
+                ))
+                trimmed = db.append_event(self._event(" retry-1 ", aggregate_id="signal-retry-1"))
                 self.assertEqual(first["event_id"], duplicate["event_id"])
+                self.assertEqual(first["sequence"], duplicate["sequence"])
                 self.assertEqual(first["event_id"], trimmed["event_id"])
                 self.assertEqual(duplicate["payload"], first["payload"])
 
+                # Same key with different payload -> explicit conflict
+                with self.assertRaises(EventIdempotencyConflictError):
+                    db.append_event(self._event(
+                        "retry-1",
+                        payload=self._signal_recorded_payload(signal_id=999, symbol="ETHUSDT"),
+                    ))
+
+                # Same key with different event_type -> explicit conflict
+                with self.assertRaises(EventIdempotencyConflictError):
+                    db.append_event(self._event(
+                        "retry-1",
+                        event_type="advisor.signal.graded.v1",
+                        payload=self._signal_graded_payload(),
+                    ))
+
+                # Same key with different aggregate_type / aggregate_id / actor / correlation_id -> explicit conflict
+                with self.assertRaises(EventIdempotencyConflictError):
+                    db.append_event(self._event("retry-1", aggregate_type="manual_card"))
+                with self.assertRaises(EventIdempotencyConflictError):
+                    db.append_event(self._event("retry-1", aggregate_id="signal-other"))
+                with self.assertRaises(EventIdempotencyConflictError):
+                    db.append_event(self._event("retry-1", actor="operator"))
+                with self.assertRaises(EventIdempotencyConflictError):
+                    db.append_event(self._event("retry-1", correlation_id="different-corr"))
+
+                # Batch append containing a conflict rolls back the entire batch
+                with self.assertRaises(EventIdempotencyConflictError):
+                    db.append_events([
+                        self._event("batch-new-ok"),
+                        self._event("retry-1", aggregate_id="signal-conflict"),
+                    ])
+                self.assertEqual(
+                    db.conn.execute(
+                        "SELECT COUNT(*) FROM advisor_events WHERE idempotency_key = 'batch-new-ok'"
+                    ).fetchone()[0],
+                    0,
+                )
+
                 # Same key under a different source creates a separate event
-                other_source = db.append_event(AdvisorEvent(
-                    event_type="advisor.signal.recorded.v1",
-                    aggregate_type="signal",
-                    aggregate_id="signal-retry-1",
-                    occurred_at_utc=datetime(2026, 12, 13, 12, 0, tzinfo=timezone.utc),
+                other_source = db.append_event(self._event(
+                    "retry-1",
                     source="other-source",
-                    actor="system",
-                    payload={"symbol": "BTCUSDT"},
-                    idempotency_key="retry-1",
                 ))
                 self.assertNotEqual(first["event_id"], other_source["event_id"])
 
@@ -1230,6 +1305,123 @@ class TestAdvisorEventLedger(unittest.TestCase):
                 self.assertEqual(
                     db.conn.execute("SELECT COUNT(*) FROM advisor_events").fetchone()[0],
                     4,
+                )
+            finally:
+                db.close()
+
+    def test_domain_mutation_rolls_back_on_real_idempotency_conflict(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = AdvisorDB(Path(tmp) / "advisor.sqlite")
+            now = datetime(2026, 12, 13, 12, 0, tzinfo=timezone.utc)
+            try:
+                signal_id, _ = db.record_signal(
+                    source_type="CLI",
+                    source_chat_id="idem-chat",
+                    source_message_id="idem-sig-1",
+                    raw_text="BTC long",
+                    parsed_signal=ParsedSignal(is_trade_signal=True, symbol="BTCUSDT", direction="LONG"),
+                    grade="PASS",
+                    reject_reasons=[],
+                    market_snapshot={},
+                    created_at_utc=now,
+                    expires_at_utc=now + timedelta(days=1),
+                )
+                card = ManualExecutionCard(
+                    card_id="idem-conflict-card",
+                    symbol="BTCUSDT",
+                    tier="CORE",
+                    direction="LONG",
+                    entry_low=60000.0,
+                    entry_high=61000.0,
+                    entry_ref=60500.0,
+                    initial_stop=58000.0,
+                    sl_distance_pct=4.13,
+                    atr14_pct=1.2,
+                    suggested_leverage=10.0,
+                    est_liq_price=54000.0,
+                    equity_snapshot_usdt=10000.0,
+                    risk_pct_applied=1.0,
+                    macro_size_mult=1.0,
+                    funding_size_mult=1.0,
+                    risk_usdt=100.0,
+                    full_notional_usdt=2000.0,
+                    full_qty=2000.0 / 60500.0,
+                    leg1_notional_usdt=1000.0,
+                    leg1_qty=1000.0 / 60500.0,
+                    leg1_margin_usdt=100.0,
+                    pyramid_legs=(
+                        PyramidLeg(leg_num=1, allocation_pct=50, price=60500.0, qty=1000.0 / 60500.0, notional_usdt=1000.0, margin_usdt=100.0),
+                    ),
+                    warnings=(),
+                    gate_summary="test fixture",
+                    source_label="test",
+                    signal_tp_ref=65000.0,
+                    created_at_utc=now,
+                    expires_at_utc=now + timedelta(days=1),
+                )
+                # Pre-insert conflicting event under the card's producer key
+                db.append_event(AdvisorEvent(
+                    event_type="advisor.manual_card.created.v1",
+                    aggregate_type="manual_card",
+                    aggregate_id=card.card_id,
+                    occurred_at_utc=now,
+                    source="advisor.storage",
+                    actor="system",
+                    correlation_id=f"signal:{signal_id}",
+                    idempotency_key=f"manual-card:{card.card_id}:created",
+                    payload={
+                        "card_id": card.card_id,
+                        "signal_id": signal_id,
+                        "symbol": "ETHUSDT",
+                        "direction": "SHORT",
+                        "entry_low": 2000.0,
+                        "entry_high": 2100.0,
+                        "initial_stop": 2200.0,
+                        "risk_usdt": 100.0,
+                        "full_notional_usdt": 1000.0,
+                        "created_at_utc": now.isoformat(),
+                        "expires_at_utc": (now + timedelta(days=1)).isoformat(),
+                    },
+                ))
+                with self.assertRaises(EventIdempotencyConflictError):
+                    db.record_manual_card(card, signal_id, "card text")
+                self.assertIsNone(db.get_manual_card(card.card_id))
+
+                # Pre-insert conflicting brief event under brief:2026-12-25:generated
+                db.append_event(AdvisorEvent(
+                    event_type="advisor.brief.generated.v1",
+                    aggregate_type="brief",
+                    aggregate_id="999",
+                    occurred_at_utc=now,
+                    source="advisor.storage",
+                    actor="system",
+                    correlation_id="brief:2026-12-25",
+                    idempotency_key="brief:2026-12-25:generated",
+                    payload={
+                        "brief_id": 999,
+                        "brief_date_ict": "2026-12-25",
+                        "previous_status": None,
+                        "status": "DRY_RUN",
+                        "scheduled_for_utc": now.isoformat(),
+                        "sent_at_utc": None,
+                    },
+                ))
+                with self.assertRaises(EventIdempotencyConflictError):
+                    db.record_brief(
+                        brief_date_ict="2026-12-25",
+                        scheduled_for_utc=now,
+                        sent_at_utc=None,
+                        status="DRY_RUN",
+                        market_snapshot={},
+                        engine_snapshot={},
+                        included_signal_ids=[],
+                        included_intel_ids=[],
+                        rendered_text="conflict brief",
+                    )
+                self.assertIsNone(
+                    db.conn.execute(
+                        "SELECT 1 FROM advisor_briefs WHERE brief_date_ict = '2026-12-25'"
+                    ).fetchone()
                 )
             finally:
                 db.close()
@@ -1247,7 +1439,7 @@ class TestAdvisorEventLedger(unittest.TestCase):
                         occurred_at_utc=now,
                         source="test",
                         actor="system",
-                        payload={},
+                        payload=self._signal_recorded_payload(),
                     ))
                 for bad_secret in (
                     {"api_key": "do-not-store"},
@@ -1260,26 +1452,204 @@ class TestAdvisorEventLedger(unittest.TestCase):
                     {"session_string": "x"},
                     {"nested": [{"auth_token": "x"}]},
                 ):
+                    bad_payload = dict(self._signal_recorded_payload())
+                    bad_payload.update(bad_secret)
                     with self.assertRaises(ValueError, msg=f"Expected rejection for {bad_secret}"):
-                        db.append_event(self._event("secret", payload=bad_secret))
+                        db.append_event(self._event("secret", payload=bad_payload))
 
-                # Legitimate domain payload keys must still be allowed
-                allowed = db.append_event(self._event(
-                    "safe-keys",
-                    payload={"symbol": "BTCUSDT", "token_symbol": "BTC", "status": "PASS"},
-                ))
-                self.assertEqual(allowed["payload"]["token_symbol"], "BTC")
+                # Innocuous extra/unlisted fields are rejected by per-event payload schemas
+                for extra_field in (
+                    {"note": "freeform"},
+                    {"extra": "data"},
+                    {"raw_excerpt": "untrusted tweet text"},
+                    {"raw_text": "raw telegram message"},
+                    {"source_url": "https://x.com/user/status/1"},
+                    {"source_chat_id": "-1001234567890"},
+                    {"rendered_text": "brief body"},
+                    {"summary": "intel summary"},
+                    {"user_id": "123456789"},
+                    {"chat_id": "999999"},
+                ):
+                    extra_payload = dict(self._signal_recorded_payload())
+                    extra_payload.update(extra_field)
+                    with self.assertRaises(ValueError, msg=f"Expected schema rejection for {extra_field}"):
+                        db.append_event(self._event("extra-field", payload=extra_payload))
+
+                # Missing required field or wrong field types rejected
+                missing_field = dict(self._signal_recorded_payload())
+                missing_field.pop("grade")
+                with self.assertRaises(ValueError):
+                    db.append_event(self._event("missing-field", payload=missing_field))
+
+                bool_int_payload = dict(self._signal_recorded_payload())
+                bool_int_payload["signal_id"] = True
+                with self.assertRaises(ValueError):
+                    db.append_event(self._event("bool-int", payload=bool_int_payload))
+
+                bad_ts_payload = dict(self._signal_recorded_payload())
+                bad_ts_payload["created_at_utc"] = "not-a-timestamp"
+                with self.assertRaises(ValueError):
+                    db.append_event(self._event("bad-ts", payload=bad_ts_payload))
+
+                # Sensitive values smuggled inside allow-listed string fields are rejected
+                for bad_value_payload in (
+                    {
+                        "intel_id": 1,
+                        "source_type": "X",
+                        "canonical_url_hash": "https://x.com/user/status/1",
+                        "ticker": "BTCUSDT",
+                        "bias": "BULLISH",
+                        "timeframe": "4H",
+                        "parser_backend": "x_oembed",
+                        "created_at_utc": "2026-12-13T12:00:00+00:00",
+                        "expires_at_utc": "2026-12-14T12:00:00+00:00",
+                    },
+                    self._signal_graded_payload(reject_reasons=["https://t.me/private_channel"]),
+                    self._signal_graded_payload(reject_reasons=["-1001234567890"]),
+                    self._signal_graded_payload(reject_reasons=["Bearer sk-secret1234567890"]),
+                    self._signal_graded_payload(reject_reasons=["123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZ123456"]),
+                    self._signal_graded_payload(reject_reasons=["line1\nline2"]),
+                ):
+                    ev_type = (
+                        "advisor.intel.recorded.v1"
+                        if "canonical_url_hash" in bad_value_payload
+                        else "advisor.signal.graded.v1"
+                    )
+                    with self.assertRaises(ValueError, msg=f"Expected sensitive-value rejection for {bad_value_payload}"):
+                        db.append_event(self._event("bad-val", event_type=ev_type, payload=bad_value_payload))
+
+                # Unknown update variant rejected
+                with self.assertRaises(ValueError):
+                    db.append_event(self._event(
+                        "bad-pos-change",
+                        event_type="advisor.paper_position.updated.v1",
+                        aggregate_type="paper_position",
+                        aggregate_id="pos-1",
+                        payload={"position_id": "pos-1", "change": "UNKNOWN_CHANGE"},
+                    ))
+
+                # All 9 event types (including all 3 paper_position.updated variants) succeed when schema-valid
+                valid_samples = [
+                    ("advisor.signal.recorded.v1", "signal", "s-1", self._signal_recorded_payload()),
+                    ("advisor.signal.graded.v1", "signal", "s-1", self._signal_graded_payload(reject_reasons=["STOP_TOO_TIGHT_NOISE"])),
+                    ("advisor.intel.recorded.v1", "intel", "i-1", {
+                        "intel_id": 1,
+                        "source_type": "X",
+                        "canonical_url_hash": "a" * 64,
+                        "ticker": "BTCUSDT",
+                        "bias": "BULLISH",
+                        "timeframe": "4H",
+                        "parser_backend": "x_oembed",
+                        "created_at_utc": "2026-12-13T12:00:00+00:00",
+                        "expires_at_utc": "2026-12-14T12:00:00+00:00",
+                    }),
+                    ("advisor.manual_card.created.v1", "manual_card", "c-1", {
+                        "card_id": "c-1",
+                        "signal_id": 1,
+                        "symbol": "BTCUSDT",
+                        "direction": "LONG",
+                        "entry_low": 60000.0,
+                        "entry_high": 61000.0,
+                        "initial_stop": 58000.0,
+                        "risk_usdt": 100.0,
+                        "full_notional_usdt": 2000.0,
+                        "created_at_utc": "2026-12-13T12:00:00+00:00",
+                        "expires_at_utc": "2026-12-14T12:00:00+00:00",
+                    }),
+                    ("advisor.paper_position.opened.v1", "paper_position", "p-1", {
+                        "position_id": "p-1",
+                        "card_id": "c-1",
+                        "signal_id": None,
+                        "symbol": "BTCUSDT",
+                        "direction": "LONG",
+                        "entry_price": 60500.0,
+                        "initial_stop": 58000.0,
+                        "qty": 0.02,
+                        "notional_usdt": 1210.0,
+                        "risk_usdt": 100.0,
+                        "opened_at_utc": "2026-12-13T12:00:00+00:00",
+                    }),
+                    ("advisor.paper_position.updated.v1", "paper_position", "p-1", {
+                        "position_id": "p-1",
+                        "change": "PYRAMID_LEG_FILLED",
+                        "legs_filled": 2,
+                        "fill_price": 62000.0,
+                        "entry_price": 61000.0,
+                        "qty": 0.03,
+                        "notional_usdt": 1830.0,
+                        "margin_allocated_usdt": 183.0,
+                        "fees_paid_usdt": 1.1,
+                    }),
+                    ("advisor.paper_position.updated.v1", "paper_position", "p-1", {
+                        "position_id": "p-1",
+                        "change": "TRAIL_UPDATED",
+                        "extreme_price": 63000.0,
+                        "trail_stop": 61500.0,
+                        "last_trail_bar_ms": 1797163200000,
+                    }),
+                    ("advisor.paper_position.updated.v1", "paper_position", "p-1", {
+                        "position_id": "p-1",
+                        "change": "FUNDING_APPLIED",
+                        "funding_delta_usdt": -1.25,
+                        "funding_paid_usdt": -1.25,
+                        "last_funding_ms": 1797163200000,
+                    }),
+                    ("advisor.paper_position.closed.v1", "paper_position", "p-1", {
+                        "position_id": "p-1",
+                        "symbol": "BTCUSDT",
+                        "direction": "LONG",
+                        "status": "CLOSED_MANUAL",
+                        "exit_price": 63000.0,
+                        "exit_reason": "CLOSED_MANUAL",
+                        "realized_pnl_usdt": 50.0,
+                        "realized_r_multiple": 0.5,
+                        "fees_paid_usdt": 2.0,
+                        "funding_paid_usdt": -1.25,
+                        "closed_at_utc": "2026-12-13T13:00:00+00:00",
+                    }),
+                    ("advisor.brief.generated.v1", "brief", "b-1", {
+                        "brief_id": 1,
+                        "brief_date_ict": "2026-12-13",
+                        "previous_status": None,
+                        "status": "DRY_RUN",
+                        "scheduled_for_utc": "2026-12-13T12:00:00+00:00",
+                        "sent_at_utc": None,
+                    }),
+                    ("advisor.brief.delivery_status_changed.v1", "brief", "b-1", {
+                        "brief_id": 1,
+                        "brief_date_ict": "2026-12-13",
+                        "previous_status": "DRY_RUN",
+                        "status": "SENT",
+                        "scheduled_for_utc": "2026-12-13T12:00:00+00:00",
+                        "sent_at_utc": "2026-12-13T12:01:00+00:00",
+                    }),
+                ]
+                for idx, (ev_type, agg_type, agg_id, payload) in enumerate(valid_samples):
+                    persisted = db.append_event(self._event(
+                        f"valid-schema-{idx}",
+                        event_type=ev_type,
+                        aggregate_type=agg_type,
+                        aggregate_id=agg_id,
+                        payload=payload,
+                    ))
+                    self.assertEqual(persisted["event_type"], ev_type)
 
                 with self.assertRaises(ValueError):
                     db.append_event(self._event("non-string-key", payload={1: "not-json-object"}))
                 with self.assertRaises(ValueError):
-                    db.append_event(self._event("oversized", payload={"blob": "x" * (65 * 1024)}))
+                    db.append_event(self._event(
+                        "oversized",
+                        event_type="advisor.signal.graded.v1",
+                        payload=self._signal_graded_payload(reject_reasons=["X" * 400 for _ in range(200)]),
+                    ))
                 for bad_payload in (["not-an-object"], "raw-string", 123):
                     with self.assertRaises(ValueError):
                         db.append_event(self._event("bad-type", payload=bad_payload))  # type: ignore[arg-type]
                 for bad_float in (float("nan"), float("inf")):
+                    nan_payload = dict(self._signal_recorded_payload())
+                    nan_payload["confidence"] = bad_float
                     with self.assertRaises(ValueError):
-                        db.append_event(self._event("bad-float", payload={"price": bad_float}))
+                        db.append_event(self._event("bad-float", payload=nan_payload))
 
                 for bad_ver in (0, -1, True, 2):
                     with self.assertRaises(ValueError):
@@ -1291,7 +1661,7 @@ class TestAdvisorEventLedger(unittest.TestCase):
                             occurred_at_utc=now,
                             source="test",
                             actor="system",
-                            payload={},
+                            payload=self._signal_recorded_payload(),
                         ))
 
                 with self.assertRaises(ValueError):
@@ -1302,7 +1672,7 @@ class TestAdvisorEventLedger(unittest.TestCase):
                         occurred_at_utc=now,
                         source="test",
                         actor="system",
-                        payload={},
+                        payload=self._signal_recorded_payload(),
                         event_id="not-a-uuid",
                     ))
 
@@ -1315,7 +1685,7 @@ class TestAdvisorEventLedger(unittest.TestCase):
                             "occurred_at_utc": now,
                             "source": "test",
                             "actor": "system",
-                            "payload": {},
+                            "payload": self._signal_recorded_payload(),
                         }
                         kwargs[field_name] = bad_val
                         with self.assertRaises(ValueError):
@@ -1329,7 +1699,7 @@ class TestAdvisorEventLedger(unittest.TestCase):
                         occurred_at_utc=datetime(2026, 12, 13),
                         source="test",
                         actor="system",
-                        payload={},
+                        payload=self._signal_recorded_payload(),
                     ))
                 with self.assertRaises(ValueError):
                     db.list_events(limit=501)
@@ -1350,7 +1720,7 @@ class TestAdvisorEventLedger(unittest.TestCase):
                     occurred_at_utc=now,
                     source="test",
                     actor="system",
-                    payload={},
+                    payload=self._signal_recorded_payload(),
                     correlation_id=" c-trimmed ",
                     causation_id=" cause-trimmed ",
                 ))
@@ -1384,37 +1754,41 @@ class TestAdvisorEventLedger(unittest.TestCase):
                         occurred_at_utc=now,
                         source="test",
                         actor="system",
-                        payload={"idx": i},
+                        payload=(
+                            self._signal_recorded_payload(signal_id=i)
+                            if i % 2 == 0
+                            else self._signal_graded_payload(signal_id=i)
+                        ),
                         correlation_id="wf-a" if i in (0, 2, 4) else "wf-b",
                     ))
                     for i in range(5)
                 ]
                 page1 = db.list_events(limit=2)
-                self.assertEqual([e["payload"]["idx"] for e in page1], [4, 3])
+                self.assertEqual([e["payload"]["signal_id"] for e in page1], [4, 3])
                 page2 = db.list_events(limit=2, before_sequence=page1[-1]["sequence"])
-                self.assertEqual([e["payload"]["idx"] for e in page2], [2, 1])
+                self.assertEqual([e["payload"]["signal_id"] for e in page2], [2, 1])
                 page3 = db.list_events(limit=2, before_sequence=page2[-1]["sequence"])
-                self.assertEqual([e["payload"]["idx"] for e in page3], [0])
+                self.assertEqual([e["payload"]["signal_id"] for e in page3], [0])
 
                 self.assertEqual(
-                    [e["payload"]["idx"] for e in db.list_events(event_type="advisor.signal.graded.v1")],
+                    [e["payload"]["signal_id"] for e in db.list_events(event_type="advisor.signal.graded.v1")],
                     [3, 1],
                 )
                 self.assertEqual(
-                    [e["payload"]["idx"] for e in db.list_events(aggregate_type="signal", aggregate_id="sig-20")],
+                    [e["payload"]["signal_id"] for e in db.list_events(aggregate_type="signal", aggregate_id="sig-20")],
                     [4, 3],
                 )
                 self.assertEqual(
-                    [e["payload"]["idx"] for e in db.list_events(correlation_id="wf-a")],
+                    [e["payload"]["signal_id"] for e in db.list_events(correlation_id="wf-a")],
                     [4, 2, 0],
                 )
 
                 agg_p1 = db.list_aggregate_events("signal", "sig-10", limit=2)
-                self.assertEqual([e["payload"]["idx"] for e in agg_p1], [0, 1])
+                self.assertEqual([e["payload"]["signal_id"] for e in agg_p1], [0, 1])
                 agg_p2 = db.list_aggregate_events(
                     "signal", "sig-10", limit=2, after_sequence=agg_p1[-1]["sequence"]
                 )
-                self.assertEqual([e["payload"]["idx"] for e in agg_p2], [2])
+                self.assertEqual([e["payload"]["signal_id"] for e in agg_p2], [2])
                 self.assertEqual(len(events), 5)
             finally:
                 db.close()
@@ -1431,7 +1805,7 @@ class TestAdvisorEventLedger(unittest.TestCase):
                     occurred_at_utc=datetime(2026, 12, 13, tzinfo=timezone.utc),
                     source="test",
                     actor="system",
-                    payload={},
+                    payload=self._signal_recorded_payload(signal_id=1),
                     event_id=duplicate_id,
                 )
                 second = AdvisorEvent(
@@ -1441,7 +1815,7 @@ class TestAdvisorEventLedger(unittest.TestCase):
                     occurred_at_utc=datetime(2026, 12, 13, tzinfo=timezone.utc),
                     source="test",
                     actor="system",
-                    payload={},
+                    payload=self._signal_recorded_payload(signal_id=2),
                     event_id=duplicate_id,
                 )
                 with self.assertRaises(sqlite3.IntegrityError):
@@ -1485,7 +1859,7 @@ class TestAdvisorEventLedger(unittest.TestCase):
                             occurred_at_utc=datetime(2026, 12, 13, 12, 0, tzinfo=timezone.utc),
                             source="concurrent-shared",
                             actor="system",
-                            payload={"worker": worker, "k": k},
+                            payload=self._signal_recorded_payload(signal_id=1000 + k),
                             idempotency_key=f"shared-key-{k}",
                         ))
                         with shared_lock:
@@ -1506,6 +1880,17 @@ class TestAdvisorEventLedger(unittest.TestCase):
                 self.assertEqual(failures, [])
                 for k in range(5):
                     self.assertEqual(len(shared_ids[k]), 1)
+                with self.assertRaises(EventIdempotencyConflictError):
+                    db.append_event(AdvisorEvent(
+                        event_type="advisor.signal.recorded.v1",
+                        aggregate_type="signal",
+                        aggregate_id="shared-0",
+                        occurred_at_utc=datetime(2026, 12, 13, 12, 0, tzinfo=timezone.utc),
+                        source="concurrent-shared",
+                        actor="system",
+                        payload=self._signal_recorded_payload(signal_id=9999),
+                        idempotency_key="shared-key-0",
+                    ))
                 self.assertEqual(
                     db.conn.execute(
                         "SELECT COUNT(*) FROM advisor_events WHERE source='concurrent-shared'"

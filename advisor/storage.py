@@ -31,6 +31,10 @@ TELETHON_WATCH_CHATS_KV_KEY = "telethon_watch_chats_v1"
 PENDING_GRADE_TTL_MINUTES = 30
 
 
+class EventIdempotencyConflictError(ValueError):
+    """Raised when an idempotency key is reused with different event identity or payload."""
+
+
 def pending_grade_kv_key(chat_id: str) -> str:
     return f"pending_grade:{str(chat_id).strip()}"
 
@@ -533,6 +537,129 @@ class AdvisorDB:
         "api_key_", "private_key_", "bot_token_", "access_token_",
         "refresh_token_", "session_",
     )
+    _EVENT_SENSITIVE_VALUE_PATTERNS = (
+        re.compile(r"https?://\S+", re.IGNORECASE),
+        re.compile(r"tg://\S+", re.IGNORECASE),
+        re.compile(r"(?<!\d)-100\d{7,}(?!\d)"),
+        re.compile(r"\bBearer\s+[A-Za-z0-9._-]{10,}", re.IGNORECASE),
+        re.compile(r"\b\d{7,12}:[A-Za-z0-9_-]{30,}\b"),
+        re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"),
+        re.compile(r"\bAIza[0-9A-Za-z_-]{20,}\b"),
+        re.compile(r"\bsk-[0-9A-Za-z_-]{12,}\b"),
+        re.compile(r"\bgh[pousr]_[0-9A-Za-z]{20,}\b"),
+    )
+    _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+    _EVENT_PAYLOAD_SCHEMAS: dict[str, dict[str, str]] = {
+        "advisor.signal.recorded.v1": {
+            "signal_id": "int",
+            "source_type": "str",
+            "symbol": "str|None",
+            "direction": "str|None",
+            "grade": "str",
+            "confidence": "number",
+            "created_at_utc": "iso_utc",
+            "expires_at_utc": "iso_utc",
+        },
+        "advisor.signal.graded.v1": {
+            "signal_id": "int",
+            "grade": "str",
+            "reject_reasons": "str_list",
+            "confidence": "number",
+        },
+        "advisor.intel.recorded.v1": {
+            "intel_id": "int",
+            "source_type": "str",
+            "canonical_url_hash": "sha256_hex",
+            "ticker": "str",
+            "bias": "str",
+            "timeframe": "str",
+            "parser_backend": "str",
+            "created_at_utc": "iso_utc",
+            "expires_at_utc": "iso_utc",
+        },
+        "advisor.manual_card.created.v1": {
+            "card_id": "str",
+            "signal_id": "int",
+            "symbol": "str",
+            "direction": "str",
+            "entry_low": "number",
+            "entry_high": "number",
+            "initial_stop": "number",
+            "risk_usdt": "number",
+            "full_notional_usdt": "number",
+            "created_at_utc": "iso_utc",
+            "expires_at_utc": "iso_utc",
+        },
+        "advisor.paper_position.opened.v1": {
+            "position_id": "str",
+            "card_id": "str",
+            "signal_id": "int|None",
+            "symbol": "str",
+            "direction": "str",
+            "entry_price": "number",
+            "initial_stop": "number",
+            "qty": "number",
+            "notional_usdt": "number",
+            "risk_usdt": "number",
+            "opened_at_utc": "iso_utc",
+        },
+        "advisor.paper_position.closed.v1": {
+            "position_id": "str",
+            "symbol": "str",
+            "direction": "str",
+            "status": "str",
+            "exit_price": "number",
+            "exit_reason": "str|None",
+            "realized_pnl_usdt": "number",
+            "realized_r_multiple": "number",
+            "fees_paid_usdt": "number",
+            "funding_paid_usdt": "number",
+            "closed_at_utc": "iso_utc",
+        },
+        "advisor.brief.generated.v1": {
+            "brief_id": "int",
+            "brief_date_ict": "str",
+            "previous_status": "str|None",
+            "status": "str",
+            "scheduled_for_utc": "iso_utc",
+            "sent_at_utc": "iso_utc|None",
+        },
+        "advisor.brief.delivery_status_changed.v1": {
+            "brief_id": "int",
+            "brief_date_ict": "str",
+            "previous_status": "str|None",
+            "status": "str",
+            "scheduled_for_utc": "iso_utc",
+            "sent_at_utc": "iso_utc|None",
+        },
+    }
+    _PAPER_POSITION_UPDATE_SCHEMAS: dict[str, dict[str, str]] = {
+        "PYRAMID_LEG_FILLED": {
+            "position_id": "str",
+            "change": "str",
+            "legs_filled": "int",
+            "fill_price": "number",
+            "entry_price": "number",
+            "qty": "number",
+            "notional_usdt": "number",
+            "margin_allocated_usdt": "number",
+            "fees_paid_usdt": "number",
+        },
+        "TRAIL_UPDATED": {
+            "position_id": "str",
+            "change": "str",
+            "extreme_price": "number",
+            "trail_stop": "number",
+            "last_trail_bar_ms": "int|None",
+        },
+        "FUNDING_APPLIED": {
+            "position_id": "str",
+            "change": "str",
+            "funding_delta_usdt": "number",
+            "funding_paid_usdt": "number",
+            "last_funding_ms": "int",
+        },
+    }
 
     @classmethod
     def _normalize_secret_key(cls, key: str) -> str:
@@ -556,7 +683,81 @@ class AdvisorDB:
         return False
 
     @classmethod
-    def _validate_event_payload(cls, value: Any, path: str = "payload") -> None:
+    def _validate_safe_string_value(cls, val: str, path: str, *, max_len: int = 256) -> None:
+        if len(val) > max_len:
+            raise ValueError(f"Event payload string exceeds {max_len} characters at {path}")
+        if "\n" in val or "\r" in val:
+            raise ValueError(f"Multi-line raw text is not allowed in event payload at {path}")
+        for pattern in cls._EVENT_SENSITIVE_VALUE_PATTERNS:
+            if pattern.search(val):
+                raise ValueError(f"Sensitive or external raw content is not allowed in event payload at {path}")
+
+    @classmethod
+    def _validate_schema_field(cls, val: Any, spec: str, path: str) -> None:
+        nullable = spec.endswith("|None")
+        base_spec = spec[:-5] if nullable else spec
+        if val is None:
+            if not nullable:
+                raise ValueError(f"Event payload field {path} cannot be null")
+            return
+        if base_spec == "int":
+            if isinstance(val, bool) or not isinstance(val, int):
+                raise ValueError(f"Event payload field {path} must be an integer")
+            return
+        if base_spec == "number":
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+                raise ValueError(f"Event payload field {path} must be a finite number")
+            return
+        if base_spec == "str":
+            if not isinstance(val, str):
+                raise ValueError(f"Event payload field {path} must be a string")
+            cls._validate_safe_string_value(val, path)
+            return
+        if base_spec == "iso_utc":
+            if not isinstance(val, str) or not val.strip():
+                raise ValueError(f"Event payload field {path} must be an ISO-8601 UTC timestamp string")
+            cls._validate_safe_string_value(val, path)
+            try:
+                parsed = parse_iso_utc(val)
+            except ValueError as exc:
+                raise ValueError(f"Event payload field {path} must be a valid ISO-8601 UTC timestamp") from exc
+            if parsed.tzinfo is None or parsed.utcoffset() is None:
+                raise ValueError(f"Event payload field {path} must be timezone-aware")
+            return
+        if base_spec == "sha256_hex":
+            if not isinstance(val, str) or not cls._SHA256_HEX_RE.fullmatch(val):
+                raise ValueError(f"Event payload field {path} must be a 64-character lowercase SHA-256 hex digest")
+            return
+        if base_spec == "str_list":
+            if not isinstance(val, (list, tuple)):
+                raise ValueError(f"Event payload field {path} must be a list of strings")
+            for idx, item in enumerate(val):
+                if not isinstance(item, str):
+                    raise ValueError(f"Event payload field {path}[{idx}] must be a string")
+                cls._validate_safe_string_value(item, f"{path}[{idx}]", max_len=512)
+            return
+        raise ValueError(f"Unsupported event schema field type: {spec}")
+
+    @classmethod
+    def _resolve_payload_schema(cls, event_type: str, payload: Mapping[str, Any]) -> dict[str, str]:
+        if event_type == "advisor.paper_position.updated.v1":
+            change = payload.get("change")
+            if not isinstance(change, str) or change not in cls._PAPER_POSITION_UPDATE_SCHEMAS:
+                raise ValueError(f"Unsupported paper_position.updated change variant: {change!r}")
+            return cls._PAPER_POSITION_UPDATE_SCHEMAS[change]
+        schema = cls._EVENT_PAYLOAD_SCHEMAS.get(event_type)
+        if schema is None:
+            raise ValueError(f"No payload schema registered for event type: {event_type}")
+        return schema
+
+    @classmethod
+    def _validate_event_payload(
+        cls,
+        value: Any,
+        path: str = "payload",
+        *,
+        event_type: str | None = None,
+    ) -> None:
         if isinstance(value, Mapping):
             for key, child in value.items():
                 if not isinstance(key, str):
@@ -564,15 +765,31 @@ class AdvisorDB:
                 if cls._is_secret_key(key):
                     raise ValueError(f"Secret-bearing field is not allowed in event payload: {path}.{key}")
                 cls._validate_event_payload(child, f"{path}.{key}")
+            if event_type is not None:
+                schema = cls._resolve_payload_schema(event_type, value)
+                unexpected = sorted(set(value.keys()) - set(schema.keys()))
+                if unexpected:
+                    raise ValueError(
+                        f"Unexpected fields in {event_type} payload: {', '.join(unexpected)}"
+                    )
+                missing = sorted(set(schema.keys()) - set(value.keys()))
+                if missing:
+                    raise ValueError(
+                        f"Missing required fields in {event_type} payload: {', '.join(missing)}"
+                    )
+                for field_name, field_spec in schema.items():
+                    cls._validate_schema_field(value[field_name], field_spec, f"{path}.{field_name}")
         elif isinstance(value, (list, tuple)):
             for index, child in enumerate(value):
                 cls._validate_event_payload(child, f"{path}[{index}]")
+        elif isinstance(value, str):
+            cls._validate_safe_string_value(value, path, max_len=512)
 
     @classmethod
-    def _event_payload_json(cls, payload: Any) -> str:
+    def _event_payload_json(cls, payload: Any, *, event_type: str | None = None) -> str:
         if not isinstance(payload, Mapping):
             raise ValueError("Advisor event payload must be a JSON object")
-        cls._validate_event_payload(payload)
+        cls._validate_event_payload(payload, event_type=event_type)
         try:
             encoded = json.dumps(
                 dict(payload),
@@ -630,7 +847,7 @@ class AdvisorDB:
             if not isinstance(value, str) or not value.strip() or len(value) > 256:
                 raise ValueError(f"event {name} must be null or a non-empty string of at most 256 characters")
             optional_values.append(value.strip())
-        payload_json = cls._event_payload_json(event.payload)
+        payload_json = cls._event_payload_json(event.payload, event_type=event.event_type)
         return (
             event_id,
             event.event_type,
@@ -682,6 +899,30 @@ class AdvisorDB:
                 (values[7], values[11]),
             ).fetchone()
             if row is not None:
+                existing_identity = (
+                    str(row["event_type"]),
+                    int(row["schema_version"]),
+                    str(row["aggregate_type"]),
+                    str(row["aggregate_id"]),
+                    str(row["actor"]),
+                    row["correlation_id"],
+                    row["causation_id"],
+                    str(row["payload_json"]),
+                )
+                incoming_identity = (
+                    values[1],
+                    values[2],
+                    values[3],
+                    values[4],
+                    values[8],
+                    values[9],
+                    values[10],
+                    values[12],
+                )
+                if existing_identity != incoming_identity:
+                    raise EventIdempotencyConflictError(
+                        f"Idempotency key conflict for source={values[7]!r} key={values[11]!r}"
+                    )
                 return self._event_row_to_dict(row)
         row = self.conn.execute(
             "SELECT * FROM advisor_events WHERE event_id = ?",

@@ -6,10 +6,10 @@ Updated: 2026-12-13
 
 Repository: https://github.com/trngtrn91/btc-perp-aios  
 Active implementation branch: `feat/personal-trading-os-foundation`  
-Draft PR: https://github.com/trngtrn91/btc-perp-aios/pull/1  
-Latest known implementation commit before this handoff: `b7018ca5dd5141e109fed2a2f806b509bd4a4e3b`
+PR: https://github.com/trngtrn91/btc-perp-aios/pull/1  
+Latest known implementation commit before this handoff: `08b0a003d8db6cdca01af01a330886bc279ff387`
 
-The event-ledger foundation has been implemented on the feature branch. The PR is still **draft and not merged**. GitHub Actions passed for the implementation commit: Python test suite, TypeScript strict lint, and web Node tests. Re-check the live PR and branch head before relying on this status.
+The event-ledger foundation has been implemented and hardened on the feature branch. PR #1 is currently **open and ready for review (not draft, not merged)**. Re-check the live PR, branch head, and CI checks before relying on this status.
 
 ## Product direction
 
@@ -51,7 +51,7 @@ Important implementation boundaries:
 3. Read and obey `AGENTS.md`. Work only in an isolated Git worktree; never develop on `main`.
 4. Perform a fresh-context review of the event-ledger diff across correctness, readability, architecture, security, performance, and chaos resilience. Verify that all event writes describing Advisor DB mutations share the same transaction.
 5. Run the relevant tests and full regression suite. Do not claim browser verification was performed; this feature has no UI changes.
-6. Fix only substantiated findings within the approved scope. Keep PR #1 draft until review is complete and the user explicitly authorizes the next shipping step. Do not merge without explicit user approval.
+6. Fix only substantiated findings within the approved scope. Do not merge PR #1 without explicit user approval.
 7. Once this foundation is accepted, propose the next feature spec before coding. A likely next milestone is a Strategy Health Monitor / quantitative research laboratory (walk-forward validation, Monte Carlo, regime attribution, parameter sensitivity, trade attribution, and execution-quality analysis), but do not assume its scope is approved.
 
 ## Frozen boundaries
