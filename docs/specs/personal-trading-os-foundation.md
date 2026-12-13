@@ -1,6 +1,6 @@
 # Feature Spec: Personal Trading OS Foundation — Event Ledger
 
-**Status:** Draft — awaiting human approval  
+**Status:** Approved — implementation in progress  
 **Branch:** `feat/personal-trading-os-foundation`  
 **Product mode:** Personal, single operator  
 **Execution mode:** Semi-automated; live exchange execution is out of scope for this feature  
@@ -182,6 +182,19 @@ Before the planning stage, inspect the current branch and identify the smallest 
 - Rollback means disabling producers while retaining the event table and recorded history.
 - Do not drop the event table or delete event history during rollback.
 - No live-trading or exchange-execution feature flag is introduced by this work.
+
+## Implementation notes
+
+The approved first implementation uses `AdvisorDB` in `advisor/storage.py` as the event ledger owner.
+
+Implemented event families:
+- Signal recorded and graded.
+- External intelligence recorded (metadata and URL hash only; no raw excerpt).
+- Manual execution card created.
+- Brief generated and delivery status changed.
+- Paper position opened, updated (pyramid leg, trail change, funding), and closed.
+
+The ledger exposes typed append and bounded read methods, uses source-scoped idempotency, and protects rows with SQLite update/delete triggers. Domain-state writes and their events share the existing Advisor DB transaction. The ledger does not backfill old rows, expose an HTTP endpoint, or authorize exchange execution.
 
 ## 14. Open decisions for approval
 
