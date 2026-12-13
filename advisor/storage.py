@@ -786,13 +786,53 @@ class AdvisorDB:
                 "SELECT id FROM advisor_signals WHERE source_chat_id = ? AND source_message_id = ?",
                 (str(source_chat_id), str(source_message_id)),
             ).fetchone()
-            return int(row["id"]), inserted
+            signal_id = int(row["id"])
+            if inserted:
+                correlation_id = f"signal:{signal_id}"
+                event_base = {
+                    "signal_id": signal_id,
+                    "source_type": source_type,
+                    "symbol": parsed_signal.symbol,
+                    "direction": parsed_signal.direction,
+                    "grade": grade,
+                    "confidence": float(parsed_signal.confidence),
+                    "created_at_utc": to_iso_utc(created_at_utc),
+                    "expires_at_utc": to_iso_utc(expires_at_utc),
+                }
+                self._append_event_on_connection(AdvisorEvent(
+                    event_type="advisor.signal.recorded.v1",
+                    aggregate_type="signal",
+                    aggregate_id=str(signal_id),
+                    occurred_at_utc=created_at_utc,
+                    source="advisor.storage",
+                    actor="system",
+                    correlation_id=correlation_id,
+                    idempotency_key=f"signal:{source_chat_id}:{source_message_id}:recorded",
+                    payload=event_base,
+                ))
+                self._append_event_on_connection(AdvisorEvent(
+                    event_type="advisor.signal.graded.v1",
+                    aggregate_type="signal",
+                    aggregate_id=str(signal_id),
+                    occurred_at_utc=created_at_utc,
+                    source="advisor.storage",
+                    actor="system",
+                    correlation_id=correlation_id,
+                    idempotency_key=f"signal:{source_chat_id}:{source_message_id}:graded",
+                    payload={
+                        "signal_id": signal_id,
+                        "grade": grade,
+                        "reject_reasons": list(reject_reasons),
+                        "confidence": float(parsed_signal.confidence),
+                    },
+                ))
+            return signal_id, inserted
 
     def record_manual_card(
         self, card: ManualExecutionCard, signal_id: int, rendered_text: str
     ) -> str:
         with self._lock, self.conn:
-            self.conn.execute(
+            cur = self.conn.execute(
                 """
                 INSERT OR IGNORE INTO advisor_manual_cards (
                     card_id, signal_id, symbol, direction,
@@ -836,6 +876,30 @@ class AdvisorDB:
                     to_iso_utc(card.expires_at_utc),
                 ),
             )
+            if cur.rowcount > 0:
+                self._append_event_on_connection(AdvisorEvent(
+                    event_type="advisor.manual_card.created.v1",
+                    aggregate_type="manual_card",
+                    aggregate_id=card.card_id,
+                    occurred_at_utc=card.created_at_utc,
+                    source="advisor.storage",
+                    actor="system",
+                    correlation_id=f"signal:{signal_id}",
+                    idempotency_key=f"manual-card:{card.card_id}:created",
+                    payload={
+                        "card_id": card.card_id,
+                        "signal_id": int(signal_id),
+                        "symbol": card.symbol,
+                        "direction": card.direction,
+                        "entry_low": float(card.entry_low),
+                        "entry_high": float(card.entry_high),
+                        "initial_stop": float(card.initial_stop),
+                        "risk_usdt": float(card.risk_usdt),
+                        "full_notional_usdt": float(card.full_notional_usdt),
+                        "created_at_utc": to_iso_utc(card.created_at_utc),
+                        "expires_at_utc": to_iso_utc(card.expires_at_utc),
+                    },
+                ))
         return card.card_id
 
     def mark_card_delivered(
@@ -909,7 +973,30 @@ class AdvisorDB:
                 "SELECT id FROM advisor_intel_items WHERE source_chat_id = ? AND source_message_id = ?",
                 (str(source_chat_id), str(source_message_id)),
             ).fetchone()
-            return int(row["id"]), inserted
+            intel_id = int(row["id"])
+            if inserted:
+                self._append_event_on_connection(AdvisorEvent(
+                    event_type="advisor.intel.recorded.v1",
+                    aggregate_type="intel",
+                    aggregate_id=str(intel_id),
+                    occurred_at_utc=created_at_utc,
+                    source="advisor.storage",
+                    actor="system",
+                    idempotency_key=f"intel:{source_chat_id}:{source_message_id}:recorded",
+                    payload={
+                        "intel_id": intel_id,
+                        "source_type": source_type,
+                        "source_url": source_url,
+                        "canonical_url_hash": url_hash,
+                        "ticker": ticker,
+                        "bias": bias,
+                        "timeframe": timeframe,
+                        "parser_backend": parser_backend,
+                        "created_at_utc": to_iso_utc(created_at_utc),
+                        "expires_at_utc": to_iso_utc(expires_at_utc),
+                    },
+                ))
+            return intel_id, inserted
 
     def list_recent_signals(self, since_utc: datetime, now_utc: datetime) -> list[dict[str, Any]]:
         with self._lock:
@@ -999,6 +1086,7 @@ class AdvisorDB:
             if existing is not None:
                 if existing["status"] == "SENT":
                     return int(existing["id"])
+                previous_status = str(existing["status"])
                 self.conn.execute(
                     """
                     UPDATE advisor_briefs
@@ -1022,7 +1110,31 @@ class AdvisorDB:
                         brief_date_ict,
                     ),
                 )
-                return int(existing["id"])
+                brief_id = int(existing["id"])
+                if previous_status != status:
+                    event_type = (
+                        "advisor.brief.delivery_status_changed.v1"
+                        if status in {"SENT", "FAILED"} or previous_status in {"SENT", "FAILED"}
+                        else "advisor.brief.generated.v1"
+                    )
+                    self._append_event_on_connection(AdvisorEvent(
+                        event_type=event_type,
+                        aggregate_type="brief",
+                        aggregate_id=str(brief_id),
+                        occurred_at_utc=sent_at_utc or scheduled_for_utc,
+                        source="advisor.storage",
+                        actor="system",
+                        idempotency_key=f"brief:{brief_date_ict}:status:{status}",
+                        payload={
+                            "brief_id": brief_id,
+                            "brief_date_ict": brief_date_ict,
+                            "previous_status": previous_status,
+                            "status": status,
+                            "scheduled_for_utc": sched_iso,
+                            "sent_at_utc": sent_iso,
+                        },
+                    ))
+                return brief_id
 
             cur = self.conn.execute(
                 """
@@ -1047,7 +1159,25 @@ class AdvisorDB:
                     error_text,
                 ),
             )
-            return int(cur.lastrowid or 0)
+            brief_id = int(cur.lastrowid or 0)
+            self._append_event_on_connection(AdvisorEvent(
+                event_type="advisor.brief.generated.v1",
+                aggregate_type="brief",
+                aggregate_id=str(brief_id),
+                occurred_at_utc=sent_at_utc or scheduled_for_utc,
+                source="advisor.storage",
+                actor="system",
+                idempotency_key=f"brief:{brief_date_ict}:status:{status}",
+                payload={
+                    "brief_id": brief_id,
+                    "brief_date_ict": brief_date_ict,
+                    "previous_status": None,
+                    "status": status,
+                    "scheduled_for_utc": sched_iso,
+                    "sent_at_utc": sent_iso,
+                },
+            ))
+            return brief_id
 
     def get_kv(self, key: str, default: Any = None) -> Any:
         with self._lock:
