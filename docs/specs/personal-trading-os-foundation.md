@@ -1,6 +1,6 @@
 # Feature Spec: Personal Trading OS Foundation — Event Ledger
 
-**Status:** Approved — implementation in progress  
+**Status:** Approved — implementation complete, pending review  
 **Branch:** `feat/personal-trading-os-foundation`  
 **Product mode:** Personal, single operator  
 **Execution mode:** Semi-automated; live exchange execution is out of scope for this feature  
