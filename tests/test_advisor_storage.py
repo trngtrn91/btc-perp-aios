@@ -13,6 +13,7 @@ from engine.storage.db import StateDB
 from advisor.config import ict_tz, load_config, load_dotenv
 from advisor.market_context import MarketContextProvider
 from advisor.models import (
+    AdvisorEvent,
     CoreStateSnapshot,
     ManualExecutionCard,
     ParsedSignal,
@@ -949,6 +950,197 @@ class TestAdvisorStorage(unittest.TestCase):
             # Re-opening DB is idempotent
             db2 = AdvisorDB(db_path)
             db2.close()
+
+
+class TestAdvisorEventLedger(unittest.TestCase):
+    def _event(self, key: str | None = None, *, payload: dict | None = None) -> AdvisorEvent:
+        return AdvisorEvent(
+            event_type="advisor.signal.recorded.v1",
+            aggregate_type="signal",
+            aggregate_id=f"signal-{key or 'one'}",
+            occurred_at_utc=datetime(2026, 12, 13, 12, 0, tzinfo=timezone.utc),
+            source="test",
+            actor="system",
+            payload=payload if payload is not None else {"symbol": "BTCUSDT", "direction": "LONG"},
+            idempotency_key=key,
+        )
+
+    def test_event_ledger_schema_migrates_existing_database_without_losing_rows(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "advisor.sqlite"
+            db = AdvisorDB(path)
+            db.record_signal(
+                source_type="CLI",
+                source_chat_id="test-chat",
+                source_message_id="existing-1",
+                raw_text="BTC long",
+                parsed_signal=ParsedSignal(is_trade_signal=True, symbol="BTCUSDT", direction="LONG"),
+                grade="PASS",
+                reject_reasons=[],
+                market_snapshot={},
+                created_at_utc=datetime(2026, 12, 13, tzinfo=timezone.utc),
+                expires_at_utc=datetime(2026, 12, 14, tzinfo=timezone.utc),
+            )
+            db.close()
+
+            reopened = AdvisorDB(path)
+            try:
+                self.assertIsNotNone(reopened.conn.execute(
+                    "SELECT 1 FROM advisor_signals WHERE source_message_id = 'existing-1'"
+                ).fetchone())
+                self.assertIsNotNone(reopened.conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='advisor_events'"
+                ).fetchone())
+                reopened.close()
+                reopened = AdvisorDB(path)
+                self.assertEqual(
+                    reopened.conn.execute("SELECT COUNT(*) FROM advisor_events").fetchone()[0],
+                    0,
+                )
+            finally:
+                reopened.close()
+
+    def test_append_event_round_trip_and_sequence_order(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = AdvisorDB(Path(tmp) / "advisor.sqlite")
+            try:
+                first = db.append_event(self._event("first"))
+                second = db.append_event(self._event("second"))
+                self.assertEqual(first["event_type"], "advisor.signal.recorded.v1")
+                self.assertEqual(first["payload"], {"symbol": "BTCUSDT", "direction": "LONG"})
+                self.assertIsNotNone(first["recorded_at_utc"])
+                self.assertLess(first["sequence"], second["sequence"])
+                self.assertEqual(db.get_event(first["event_id"]), first)
+                self.assertEqual(
+                    [item["event_id"] for item in db.list_events(limit=1)],
+                    [second["event_id"]],
+                )
+                self.assertEqual(
+                    [item["event_id"] for item in db.list_aggregate_events("signal", "signal-first")],
+                    [first["event_id"]],
+                )
+            finally:
+                db.close()
+
+    def test_event_idempotency_is_scoped_by_source_and_key(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = AdvisorDB(Path(tmp) / "advisor.sqlite")
+            try:
+                first = db.append_event(self._event("retry-1"))
+                duplicate = db.append_event(self._event("retry-1", payload={"different": True}))
+                self.assertEqual(first["event_id"], duplicate["event_id"])
+                self.assertEqual(duplicate["payload"], first["payload"])
+                self.assertEqual(
+                    db.conn.execute("SELECT COUNT(*) FROM advisor_events").fetchone()[0],
+                    1,
+                )
+            finally:
+                db.close()
+
+    def test_invalid_event_envelopes_and_secret_payload_keys_are_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = AdvisorDB(Path(tmp) / "advisor.sqlite")
+            try:
+                with self.assertRaises(ValueError):
+                    db.append_event(AdvisorEvent(
+                        event_type="unknown.event.v1",
+                        aggregate_type="signal",
+                        aggregate_id="s1",
+                        occurred_at_utc=datetime(2026, 12, 13, tzinfo=timezone.utc),
+                        source="test",
+                        actor="system",
+                        payload={},
+                    ))
+                with self.assertRaises(ValueError):
+                    db.append_event(self._event("secret", payload={"api_key": "do-not-store"}))
+                with self.assertRaises(ValueError):
+                    db.append_event(self._event("naive", payload={"at": "ok"}).__class__(
+                        event_type="advisor.signal.recorded.v1",
+                        aggregate_type="signal",
+                        aggregate_id="naive",
+                        occurred_at_utc=datetime(2026, 12, 13),
+                        source="test",
+                        actor="system",
+                        payload={},
+                    ))
+                with self.assertRaises(ValueError):
+                    db.list_events(limit=501)
+            finally:
+                db.close()
+
+    def test_batch_append_is_atomic_and_event_rows_are_immutable(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = AdvisorDB(Path(tmp) / "advisor.sqlite")
+            try:
+                duplicate_id = "c3b7e34b-0d8c-4e7b-8d75-8b4e2f90c6b1"
+                first = AdvisorEvent(
+                    event_type="advisor.signal.recorded.v1",
+                    aggregate_type="signal",
+                    aggregate_id="first",
+                    occurred_at_utc=datetime(2026, 12, 13, tzinfo=timezone.utc),
+                    source="test",
+                    actor="system",
+                    payload={},
+                    event_id=duplicate_id,
+                )
+                second = AdvisorEvent(
+                    event_type="advisor.signal.recorded.v1",
+                    aggregate_type="signal",
+                    aggregate_id="second",
+                    occurred_at_utc=datetime(2026, 12, 13, tzinfo=timezone.utc),
+                    source="test",
+                    actor="system",
+                    payload={},
+                    event_id=duplicate_id,
+                )
+                with self.assertRaises(sqlite3.IntegrityError):
+                    db.append_events([first, second])
+                self.assertEqual(db.conn.execute("SELECT COUNT(*) FROM advisor_events").fetchone()[0], 0)
+
+                stored = db.append_event(self._event("immutable"))
+                with self.assertRaises(sqlite3.IntegrityError):
+                    db.conn.execute(
+                        "UPDATE advisor_events SET actor='operator' WHERE event_id=?",
+                        (stored["event_id"],),
+                    )
+                db.conn.rollback()
+                with self.assertRaises(sqlite3.IntegrityError):
+                    db.conn.execute(
+                        "DELETE FROM advisor_events WHERE event_id=?",
+                        (stored["event_id"],),
+                    )
+                db.conn.rollback()
+            finally:
+                db.close()
+
+    def test_concurrent_event_writers_preserve_unique_sequences(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = AdvisorDB(Path(tmp) / "advisor.sqlite")
+            failures: list[Exception] = []
+
+            def writer(worker: int) -> None:
+                try:
+                    for index in range(10):
+                        db.append_event(self._event(f"worker-{worker}-{index}"))
+                except Exception as exc:
+                    failures.append(exc)
+
+            threads = [threading.Thread(target=writer, args=(worker,)) for worker in range(4)]
+            try:
+                for thread in threads:
+                    thread.start()
+                for thread in threads:
+                    thread.join()
+                self.assertEqual(failures, [])
+                rows = db.conn.execute(
+                    "SELECT sequence FROM advisor_events ORDER BY sequence"
+                ).fetchall()
+                sequences = [int(row["sequence"]) for row in rows]
+                self.assertEqual(len(sequences), 40)
+                self.assertEqual(len(set(sequences)), 40)
+                self.assertEqual(sequences, sorted(sequences))
+            finally:
+                db.close()
 
 
 if __name__ == "__main__":
