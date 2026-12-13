@@ -789,6 +789,9 @@ class AdvisorDB:
             signal_id = int(row["id"])
             if inserted:
                 correlation_id = f"signal:{signal_id}"
+                source_message_key = hashlib.sha256(
+                    f"{source_chat_id}:{source_message_id}".encode("utf-8")
+                ).hexdigest()
                 event_base = {
                     "signal_id": signal_id,
                     "source_type": source_type,
@@ -807,7 +810,7 @@ class AdvisorDB:
                     source="advisor.storage",
                     actor="system",
                     correlation_id=correlation_id,
-                    idempotency_key=f"signal:{source_chat_id}:{source_message_id}:recorded",
+                    idempotency_key=f"signal:{source_message_key}:recorded",
                     payload=event_base,
                 ))
                 self._append_event_on_connection(AdvisorEvent(
@@ -818,7 +821,7 @@ class AdvisorDB:
                     source="advisor.storage",
                     actor="system",
                     correlation_id=correlation_id,
-                    idempotency_key=f"signal:{source_chat_id}:{source_message_id}:graded",
+                    idempotency_key=f"signal:{source_message_key}:graded",
                     payload={
                         "signal_id": signal_id,
                         "grade": grade,
@@ -975,6 +978,9 @@ class AdvisorDB:
             ).fetchone()
             intel_id = int(row["id"])
             if inserted:
+                source_message_key = hashlib.sha256(
+                    f"{source_chat_id}:{source_message_id}".encode("utf-8")
+                ).hexdigest()
                 self._append_event_on_connection(AdvisorEvent(
                     event_type="advisor.intel.recorded.v1",
                     aggregate_type="intel",
@@ -982,7 +988,7 @@ class AdvisorDB:
                     occurred_at_utc=created_at_utc,
                     source="advisor.storage",
                     actor="system",
-                    idempotency_key=f"intel:{source_chat_id}:{source_message_id}:recorded",
+                    idempotency_key=f"intel:{source_message_key}:recorded",
                     payload={
                         "intel_id": intel_id,
                         "source_type": source_type,
