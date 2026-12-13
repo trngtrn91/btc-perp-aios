@@ -3,7 +3,7 @@
   "spec": "docs/specs/personal-trading-os-foundation.md",
   "branch": "feat/personal-trading-os-foundation",
   "worktree": "../btc-perp-aios-personal-trading-os",
-  "status": "implementation-review",
+  "status": "ready-for-review",
   "constraints": {
     "single_operator": true,
     "live_execution": false,
@@ -63,7 +63,8 @@
         "docs/specs/personal-trading-os-foundation.slices.json"
       ],
       "verify_cmd": "python -m unittest discover -s tests -p 'test_*.py' -v",
-      "status": "in-progress"
+      "status": "complete",
+      "ci": "passed"
     }
   ]
 }
