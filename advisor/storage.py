@@ -420,6 +420,17 @@ class AdvisorDB:
                 f"Foreign key check failed after advisor_paper_positions migration: {fk_violations}"
             )
 
+    def checkpoint_wal(self, mode: str = "TRUNCATE") -> tuple[int, int, int]:
+        """Run a SQLite WAL checkpoint (`PASSIVE`, `FULL`, `RESTART`, or `TRUNCATE`) under lock."""
+        clean_mode = str(mode or "TRUNCATE").strip().upper()
+        if clean_mode not in {"PASSIVE", "FULL", "RESTART", "TRUNCATE"}:
+            raise ValueError(f"Unsupported WAL checkpoint mode: {mode}")
+        with self._lock:
+            row = self.conn.execute(f"PRAGMA wal_checkpoint({clean_mode});").fetchone()
+            if row is None:
+                return (0, 0, 0)
+            return (int(row[0] or 0), int(row[1] or 0), int(row[2] or 0))
+
     def close(self) -> None:
         with self._lock:
             self.conn.close()
@@ -2205,3 +2216,42 @@ class ReadOnlyCoreReader:
                 }
             )
         return skips
+
+    def load_latest_scan_timestamp(self) -> datetime | None:
+        """Read-only timestamp of latest paper scan (`paper_scan_latest.json` or `paper_bar_audits`)."""
+        candidates: list[datetime] = []
+        scan_latest = self._read_json_optional(self.core_data_dir / "cache" / "paper_scan_latest.json")
+        if isinstance(scan_latest, dict):
+            raw_ts = scan_latest.get("scanned_at_utc")
+            if raw_ts:
+                try:
+                    candidates.append(parse_iso_utc(str(raw_ts)))
+                except ValueError:
+                    pass
+
+        if self.state_db_path.is_file():
+            try:
+                conn = self._connect_ro()
+                try:
+                    for table_name in ("paper_bar_audits", "paper_cycles"):
+                        if not self._table_exists(conn, table_name):
+                            continue
+                        if self._table_has_column(conn, table_name, "is_sample"):
+                            row = conn.execute(
+                                f"SELECT MAX(scanned_at_utc) AS ts FROM {table_name} WHERE is_sample = 0"
+                            ).fetchone()
+                        else:
+                            row = conn.execute(
+                                f"SELECT MAX(scanned_at_utc) AS ts FROM {table_name}"
+                            ).fetchone()
+                        if row is not None and row["ts"]:
+                            try:
+                                candidates.append(parse_iso_utc(str(row["ts"])))
+                            except ValueError:
+                                pass
+                finally:
+                    conn.close()
+            except Exception:
+                pass
+
+        return max(candidates) if candidates else None

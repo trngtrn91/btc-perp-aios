@@ -54,6 +54,10 @@ _SAFE_USER_MESSAGE_PREFIXES = (
     "🟢 OPENED ·",
     "🟢 LEG ADDED ·",
     "🔴 CLOSED ·",
+    "⚠️ PAPER DAEMON STALE",
+    "✅ PAPER DAEMON RECOVERED",
+    "📘 OPEN POSITIONS",
+    "📊 ADVISOR STATS",
 )
 _SILENCED_DIAGNOSTIC_HEADER_RE = re.compile(
     r"^(?:\[[^\]]+\]\s*)?(?:CORE SCAN\s*\|\s*STALE BAR SKIPPED|[A-Z0-9]{2,20}\s*\|\s*(?:STALE_BAR_MISSED_CLOSE|ADVERSE_QUOTE_DRIFT_SKIP)\b)",
@@ -709,11 +713,19 @@ class DropBoxBotService:
                 if latest_brief
                 else "none"
             )
+            cal_warn = ""
+            if hasattr(self.market_provider, "calendar_coverage_days"):
+                days_left, max_date = self.market_provider.calendar_coverage_days(now)
+                if days_left is None:
+                    cal_warn = "\n⚠️ Macro calendar missing/empty; refresh config/macro_calendar.json"
+                elif days_left < 14.0:
+                    day_lbl = "EXPIRED" if days_left < 0.0 else f"in {int(days_left)}d"
+                    cal_warn = f"\n⚠️ Macro calendar coverage {day_lbl} ({max_date}); refresh config/macro_calendar.json"
             self.bot_client.send_message(
                 chat_id,
                 f"STATUS | {snap.strategy_version} ({snap.source})\n"
                 f"Equity: ${snap.equity_usdt:,.2f} | Open: {len(snap.open_positions)} | CB Locked: {snap.cb_locked}\n"
-                f"Active Intel: {len(active_intel)} | Latest Brief: {brief_status}",
+                f"Active Intel: {len(active_intel)} | Latest Brief: {brief_status}{cal_warn}",
             )
             return
 

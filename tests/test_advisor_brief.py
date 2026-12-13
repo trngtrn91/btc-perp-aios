@@ -400,6 +400,25 @@ class TestAdvisorBrief(unittest.TestCase):
             finally:
                 db.close()
 
+    def test_brief_warns_when_macro_calendar_coverage_under_14_days(self) -> None:
+        class _ExpiringContextProvider(_FakeContextProvider):
+            def calendar_coverage_days(self, now_utc: datetime | None = None) -> tuple[float | None, str | None]:
+                _ = now_utc
+                return 6.0, "2027-01-27"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = AdvisorDB(Path(tmp) / "advisor.sqlite")
+            try:
+                builder = PreNycBriefBuilder(
+                    db=db,
+                    core_reader=_FakeCoreReader(),
+                    market_provider=_ExpiringContextProvider(),
+                )
+                payload = builder.build(now_utc=datetime(2027, 1, 21, 12, 15, tzinfo=timezone.utc))
+                self.assertIn("Macro calendar coverage expires in 6d (2027-01-27)", payload.rendered_text)
+            finally:
+                db.close()
+
 
 if __name__ == "__main__":
     unittest.main()

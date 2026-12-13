@@ -285,6 +285,7 @@ async def _run_daemon_async(config: AdvisorConfig) -> None:
             allowed_user_id=config.allowed_user_id,
             repo_root=config.repo_root,
             position_monitor=monitor,
+            heartbeat_max_age_min=config.paper_heartbeat_max_age_min,
         )
         tasks = [
             supervise_async_task(

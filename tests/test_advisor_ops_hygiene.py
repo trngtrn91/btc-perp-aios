@@ -63,6 +63,65 @@ class TestAdvisorOpsHygiene(unittest.TestCase):
         max_dt = max(datetime.fromisoformat(ts.replace("Z", "+00:00")) for ts in timestamps)
         self.assertGreaterEqual(max_dt, datetime(2027, 6, 1, tzinfo=timezone.utc))
 
+    def test_advisor_config_defaults_and_env_overrides(self) -> None:
+        from advisor.config import load_config
+
+        cfg_default = load_config(env={})
+        self.assertTrue(cfg_default.auto_pyramid)
+        self.assertEqual(cfg_default.paper_heartbeat_max_age_min, 270)
+
+        cfg_custom = load_config(
+            env={
+                "ADVISOR_AUTO_PYRAMID": "false",
+                "ADVISOR_PAPER_HEARTBEAT_MAX_AGE_MIN": "30",
+            }
+        )
+        self.assertFalse(cfg_custom.auto_pyramid)
+        self.assertEqual(cfg_custom.paper_heartbeat_max_age_min, 60)
+
+        cli_src = (REPO_ROOT / "advisor" / "cli.py").read_text(encoding="utf-8")
+        self.assertIn("heartbeat_max_age_min=config.paper_heartbeat_max_age_min", cli_src)
+
+    def test_advisor_db_checkpoint_wal_and_calendar_coverage_days(self) -> None:
+        import tempfile
+        from advisor.market_context import MarketContextProvider
+        from advisor.storage import AdvisorDB
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = AdvisorDB(root / "advisor.sqlite")
+            try:
+                res = db.checkpoint_wal("TRUNCATE")
+                self.assertEqual(len(res), 3)
+            finally:
+                db.close()
+
+            cal = root / "cal.json"
+            cal.write_text(
+                json.dumps(
+                    {
+                        "blackout_before_min": 60,
+                        "blackout_after_min": 30,
+                        "caution_before_min": 240,
+                        "events": [
+                            {
+                                "name": "Test FOMC",
+                                "region": "US",
+                                "impact": "TIER_1",
+                                "timestamp_utc": "2027-01-20T19:00:00Z",
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            prov = MarketContextProvider(cal)
+            days_left, max_date = prov.calendar_coverage_days(
+                now_utc=datetime(2027, 1, 10, 19, 0, tzinfo=timezone.utc)
+            )
+            self.assertAlmostEqual(float(days_left or 0.0), 10.0, places=2)
+            self.assertEqual(max_date, "2027-01-20")
+
 
 if __name__ == "__main__":
     unittest.main()

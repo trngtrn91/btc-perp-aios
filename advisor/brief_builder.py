@@ -161,6 +161,22 @@ class PreNycBriefBuilder:
         else:
             next_ev_str = "None scheduled"
 
+        calendar_warning_line: str | None = None
+        if hasattr(self.market_provider, "calendar_coverage_days"):
+            days_left, max_cal_date = self.market_provider.calendar_coverage_days(now)
+            if days_left is None:
+                calendar_warning_line = (
+                    "  ↳ ⚠️ Macro calendar coverage missing/empty — refresh config/macro_calendar.json"
+                )
+            elif days_left < 0.0:
+                calendar_warning_line = (
+                    f"  ↳ ⚠️ Macro calendar coverage expired ({max_cal_date}) — refresh config/macro_calendar.json"
+                )
+            elif days_left < 14.0:
+                calendar_warning_line = (
+                    f"  ↳ ⚠️ Macro calendar coverage expires in {int(days_left)}d ({max_cal_date}) — refresh config/macro_calendar.json"
+                )
+
         # Collect Core-6 live snapshots
         market_snapshots: dict[str, dict[str, Any]] = {}
         valid_snaps: list[tuple[str, dict[str, Any]]] = []
@@ -244,8 +260,10 @@ class PreNycBriefBuilder:
             DIVIDER,
             f"• Macro Gate: {macro.get('regime', 'ALLOW')} ({float(macro.get('size_multiplier', 1.0)):.1f}x)",
             f"  ↳ Next Tier-1: {next_ev_str}",
-            f"• Trend (Core-6): {trend_summary}",
         ]
+        if calendar_warning_line:
+            sec1_lines.append(calendar_warning_line)
+        sec1_lines.append(f"• Trend (Core-6): {trend_summary}")
         if failed_syms:
             sec1_lines.append(f"  ↳ Unavailable: {', '.join(failed_syms)}")
         sec1_lines.extend(

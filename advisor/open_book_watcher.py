@@ -11,7 +11,7 @@ from typing import Any, Literal, Protocol
 
 from engine.strategy.playbooks import PlaybookConfig, default_primary_playbook, load_enabled_playbooks
 
-from advisor.models import parse_iso_utc
+from advisor.models import parse_iso_utc, to_iso_utc
 from advisor.position_monitor import AdvisorPositionMonitor
 from advisor.storage import AdvisorDB, OPEN_BOOK_WATCHER_KV_KEY, ReadOnlyCoreReader
 
@@ -332,6 +332,9 @@ class OpenBookWatcher:
         repo_root: Path | None = None,
         playbooks: tuple[PlaybookConfig, ...] | None = None,
         position_monitor: AdvisorPositionMonitor | None = None,
+        heartbeat_max_age_min: int | None = None,
+        wal_checkpoint_interval_sec: float = 3600.0,
+        counterfactual_evaluator: Any = None,
     ) -> None:
         self.db = db
         self.core_reader = core_reader
@@ -340,6 +343,12 @@ class OpenBookWatcher:
         self.repo_root = repo_root
         self._explicit_playbooks = playbooks
         self.position_monitor = position_monitor
+        self._heartbeat_max_age_min: int | None = (
+            max(60, int(heartbeat_max_age_min)) if heartbeat_max_age_min is not None else None
+        )
+        self._wal_checkpoint_interval_sec = max(60.0, float(wal_checkpoint_interval_sec))
+        self._last_wal_checkpoint_utc: datetime | None = None
+        self.counterfactual_evaluator = counterfactual_evaluator
         self._supports_account_key = "account_key" in inspect.signature(core_reader.load_open_book_state).parameters
 
     def _active_playbooks(self) -> tuple[PlaybookConfig, ...]:
@@ -360,6 +369,8 @@ class OpenBookWatcher:
             "advisor_open": {},
             "advisor_closed_ids": [],
             "stale_bar_alerted_keys": [],
+            "paper_heartbeat_stale_alerted": False,
+            "paper_heartbeat_last_scan_utc": None,
         }
 
     def _load_book_for_playbook(self, account_key: str) -> dict[str, Any]:
@@ -393,6 +404,62 @@ class OpenBookWatcher:
 
         self.db.update_kv_atomic(OPEN_BOOK_WATCHER_KV_KEY, _mut, now_utc=now_utc)
         print(f"[advisor.open_book_watcher] diagnostic skip logged silently: {skip_key}", flush=True)
+
+    def _maybe_checkpoint_wal(self, now: datetime) -> None:
+        if not hasattr(self.db, "checkpoint_wal"):
+            return
+        if (
+            self._last_wal_checkpoint_utc is not None
+            and (now - self._last_wal_checkpoint_utc).total_seconds() < self._wal_checkpoint_interval_sec
+        ):
+            return
+        try:
+            self.db.checkpoint_wal("TRUNCATE")
+            self._last_wal_checkpoint_utc = now
+        except Exception as exc:
+            print(f"[advisor.open_book_watcher] WAL checkpoint error: {exc}", flush=True)
+
+    def _check_paper_heartbeat(self, prev: Mapping[str, Any], now: datetime) -> None:
+        if self._heartbeat_max_age_min is None:
+            return
+        if not hasattr(self.core_reader, "load_latest_scan_timestamp"):
+            return
+        latest_ts = self.core_reader.load_latest_scan_timestamp()
+        if latest_ts is None:
+            return
+        age_min = (now - latest_ts).total_seconds() / 60.0
+        was_alerted = bool(prev.get("paper_heartbeat_stale_alerted", False))
+        latest_iso = to_iso_utc(latest_ts)
+        if age_min > self._heartbeat_max_age_min and not was_alerted:
+            msg = (
+                f"⚠️ PAPER DAEMON STALE | Last scan {latest_ts.strftime('%Y-%m-%d %H:%M')} UTC "
+                f"({age_min / 60.0:.1f}h ago · threshold {self._heartbeat_max_age_min / 60.0:.1f}h). "
+                "Check run-paper-daemon / cron."
+            )
+            if self.bot_client is not None and self.allowed_user_id:
+                self.bot_client.send_message(self.allowed_user_id, msg)
+
+            def _set_stale(current: Any) -> dict[str, Any]:
+                st = dict(current) if isinstance(current, dict) else self._empty_state()
+                st["initialized"] = True
+                st["paper_heartbeat_stale_alerted"] = True
+                st["paper_heartbeat_last_scan_utc"] = latest_iso
+                return st
+
+            self.db.update_kv_atomic(OPEN_BOOK_WATCHER_KV_KEY, _set_stale, now_utc=now)
+        elif age_min <= self._heartbeat_max_age_min and was_alerted:
+            msg = f"✅ PAPER DAEMON RECOVERED | Fresh scan at {latest_ts.strftime('%Y-%m-%d %H:%M')} UTC."
+            if self.bot_client is not None and self.allowed_user_id:
+                self.bot_client.send_message(self.allowed_user_id, msg)
+
+            def _clear_stale(current: Any) -> dict[str, Any]:
+                st = dict(current) if isinstance(current, dict) else self._empty_state()
+                st["initialized"] = True
+                st["paper_heartbeat_stale_alerted"] = False
+                st["paper_heartbeat_last_scan_utc"] = latest_iso
+                return st
+
+            self.db.update_kv_atomic(OPEN_BOOK_WATCHER_KV_KEY, _clear_stale, now_utc=now)
 
     def _commit_event(
         self,
@@ -526,9 +593,18 @@ class OpenBookWatcher:
                     [str(pos["position_id"]) for pos in advisor_closed_list if pos.get("position_id")]
                 ),
                 "stale_bar_alerted_keys": _cap_closed_ids(stale_keys, limit=MAX_TRACKED_STALE_BAR_KEYS),
+                "paper_heartbeat_stale_alerted": False,
+                "paper_heartbeat_last_scan_utc": None,
             }
             self.db.set_kv(OPEN_BOOK_WATCHER_KV_KEY, baseline, now)
             return []
+
+        self._maybe_checkpoint_wal(now)
+        assert isinstance(prev, dict)
+        try:
+            self._check_paper_heartbeat(prev, now)
+        except Exception as exc:
+            print(f"[advisor.open_book_watcher] heartbeat check error: {exc}", flush=True)
 
         swept_closed_ids: set[str] = set()
         if self.position_monitor is not None:
