@@ -968,20 +968,134 @@ class TestAdvisorEventLedger(unittest.TestCase):
     def test_event_ledger_schema_migrates_existing_database_without_losing_rows(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "advisor.sqlite"
-            db = AdvisorDB(path)
-            db.record_signal(
-                source_type="CLI",
-                source_chat_id="test-chat",
-                source_message_id="existing-1",
-                raw_text="BTC long",
-                parsed_signal=ParsedSignal(is_trade_signal=True, symbol="BTCUSDT", direction="LONG"),
-                grade="PASS",
-                reject_reasons=[],
-                market_snapshot={},
-                created_at_utc=datetime(2026, 12, 13, tzinfo=timezone.utc),
-                expires_at_utc=datetime(2026, 12, 14, tzinfo=timezone.utc),
+            raw = sqlite3.connect(str(path))
+            raw.executescript(
+                """
+                CREATE TABLE advisor_signals (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    source_type TEXT NOT NULL CHECK (source_type IN ('TELETHON', 'DROPBOX', 'CLI')),
+                    source_chat_id TEXT NOT NULL,
+                    source_chat_name TEXT NOT NULL DEFAULT '',
+                    source_message_id TEXT NOT NULL,
+                    raw_text TEXT NOT NULL,
+                    parsed_json TEXT NOT NULL,
+                    symbol TEXT,
+                    direction TEXT CHECK (direction IN ('LONG', 'SHORT') OR direction IS NULL),
+                    grade TEXT NOT NULL CHECK (grade IN ('PASS', 'REJECT', 'IGNORED', 'NEEDS_SL')),
+                    reject_reasons_json TEXT NOT NULL DEFAULT '[]',
+                    market_snapshot_json TEXT NOT NULL DEFAULT '{}',
+                    confidence REAL NOT NULL DEFAULT 0.0,
+                    created_at_utc TEXT NOT NULL,
+                    expires_at_utc TEXT NOT NULL,
+                    UNIQUE (source_chat_id, source_message_id)
+                );
+                CREATE TABLE advisor_manual_cards (
+                    card_id TEXT PRIMARY KEY,
+                    signal_id INTEGER NOT NULL REFERENCES advisor_signals(id) ON DELETE CASCADE,
+                    symbol TEXT NOT NULL,
+                    direction TEXT NOT NULL CHECK (direction IN ('LONG', 'SHORT')),
+                    entry_low REAL NOT NULL,
+                    entry_high REAL NOT NULL,
+                    entry_ref REAL NOT NULL,
+                    initial_stop REAL NOT NULL,
+                    sl_distance_pct REAL NOT NULL,
+                    atr14_pct REAL NOT NULL,
+                    suggested_leverage REAL NOT NULL,
+                    est_liq_price REAL NOT NULL,
+                    equity_snapshot_usdt REAL NOT NULL,
+                    risk_pct_applied REAL NOT NULL,
+                    macro_size_mult REAL NOT NULL,
+                    funding_size_mult REAL NOT NULL DEFAULT 1.0,
+                    warnings_json TEXT NOT NULL DEFAULT '[]',
+                    risk_usdt REAL NOT NULL,
+                    full_notional_usdt REAL NOT NULL,
+                    full_qty REAL NOT NULL,
+                    leg1_notional_usdt REAL NOT NULL,
+                    leg1_qty REAL NOT NULL,
+                    leg1_margin_usdt REAL NOT NULL,
+                    pyramid_legs_json TEXT NOT NULL,
+                    rendered_text TEXT NOT NULL,
+                    delivered_to_telegram INTEGER NOT NULL DEFAULT 0,
+                    telegram_message_id TEXT,
+                    delivered_at_utc TEXT,
+                    created_at_utc TEXT NOT NULL,
+                    expires_at_utc TEXT NOT NULL
+                );
+                CREATE TABLE advisor_intel_items (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    source_type TEXT NOT NULL CHECK (source_type IN ('X', 'YOUTUBE', 'NOTE')),
+                    source_chat_id TEXT NOT NULL,
+                    source_message_id TEXT NOT NULL,
+                    source_url TEXT NOT NULL,
+                    canonical_url_hash TEXT NOT NULL,
+                    ticker TEXT NOT NULL,
+                    bias TEXT NOT NULL CHECK (bias IN ('BULLISH', 'BEARISH', 'NEUTRAL', 'MIXED')),
+                    key_levels_json TEXT NOT NULL DEFAULT '[]',
+                    timeframe TEXT NOT NULL DEFAULT '4H',
+                    summary TEXT NOT NULL,
+                    parser_backend TEXT NOT NULL,
+                    raw_excerpt TEXT NOT NULL DEFAULT '',
+                    created_at_utc TEXT NOT NULL,
+                    expires_at_utc TEXT NOT NULL,
+                    UNIQUE (source_chat_id, source_message_id)
+                );
+                CREATE TABLE advisor_briefs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    brief_date_ict TEXT NOT NULL UNIQUE,
+                    scheduled_for_utc TEXT NOT NULL,
+                    sent_at_utc TEXT,
+                    status TEXT NOT NULL CHECK (status IN ('DRY_RUN', 'SENT', 'FAILED')),
+                    market_snapshot_json TEXT NOT NULL,
+                    engine_snapshot_json TEXT NOT NULL,
+                    included_signal_ids_json TEXT NOT NULL,
+                    included_intel_ids_json TEXT NOT NULL,
+                    rendered_text TEXT NOT NULL,
+                    telegram_message_id TEXT,
+                    error_text TEXT
+                );
+                CREATE TABLE advisor_paper_positions (
+                    position_id TEXT PRIMARY KEY,
+                    card_id TEXT UNIQUE NOT NULL,
+                    signal_id INTEGER,
+                    symbol TEXT NOT NULL,
+                    direction TEXT NOT NULL CHECK (direction IN ('LONG', 'SHORT')),
+                    status TEXT NOT NULL CHECK (status IN ('OPEN', 'CLOSED_MANUAL', 'CLOSED_SL', 'CLOSED_LIQ', 'CLOSED_TP', 'CLOSED_TRAIL')),
+                    entry_price REAL NOT NULL,
+                    initial_stop REAL NOT NULL,
+                    trail_stop REAL NOT NULL,
+                    extreme_price REAL,
+                    last_trail_bar_ms INTEGER,
+                    est_liq_price REAL NOT NULL,
+                    leverage REAL NOT NULL,
+                    legs_filled INTEGER NOT NULL CHECK (legs_filled BETWEEN 1 AND 3),
+                    pyramid_legs_json TEXT NOT NULL,
+                    qty REAL NOT NULL,
+                    notional_usdt REAL NOT NULL,
+                    margin_allocated_usdt REAL NOT NULL,
+                    risk_usdt REAL NOT NULL,
+                    fees_paid_usdt REAL NOT NULL DEFAULT 0.0,
+                    funding_paid_usdt REAL NOT NULL DEFAULT 0.0,
+                    last_funding_ms INTEGER,
+                    opened_at_utc TEXT NOT NULL,
+                    closed_at_utc TEXT,
+                    exit_price REAL,
+                    exit_reason TEXT,
+                    realized_pnl_usdt REAL,
+                    realized_r_multiple REAL
+                );
+                INSERT INTO advisor_signals (
+                    source_type, source_chat_id, source_chat_name, source_message_id,
+                    raw_text, parsed_json, symbol, direction, grade,
+                    reject_reasons_json, market_snapshot_json, confidence, created_at_utc, expires_at_utc
+                ) VALUES (
+                    'CLI', 'test-chat', 'CLI', 'existing-1',
+                    'BTC long', '{}', 'BTCUSDT', 'LONG', 'PASS',
+                    '[]', '{}', 0.9, '2026-12-13T00:00:00+00:00', '2026-12-14T00:00:00+00:00'
+                );
+                """
             )
-            db.close()
+            raw.commit()
+            raw.close()
 
             reopened = AdvisorDB(path)
             try:
@@ -991,12 +1105,53 @@ class TestAdvisorEventLedger(unittest.TestCase):
                 self.assertIsNotNone(reopened.conn.execute(
                     "SELECT 1 FROM sqlite_master WHERE type='table' AND name='advisor_events'"
                 ).fetchone())
+                indexes = {
+                    r["name"]
+                    for r in reopened.conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='advisor_events'"
+                    ).fetchall()
+                }
+                self.assertTrue({
+                    "idx_advisor_events_occurred",
+                    "idx_advisor_events_type",
+                    "idx_advisor_events_aggregate",
+                    "idx_advisor_events_correlation",
+                    "idx_advisor_events_idempotency",
+                }.issubset(indexes))
+                triggers = {
+                    r["name"]
+                    for r in reopened.conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name='advisor_events'"
+                    ).fetchall()
+                }
+                self.assertEqual(triggers, {"advisor_events_no_update", "advisor_events_no_delete"})
+                # No historical backfill
+                self.assertEqual(
+                    reopened.conn.execute("SELECT COUNT(*) FROM advisor_events").fetchone()[0],
+                    0,
+                )
+
+                reopened.record_signal(
+                    source_type="CLI",
+                    source_chat_id="test-chat",
+                    source_message_id="new-1",
+                    raw_text="ETH long",
+                    parsed_signal=ParsedSignal(is_trade_signal=True, symbol="ETHUSDT", direction="LONG"),
+                    grade="PASS",
+                    reject_reasons=[],
+                    market_snapshot={},
+                    created_at_utc=datetime(2026, 12, 13, 1, tzinfo=timezone.utc),
+                    expires_at_utc=datetime(2026, 12, 14, 1, tzinfo=timezone.utc),
+                )
                 reopened.close()
                 reopened = AdvisorDB(path)
                 self.assertEqual(
                     reopened.conn.execute("SELECT COUNT(*) FROM advisor_events").fetchone()[0],
                     2,
                 )
+                self.assertIsNotNone(reopened.conn.execute(
+                    "SELECT 1 FROM advisor_signals WHERE source_message_id = 'existing-1'"
+                ).fetchone())
             finally:
                 reopened.close()
 
@@ -1004,9 +1159,30 @@ class TestAdvisorEventLedger(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             db = AdvisorDB(Path(tmp) / "advisor.sqlite")
             try:
-                first = db.append_event(self._event("first"))
+                bangkok = timezone(timedelta(hours=7))
+                non_utc = datetime(2026, 12, 13, 19, 30, tzinfo=bangkok)
+                first = db.append_event(AdvisorEvent(
+                    event_type="advisor.signal.recorded.v1",
+                    aggregate_type="signal",
+                    aggregate_id="signal-first",
+                    occurred_at_utc=non_utc,
+                    source="test.producer",
+                    actor="operator",
+                    payload={"symbol": "BTCUSDT", "direction": "LONG"},
+                    schema_version=1,
+                    correlation_id="corr-1",
+                    causation_id="cause-1",
+                    idempotency_key="first",
+                ))
                 second = db.append_event(self._event("second"))
                 self.assertEqual(first["event_type"], "advisor.signal.recorded.v1")
+                self.assertEqual(first["schema_version"], 1)
+                self.assertEqual(first["source"], "test.producer")
+                self.assertEqual(first["actor"], "operator")
+                self.assertEqual(first["correlation_id"], "corr-1")
+                self.assertEqual(first["causation_id"], "cause-1")
+                self.assertEqual(first["idempotency_key"], "first")
+                self.assertEqual(first["occurred_at_utc"], "2026-12-13T12:30:00+00:00")
                 self.assertEqual(first["payload"], {"symbol": "BTCUSDT", "direction": "LONG"})
                 self.assertIsNotNone(first["recorded_at_utc"])
                 self.assertLess(first["sequence"], second["sequence"])
@@ -1028,11 +1204,32 @@ class TestAdvisorEventLedger(unittest.TestCase):
             try:
                 first = db.append_event(self._event("retry-1"))
                 duplicate = db.append_event(self._event("retry-1", payload={"different": True}))
+                trimmed = db.append_event(self._event(" retry-1 "))
                 self.assertEqual(first["event_id"], duplicate["event_id"])
+                self.assertEqual(first["event_id"], trimmed["event_id"])
                 self.assertEqual(duplicate["payload"], first["payload"])
+
+                # Same key under a different source creates a separate event
+                other_source = db.append_event(AdvisorEvent(
+                    event_type="advisor.signal.recorded.v1",
+                    aggregate_type="signal",
+                    aggregate_id="signal-retry-1",
+                    occurred_at_utc=datetime(2026, 12, 13, 12, 0, tzinfo=timezone.utc),
+                    source="other-source",
+                    actor="system",
+                    payload={"symbol": "BTCUSDT"},
+                    idempotency_key="retry-1",
+                ))
+                self.assertNotEqual(first["event_id"], other_source["event_id"])
+
+                # Null idempotency_key allows multiple events from the same source
+                no_key_1 = db.append_event(self._event(None))
+                no_key_2 = db.append_event(self._event(None))
+                self.assertNotEqual(no_key_1["event_id"], no_key_2["event_id"])
+
                 self.assertEqual(
                     db.conn.execute("SELECT COUNT(*) FROM advisor_events").fetchone()[0],
-                    1,
+                    4,
                 )
             finally:
                 db.close()
@@ -1041,22 +1238,91 @@ class TestAdvisorEventLedger(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             db = AdvisorDB(Path(tmp) / "advisor.sqlite")
             try:
+                now = datetime(2026, 12, 13, tzinfo=timezone.utc)
                 with self.assertRaises(ValueError):
                     db.append_event(AdvisorEvent(
                         event_type="unknown.event.v1",
                         aggregate_type="signal",
                         aggregate_id="s1",
-                        occurred_at_utc=datetime(2026, 12, 13, tzinfo=timezone.utc),
+                        occurred_at_utc=now,
                         source="test",
                         actor="system",
                         payload={},
                     ))
-                with self.assertRaises(ValueError):
-                    db.append_event(self._event("secret", payload={"api_key": "do-not-store"}))
+                for bad_secret in (
+                    {"api_key": "do-not-store"},
+                    {"binance_api_key": "x"},
+                    {"api_secret": "x"},
+                    {"botToken": "x"},
+                    {"accessToken": "x"},
+                    {"telegram_bot_token": "x"},
+                    {"private_key": "x"},
+                    {"session_string": "x"},
+                    {"nested": [{"auth_token": "x"}]},
+                ):
+                    with self.assertRaises(ValueError, msg=f"Expected rejection for {bad_secret}"):
+                        db.append_event(self._event("secret", payload=bad_secret))
+
+                # Legitimate domain payload keys must still be allowed
+                allowed = db.append_event(self._event(
+                    "safe-keys",
+                    payload={"symbol": "BTCUSDT", "token_symbol": "BTC", "status": "PASS"},
+                ))
+                self.assertEqual(allowed["payload"]["token_symbol"], "BTC")
+
                 with self.assertRaises(ValueError):
                     db.append_event(self._event("non-string-key", payload={1: "not-json-object"}))
                 with self.assertRaises(ValueError):
-                    db.append_event(self._event("naive", payload={"at": "ok"}).__class__(
+                    db.append_event(self._event("oversized", payload={"blob": "x" * (65 * 1024)}))
+                for bad_payload in (["not-an-object"], "raw-string", 123):
+                    with self.assertRaises(ValueError):
+                        db.append_event(self._event("bad-type", payload=bad_payload))  # type: ignore[arg-type]
+                for bad_float in (float("nan"), float("inf")):
+                    with self.assertRaises(ValueError):
+                        db.append_event(self._event("bad-float", payload={"price": bad_float}))
+
+                for bad_ver in (0, -1, True, 2):
+                    with self.assertRaises(ValueError):
+                        db.append_event(AdvisorEvent(
+                            event_type="advisor.signal.recorded.v1",
+                            schema_version=bad_ver,  # type: ignore[arg-type]
+                            aggregate_type="signal",
+                            aggregate_id="s1",
+                            occurred_at_utc=now,
+                            source="test",
+                            actor="system",
+                            payload={},
+                        ))
+
+                with self.assertRaises(ValueError):
+                    db.append_event(AdvisorEvent(
+                        event_type="advisor.signal.recorded.v1",
+                        aggregate_type="signal",
+                        aggregate_id="s1",
+                        occurred_at_utc=now,
+                        source="test",
+                        actor="system",
+                        payload={},
+                        event_id="not-a-uuid",
+                    ))
+
+                for field_name in ("aggregate_type", "aggregate_id", "source", "actor", "correlation_id", "causation_id", "idempotency_key"):
+                    for bad_val in ("   ", "x" * 257):
+                        kwargs: dict = {
+                            "event_type": "advisor.signal.recorded.v1",
+                            "aggregate_type": "signal",
+                            "aggregate_id": "s1",
+                            "occurred_at_utc": now,
+                            "source": "test",
+                            "actor": "system",
+                            "payload": {},
+                        }
+                        kwargs[field_name] = bad_val
+                        with self.assertRaises(ValueError):
+                            db.append_event(AdvisorEvent(**kwargs))
+
+                with self.assertRaises(ValueError):
+                    db.append_event(AdvisorEvent(
                         event_type="advisor.signal.recorded.v1",
                         aggregate_type="signal",
                         aggregate_id="naive",
@@ -1067,6 +1333,89 @@ class TestAdvisorEventLedger(unittest.TestCase):
                     ))
                 with self.assertRaises(ValueError):
                     db.list_events(limit=501)
+                for bad_limit in (0, -1, True):
+                    with self.assertRaises(ValueError):
+                        db.list_events(limit=bad_limit)  # type: ignore[arg-type]
+                for bad_cursor in (0, -1, True):
+                    with self.assertRaises(ValueError):
+                        db.list_events(before_sequence=bad_cursor)  # type: ignore[arg-type]
+                    with self.assertRaises(ValueError):
+                        db.list_aggregate_events("signal", "s1", after_sequence=bad_cursor)  # type: ignore[arg-type]
+
+                # Whitespace normalization on correlation_id
+                corr_ev = db.append_event(AdvisorEvent(
+                    event_type="advisor.signal.recorded.v1",
+                    aggregate_type="signal",
+                    aggregate_id="s-corr",
+                    occurred_at_utc=now,
+                    source="test",
+                    actor="system",
+                    payload={},
+                    correlation_id=" c-trimmed ",
+                    causation_id=" cause-trimmed ",
+                ))
+                self.assertEqual(corr_ev["correlation_id"], "c-trimmed")
+                self.assertEqual(corr_ev["causation_id"], "cause-trimmed")
+                self.assertEqual(
+                    [e["event_id"] for e in db.list_events(correlation_id="c-trimmed")],
+                    [corr_ev["event_id"]],
+                )
+
+                # append_events rejects running inside an unrelated open transaction
+                db.conn.execute("BEGIN IMMEDIATE")
+                try:
+                    with self.assertRaises(RuntimeError):
+                        db.append_events([self._event("inside-tx")])
+                finally:
+                    db.conn.rollback()
+            finally:
+                db.close()
+
+    def test_event_queries_support_filters_and_cursor_pagination(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = AdvisorDB(Path(tmp) / "advisor.sqlite")
+            now = datetime(2026, 12, 13, 12, 0, tzinfo=timezone.utc)
+            try:
+                events = [
+                    db.append_event(AdvisorEvent(
+                        event_type="advisor.signal.recorded.v1" if i % 2 == 0 else "advisor.signal.graded.v1",
+                        aggregate_type="signal",
+                        aggregate_id="sig-10" if i < 3 else "sig-20",
+                        occurred_at_utc=now,
+                        source="test",
+                        actor="system",
+                        payload={"idx": i},
+                        correlation_id="wf-a" if i in (0, 2, 4) else "wf-b",
+                    ))
+                    for i in range(5)
+                ]
+                page1 = db.list_events(limit=2)
+                self.assertEqual([e["payload"]["idx"] for e in page1], [4, 3])
+                page2 = db.list_events(limit=2, before_sequence=page1[-1]["sequence"])
+                self.assertEqual([e["payload"]["idx"] for e in page2], [2, 1])
+                page3 = db.list_events(limit=2, before_sequence=page2[-1]["sequence"])
+                self.assertEqual([e["payload"]["idx"] for e in page3], [0])
+
+                self.assertEqual(
+                    [e["payload"]["idx"] for e in db.list_events(event_type="advisor.signal.graded.v1")],
+                    [3, 1],
+                )
+                self.assertEqual(
+                    [e["payload"]["idx"] for e in db.list_events(aggregate_type="signal", aggregate_id="sig-20")],
+                    [4, 3],
+                )
+                self.assertEqual(
+                    [e["payload"]["idx"] for e in db.list_events(correlation_id="wf-a")],
+                    [4, 2, 0],
+                )
+
+                agg_p1 = db.list_aggregate_events("signal", "sig-10", limit=2)
+                self.assertEqual([e["payload"]["idx"] for e in agg_p1], [0, 1])
+                agg_p2 = db.list_aggregate_events(
+                    "signal", "sig-10", limit=2, after_sequence=agg_p1[-1]["sequence"]
+                )
+                self.assertEqual([e["payload"]["idx"] for e in agg_p2], [2])
+                self.assertEqual(len(events), 5)
             finally:
                 db.close()
 
@@ -1117,15 +1466,36 @@ class TestAdvisorEventLedger(unittest.TestCase):
 
     def test_concurrent_event_writers_preserve_unique_sequences(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            db = AdvisorDB(Path(tmp) / "advisor.sqlite")
+            db_path = Path(tmp) / "advisor.sqlite"
+            db = AdvisorDB(db_path)
             failures: list[Exception] = []
+            shared_ids: dict[int, set[str]] = {k: set() for k in range(5)}
+            shared_lock = threading.Lock()
+            barrier = threading.Barrier(4)
 
             def writer(worker: int) -> None:
+                worker_db = AdvisorDB(db_path)
                 try:
+                    barrier.wait()
+                    for k in range(5):
+                        shared_ev = worker_db.append_event(AdvisorEvent(
+                            event_type="advisor.signal.recorded.v1",
+                            aggregate_type="signal",
+                            aggregate_id=f"shared-{k}",
+                            occurred_at_utc=datetime(2026, 12, 13, 12, 0, tzinfo=timezone.utc),
+                            source="concurrent-shared",
+                            actor="system",
+                            payload={"worker": worker, "k": k},
+                            idempotency_key=f"shared-key-{k}",
+                        ))
+                        with shared_lock:
+                            shared_ids[k].add(shared_ev["event_id"])
                     for index in range(10):
-                        db.append_event(self._event(f"worker-{worker}-{index}"))
+                        worker_db.append_event(self._event(f"worker-{worker}-{index}"))
                 except Exception as exc:
                     failures.append(exc)
+                finally:
+                    worker_db.close()
 
             threads = [threading.Thread(target=writer, args=(worker,)) for worker in range(4)]
             try:
@@ -1134,13 +1504,210 @@ class TestAdvisorEventLedger(unittest.TestCase):
                 for thread in threads:
                     thread.join()
                 self.assertEqual(failures, [])
+                for k in range(5):
+                    self.assertEqual(len(shared_ids[k]), 1)
+                self.assertEqual(
+                    db.conn.execute(
+                        "SELECT COUNT(*) FROM advisor_events WHERE source='concurrent-shared'"
+                    ).fetchone()[0],
+                    5,
+                )
                 rows = db.conn.execute(
                     "SELECT sequence FROM advisor_events ORDER BY sequence"
                 ).fetchall()
                 sequences = [int(row["sequence"]) for row in rows]
-                self.assertEqual(len(sequences), 40)
-                self.assertEqual(len(set(sequences)), 40)
+                self.assertEqual(len(sequences), 45)
+                self.assertEqual(len(set(sequences)), 45)
                 self.assertEqual(sequences, sorted(sequences))
+            finally:
+                db.close()
+
+    def test_brief_lifecycle_and_concurrent_status_transitions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "advisor.sqlite"
+            db = AdvisorDB(db_path)
+            now = datetime(2026, 12, 13, 12, 0, tzinfo=timezone.utc)
+            try:
+                # Direct SENT on fresh date emits generated + delivery_status_changed with causation chain
+                b_sent = db.record_brief(
+                    brief_date_ict="2026-12-10",
+                    scheduled_for_utc=now,
+                    sent_at_utc=now,
+                    status="SENT",
+                    market_snapshot={},
+                    engine_snapshot={},
+                    included_signal_ids=[],
+                    included_intel_ids=[],
+                    rendered_text="sent directly",
+                    telegram_message_id="m1",
+                )
+                sent_events = db.list_aggregate_events("brief", str(b_sent))
+                self.assertEqual(
+                    [e["event_type"] for e in sent_events],
+                    ["advisor.brief.generated.v1", "advisor.brief.delivery_status_changed.v1"],
+                )
+                self.assertEqual(sent_events[0]["correlation_id"], "brief:2026-12-10")
+                self.assertEqual(sent_events[1]["correlation_id"], "brief:2026-12-10")
+                self.assertEqual(sent_events[1]["causation_id"], sent_events[0]["event_id"])
+                self.assertEqual(sent_events[1]["payload"]["status"], "SENT")
+
+                # Direct FAILED -> SENT emits 3 events
+                b_fail = db.record_brief(
+                    brief_date_ict="2026-12-11",
+                    scheduled_for_utc=now,
+                    sent_at_utc=None,
+                    status="FAILED",
+                    market_snapshot={},
+                    engine_snapshot={},
+                    included_signal_ids=[],
+                    included_intel_ids=[],
+                    rendered_text="failed first",
+                    error_text="network",
+                )
+                db.record_brief(
+                    brief_date_ict="2026-12-11",
+                    scheduled_for_utc=now,
+                    sent_at_utc=now + timedelta(minutes=2),
+                    status="SENT",
+                    market_snapshot={},
+                    engine_snapshot={},
+                    included_signal_ids=[],
+                    included_intel_ids=[],
+                    rendered_text="sent retry",
+                    telegram_message_id="m2",
+                )
+                fail_events = db.list_aggregate_events("brief", str(b_fail))
+                self.assertEqual(
+                    [(e["event_type"], e["payload"]["previous_status"], e["payload"]["status"]) for e in fail_events],
+                    [
+                        ("advisor.brief.generated.v1", None, "FAILED"),
+                        ("advisor.brief.delivery_status_changed.v1", None, "FAILED"),
+                        ("advisor.brief.delivery_status_changed.v1", "FAILED", "SENT"),
+                    ],
+                )
+
+                # Revisit cycle DRY_RUN -> DRY_RUN (no extra event) -> FAILED -> DRY_RUN -> SENT -> DRY_RUN (no-op)
+                b_revisit = db.record_brief(
+                    brief_date_ict="2026-12-12",
+                    scheduled_for_utc=now,
+                    sent_at_utc=None,
+                    status="DRY_RUN",
+                    market_snapshot={},
+                    engine_snapshot={},
+                    included_signal_ids=[],
+                    included_intel_ids=[],
+                    rendered_text="dry 1",
+                )
+                db.record_brief(
+                    brief_date_ict="2026-12-12",
+                    scheduled_for_utc=now,
+                    sent_at_utc=None,
+                    status="DRY_RUN",
+                    market_snapshot={},
+                    engine_snapshot={},
+                    included_signal_ids=[],
+                    included_intel_ids=[],
+                    rendered_text="dry 2",
+                )
+                db.record_brief(
+                    brief_date_ict="2026-12-12",
+                    scheduled_for_utc=now,
+                    sent_at_utc=None,
+                    status="FAILED",
+                    market_snapshot={},
+                    engine_snapshot={},
+                    included_signal_ids=[],
+                    included_intel_ids=[],
+                    rendered_text="failed",
+                    error_text="timeout",
+                )
+                db.record_brief(
+                    brief_date_ict="2026-12-12",
+                    scheduled_for_utc=now,
+                    sent_at_utc=None,
+                    status="DRY_RUN",
+                    market_snapshot={},
+                    engine_snapshot={},
+                    included_signal_ids=[],
+                    included_intel_ids=[],
+                    rendered_text="dry 3",
+                )
+                db.record_brief(
+                    brief_date_ict="2026-12-12",
+                    scheduled_for_utc=now,
+                    sent_at_utc=now,
+                    status="SENT",
+                    market_snapshot={},
+                    engine_snapshot={},
+                    included_signal_ids=[],
+                    included_intel_ids=[],
+                    rendered_text="sent final",
+                    telegram_message_id="m3",
+                )
+                db.record_brief(
+                    brief_date_ict="2026-12-12",
+                    scheduled_for_utc=now,
+                    sent_at_utc=None,
+                    status="FAILED",
+                    market_snapshot={},
+                    engine_snapshot={},
+                    included_signal_ids=[],
+                    included_intel_ids=[],
+                    rendered_text="ignored fail after sent",
+                    error_text="late",
+                )
+                revisit_events = db.list_aggregate_events("brief", str(b_revisit))
+                self.assertEqual(
+                    [(e["event_type"], e["payload"]["previous_status"], e["payload"]["status"]) for e in revisit_events],
+                    [
+                        ("advisor.brief.generated.v1", None, "DRY_RUN"),
+                        ("advisor.brief.delivery_status_changed.v1", "DRY_RUN", "FAILED"),
+                        ("advisor.brief.delivery_status_changed.v1", "FAILED", "DRY_RUN"),
+                        ("advisor.brief.delivery_status_changed.v1", "DRY_RUN", "SENT"),
+                    ],
+                )
+
+                # Multi-connection concurrent brief updates never emit events after SENT
+                statuses = ["DRY_RUN", "FAILED", "SENT", "DRY_RUN", "FAILED", "DRY_RUN"]
+                barrier = threading.Barrier(len(statuses))
+                errors: list[Exception] = []
+
+                def brief_worker(st: str) -> None:
+                    wdb = AdvisorDB(db_path)
+                    try:
+                        barrier.wait()
+                        wdb.record_brief(
+                            brief_date_ict="2026-12-14",
+                            scheduled_for_utc=now,
+                            sent_at_utc=now if st == "SENT" else None,
+                            status=st,
+                            market_snapshot={},
+                            engine_snapshot={},
+                            included_signal_ids=[],
+                            included_intel_ids=[],
+                            rendered_text=f"brief-{st}",
+                            telegram_message_id="m4" if st == "SENT" else None,
+                        )
+                    except Exception as exc:
+                        errors.append(exc)
+                    finally:
+                        wdb.close()
+
+                threads = [threading.Thread(target=brief_worker, args=(st,)) for st in statuses]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join()
+                self.assertEqual(errors, [])
+                row = db.conn.execute(
+                    "SELECT id, status FROM advisor_briefs WHERE brief_date_ict = '2026-12-14'"
+                ).fetchone()
+                assert row is not None
+                self.assertEqual(row["status"], "SENT")
+                conc_events = db.list_aggregate_events("brief", str(row["id"]))
+                sent_indices = [i for i, e in enumerate(conc_events) if e["payload"]["status"] == "SENT" and e["event_type"] == "advisor.brief.delivery_status_changed.v1"]
+                self.assertEqual(len(sent_indices), 1)
+                self.assertEqual(sent_indices[0], len(conc_events) - 1)
             finally:
                 db.close()
 
@@ -1174,6 +1741,7 @@ class TestAdvisorEventLedger(unittest.TestCase):
                     [event["event_type"] for event in signal_events],
                     ["advisor.signal.recorded.v1", "advisor.signal.graded.v1"],
                 )
+                self.assertEqual(signal_events[1]["causation_id"], signal_events[0]["event_id"])
                 self.assertTrue(all("test-chat" not in event["idempotency_key"] for event in signal_events))
 
                 _, duplicate = db.record_signal(
@@ -1326,6 +1894,13 @@ class TestAdvisorEventLedger(unittest.TestCase):
                     last_funding_ms=1797163200000,
                     expected_last_funding_ms=None,
                 )
+                with self.assertRaises(ValueError):
+                    db.apply_paper_position_funding(
+                        position_id,
+                        funding_delta_usdt=-1.25,
+                        last_funding_ms=1797163200000,
+                        expected_last_funding_ms=1797163200000,
+                    )
                 db.close_paper_position(
                     position_id,
                     exit_price=63000.0,
@@ -1347,18 +1922,66 @@ class TestAdvisorEventLedger(unittest.TestCase):
                 self.assertEqual(events[2]["payload"]["change"], "TRAIL_UPDATED")
                 self.assertEqual(events[3]["payload"]["change"], "FUNDING_APPLIED")
                 self.assertEqual(events[4]["payload"]["status"], "CLOSED_MANUAL")
+
+                workflow_events = list(reversed(db.list_events(correlation_id=f"signal:{signal_id}")))
+                self.assertEqual(
+                    [event["event_type"] for event in workflow_events],
+                    [
+                        "advisor.signal.recorded.v1",
+                        "advisor.signal.graded.v1",
+                        "advisor.manual_card.created.v1",
+                        "advisor.paper_position.opened.v1",
+                        "advisor.paper_position.updated.v1",
+                        "advisor.paper_position.updated.v1",
+                        "advisor.paper_position.updated.v1",
+                        "advisor.paper_position.closed.v1",
+                    ],
+                )
             finally:
                 db.close()
 
-    def test_paper_position_event_failure_rolls_back_domain_mutation(self) -> None:
+    def test_all_domain_producers_roll_back_together_on_event_ledger_failure(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             db = AdvisorDB(Path(tmp) / "advisor.sqlite")
             now = datetime(2026, 12, 13, 12, 0, tzinfo=timezone.utc)
             try:
+                original_append = db._append_event_on_connection
+
+                def fail_immediately(_event: AdvisorEvent) -> dict:
+                    raise RuntimeError("simulated ledger write failure")
+
+                # 1. record_signal failing on 2nd event rolls back both advisor_signals and 1st event
+                calls = {"n": 0}
+
+                def fail_second(ev: AdvisorEvent) -> dict:
+                    calls["n"] += 1
+                    if calls["n"] == 2:
+                        raise RuntimeError("simulated second-event failure")
+                    return original_append(ev)
+
+                db._append_event_on_connection = fail_second
+                with self.assertRaisesRegex(RuntimeError, "simulated second-event failure"):
+                    db.record_signal(
+                        source_type="CLI",
+                        source_chat_id="rb-chat",
+                        source_message_id="rb-sig",
+                        raw_text="BTC long",
+                        parsed_signal=ParsedSignal(is_trade_signal=True, symbol="BTCUSDT", direction="LONG"),
+                        grade="PASS",
+                        reject_reasons=[],
+                        market_snapshot={},
+                        created_at_utc=now,
+                        expires_at_utc=now + timedelta(days=1),
+                    )
+                db._append_event_on_connection = original_append
+                self.assertFalse(db.has_signal("rb-chat", "rb-sig"))
+                self.assertEqual(db.conn.execute("SELECT COUNT(*) FROM advisor_events").fetchone()[0], 0)
+
+                # Valid signal for subsequent tests
                 signal_id, _ = db.record_signal(
                     source_type="CLI",
-                    source_chat_id="rollback-chat",
-                    source_message_id="rollback-signal",
+                    source_chat_id="rb-chat",
+                    source_message_id="rb-sig-ok",
                     raw_text="BTC long",
                     parsed_signal=ParsedSignal(is_trade_signal=True, symbol="BTCUSDT", direction="LONG"),
                     grade="PASS",
@@ -1392,6 +2015,7 @@ class TestAdvisorEventLedger(unittest.TestCase):
                     leg1_margin_usdt=100.0,
                     pyramid_legs=(
                         PyramidLeg(leg_num=1, allocation_pct=50, price=60500.0, qty=1000.0 / 60500.0, notional_usdt=1000.0, margin_usdt=100.0),
+                        PyramidLeg(leg_num=2, allocation_pct=30, price=62500.0, qty=600.0 / 62500.0, notional_usdt=600.0, margin_usdt=60.0),
                     ),
                     warnings=(),
                     gate_summary="test fixture",
@@ -1400,13 +2024,82 @@ class TestAdvisorEventLedger(unittest.TestCase):
                     created_at_utc=now,
                     expires_at_utc=now + timedelta(days=1),
                 )
+
+                # 2. record_manual_card rollback
+                db._append_event_on_connection = fail_immediately
+                with self.assertRaises(RuntimeError):
+                    db.record_manual_card(card, signal_id, "card text")
+                db._append_event_on_connection = original_append
+                self.assertIsNone(db.get_manual_card("rollback-card"))
+
+                # 3. record_intel_item rollback
+                db._append_event_on_connection = fail_immediately
+                with self.assertRaises(RuntimeError):
+                    db.record_intel_item(
+                        source_type="X",
+                        source_chat_id="rb-intel-chat",
+                        source_message_id="rb-intel-1",
+                        source_url="https://x.com/a/status/1",
+                        ticker="BTCUSDT",
+                        bias="BULLISH",
+                        key_levels=["60000"],
+                        timeframe="4H",
+                        summary="Summary",
+                        parser_backend="test",
+                        raw_excerpt="raw",
+                        created_at_utc=now,
+                        expires_at_utc=now + timedelta(hours=12),
+                    )
+                db._append_event_on_connection = original_append
+                self.assertEqual(db.list_active_intel(now), [])
+
+                # 4. record_brief INSERT and UPDATE rollback
+                db._append_event_on_connection = fail_immediately
+                with self.assertRaises(RuntimeError):
+                    db.record_brief(
+                        brief_date_ict="2026-12-20",
+                        scheduled_for_utc=now,
+                        sent_at_utc=None,
+                        status="DRY_RUN",
+                        market_snapshot={},
+                        engine_snapshot={},
+                        included_signal_ids=[],
+                        included_intel_ids=[],
+                        rendered_text="fail insert",
+                    )
+                db._append_event_on_connection = original_append
+                self.assertIsNone(db.get_latest_brief())
+
+                db.record_brief(
+                    brief_date_ict="2026-12-20",
+                    scheduled_for_utc=now,
+                    sent_at_utc=None,
+                    status="DRY_RUN",
+                    market_snapshot={},
+                    engine_snapshot={},
+                    included_signal_ids=[],
+                    included_intel_ids=[],
+                    rendered_text="ok dry run",
+                )
+                db._append_event_on_connection = fail_immediately
+                with self.assertRaises(RuntimeError):
+                    db.record_brief(
+                        brief_date_ict="2026-12-20",
+                        scheduled_for_utc=now,
+                        sent_at_utc=now,
+                        status="SENT",
+                        market_snapshot={},
+                        engine_snapshot={},
+                        included_signal_ids=[],
+                        included_intel_ids=[],
+                        rendered_text="fail update",
+                    )
+                db._append_event_on_connection = original_append
+                self.assertFalse(db.has_sent_brief("2026-12-20"))
+
+                # 5. approve_card_to_paper rollback
                 db.record_manual_card(card, signal_id, "card text")
-                original_append = db._append_event_on_connection
-
-                def fail_event(_event: AdvisorEvent) -> dict:
-                    raise RuntimeError("simulated ledger write failure")
-
-                db._append_event_on_connection = fail_event
+                db._append_event_on_connection = fail_immediately
                 with self.assertRaisesRegex(RuntimeError, "simulated ledger write failure"):
                     db.approve_card_to_paper(
                         card.card_id,
@@ -1420,6 +2113,59 @@ class TestAdvisorEventLedger(unittest.TestCase):
                         "SELECT COUNT(*) FROM advisor_events WHERE aggregate_type='paper_position'"
                     ).fetchone()[0],
                     0,
+                )
+
+                # Open valid position and test rollback of pyramid, trail, funding, close
+                pos = db.approve_card_to_paper(
+                    card.card_id,
+                    fill_price=60500.0,
+                    opened_at_utc=now + timedelta(minutes=1),
+                )
+                pid = pos["position_id"]
+
+                db._append_event_on_connection = fail_immediately
+                with self.assertRaises(RuntimeError):
+                    db.add_pyramid_leg(pid, fill_price=62500.0, expected_leg=2)
+                db._append_event_on_connection = original_append
+                after_leg_fail = db.get_paper_position(pid)
+                assert after_leg_fail is not None
+                self.assertEqual(after_leg_fail["legs_filled"], 1)
+
+                db._append_event_on_connection = fail_immediately
+                with self.assertRaises(RuntimeError):
+                    db.update_paper_position_trail(
+                        pid, extreme_price=63000.0, trail_stop=61000.0, last_trail_bar_ms=1797163200000
+                    )
+                db._append_event_on_connection = original_append
+                after_trail_fail = db.get_paper_position(pid)
+                assert after_trail_fail is not None
+                self.assertAlmostEqual(after_trail_fail["trail_stop"], 58000.0)
+                self.assertIsNone(after_trail_fail["last_trail_bar_ms"])
+
+                db._append_event_on_connection = fail_immediately
+                with self.assertRaises(RuntimeError):
+                    db.apply_paper_position_funding(
+                        pid,
+                        funding_delta_usdt=-2.5,
+                        last_funding_ms=1797163200000,
+                        expected_last_funding_ms=None,
+                    )
+                db._append_event_on_connection = original_append
+                after_fund_fail = db.get_paper_position(pid)
+                assert after_fund_fail is not None
+                self.assertAlmostEqual(after_fund_fail["funding_paid_usdt"], 0.0)
+                self.assertIsNone(after_fund_fail["last_funding_ms"])
+
+                db._append_event_on_connection = fail_immediately
+                with self.assertRaises(RuntimeError):
+                    db.close_paper_position(pid, exit_price=62000.0, closed_at_utc=now + timedelta(hours=1))
+                db._append_event_on_connection = original_append
+                after_close_fail = db.get_paper_position(pid)
+                assert after_close_fail is not None
+                self.assertEqual(after_close_fail["status"], "OPEN")
+                self.assertEqual(
+                    len(db.list_aggregate_events("paper_position", pid)),
+                    1,
                 )
             finally:
                 db.close()

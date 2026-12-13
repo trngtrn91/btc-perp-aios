@@ -500,25 +500,60 @@ class AdvisorDB:
             )
 
 
-    EVENT_TYPES = frozenset({
-        "advisor.signal.recorded.v1",
-        "advisor.signal.graded.v1",
-        "advisor.intel.recorded.v1",
-        "advisor.manual_card.created.v1",
-        "advisor.paper_position.opened.v1",
-        "advisor.paper_position.updated.v1",
-        "advisor.paper_position.closed.v1",
-        "advisor.brief.generated.v1",
-        "advisor.brief.delivery_status_changed.v1",
-    })
+    EVENT_TYPE_VERSIONS: dict[str, int] = {
+        "advisor.signal.recorded.v1": 1,
+        "advisor.signal.graded.v1": 1,
+        "advisor.intel.recorded.v1": 1,
+        "advisor.manual_card.created.v1": 1,
+        "advisor.paper_position.opened.v1": 1,
+        "advisor.paper_position.updated.v1": 1,
+        "advisor.paper_position.closed.v1": 1,
+        "advisor.brief.generated.v1": 1,
+        "advisor.brief.delivery_status_changed.v1": 1,
+    }
+    EVENT_TYPES = frozenset(EVENT_TYPE_VERSIONS.keys())
     EVENT_PAGE_MAX = 500
     EVENT_PAYLOAD_MAX_BYTES = 64 * 1024
     _EVENT_SECRET_KEYS = frozenset({
-        "api_key", "apikey", "bot_token", "gemini_api_key", "access_token",
-        "refresh_token", "password", "secret", "cookie", "cookies",
-        "authorization", "telethon_session", "session", "allowed_user_id",
+        "api_key", "apikey", "api_secret", "bot_token", "gemini_api_key",
+        "access_token", "refresh_token", "password", "passwd", "secret",
+        "private_key", "cookie", "cookies", "authorization",
+        "telethon_session", "session", "session_string", "allowed_user_id",
         "private_user_id",
     })
+    _EVENT_SECRET_TOKENS = frozenset({
+        "password", "passwd", "secret", "cookie", "cookies",
+        "authorization", "apikey", "session",
+    })
+    _EVENT_SECRET_SUFFIXES = (
+        "_api_key", "_apikey", "_private_key", "_token", "_secret",
+        "_password", "_passwd", "_cookie", "_cookies", "_session",
+    )
+    _EVENT_SECRET_PREFIXES = (
+        "api_key_", "private_key_", "bot_token_", "access_token_",
+        "refresh_token_", "session_",
+    )
+
+    @classmethod
+    def _normalize_secret_key(cls, key: str) -> str:
+        split_camel = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", key.strip())
+        normalized = re.sub(r"[^a-zA-Z0-9]+", "_", split_camel).strip("_").lower()
+        return normalized
+
+    @classmethod
+    def _is_secret_key(cls, key: str) -> bool:
+        norm = cls._normalize_secret_key(key)
+        if not norm:
+            return False
+        if norm in cls._EVENT_SECRET_KEYS or norm == "token":
+            return True
+        if any(tok in cls._EVENT_SECRET_TOKENS for tok in norm.split("_")):
+            return True
+        if norm.endswith(cls._EVENT_SECRET_SUFFIXES):
+            return True
+        if norm.startswith(cls._EVENT_SECRET_PREFIXES):
+            return True
+        return False
 
     @classmethod
     def _validate_event_payload(cls, value: Any, path: str = "payload") -> None:
@@ -526,8 +561,7 @@ class AdvisorDB:
             for key, child in value.items():
                 if not isinstance(key, str):
                     raise ValueError(f"Event payload object keys must be strings: {path}")
-                normalized = key.strip().lower().replace("-", "_")
-                if normalized in cls._EVENT_SECRET_KEYS:
+                if cls._is_secret_key(key):
                     raise ValueError(f"Secret-bearing field is not allowed in event payload: {path}.{key}")
                 cls._validate_event_payload(child, f"{path}.{key}")
         elif isinstance(value, (list, tuple)):
@@ -557,10 +591,18 @@ class AdvisorDB:
     def _event_values(cls, event: AdvisorEvent) -> tuple[Any, ...]:
         if not isinstance(event, AdvisorEvent):
             raise TypeError("event must be an AdvisorEvent")
-        if event.event_type not in cls.EVENT_TYPES:
+        if event.event_type not in cls.EVENT_TYPE_VERSIONS:
             raise ValueError(f"Unsupported Advisor event type: {event.event_type}")
-        if isinstance(event.schema_version, bool) or not isinstance(event.schema_version, int) or event.schema_version < 1:
-            raise ValueError("event schema_version must be a positive integer")
+        expected_version = cls.EVENT_TYPE_VERSIONS[event.event_type]
+        if (
+            isinstance(event.schema_version, bool)
+            or not isinstance(event.schema_version, int)
+            or event.schema_version < 1
+            or event.schema_version != expected_version
+        ):
+            raise ValueError(
+                f"event schema_version for {event.event_type} must be {expected_version}"
+            )
         for name, value in (
             ("aggregate_type", event.aggregate_type),
             ("aggregate_id", event.aggregate_id),
@@ -576,13 +618,18 @@ class AdvisorDB:
         occurred_at = event.occurred_at_utc
         if not isinstance(occurred_at, datetime) or occurred_at.tzinfo is None or occurred_at.utcoffset() is None:
             raise ValueError("occurred_at_utc must be a timezone-aware datetime")
+        optional_values: list[str | None] = []
         for name, value in (
             ("correlation_id", event.correlation_id),
             ("causation_id", event.causation_id),
             ("idempotency_key", event.idempotency_key),
         ):
-            if value is not None and (not isinstance(value, str) or not value.strip() or len(value) > 256):
+            if value is None:
+                optional_values.append(None)
+                continue
+            if not isinstance(value, str) or not value.strip() or len(value) > 256:
                 raise ValueError(f"event {name} must be null or a non-empty string of at most 256 characters")
+            optional_values.append(value.strip())
         payload_json = cls._event_payload_json(event.payload)
         return (
             event_id,
@@ -594,11 +641,21 @@ class AdvisorDB:
             to_iso_utc(datetime.now(timezone.utc)),
             event.source.strip(),
             event.actor.strip(),
-            event.correlation_id,
-            event.causation_id,
-            event.idempotency_key,
+            optional_values[0],
+            optional_values[1],
+            optional_values[2],
             payload_json,
         )
+
+    @staticmethod
+    def _source_message_key(source_chat_id: str, source_message_id: str) -> str:
+        raw = json.dumps([str(source_chat_id), str(source_message_id)], separators=(",", ":"))
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def _paper_position_correlation_id(position: Mapping[str, Any], position_id: str) -> str:
+        signal_id = position.get("signal_id")
+        return f"signal:{signal_id}" if signal_id is not None else f"paper-position:{position_id}"
 
     @staticmethod
     def _event_row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
@@ -619,10 +676,10 @@ class AdvisorDB:
             """,
             values,
         )
-        if cur.rowcount == 0 and event.idempotency_key is not None:
+        if cur.rowcount == 0 and values[11] is not None:
             row = self.conn.execute(
                 "SELECT * FROM advisor_events WHERE source = ? AND idempotency_key = ?",
-                (event.source.strip(), event.idempotency_key),
+                (values[7], values[11]),
             ).fetchone()
             if row is not None:
                 return self._event_row_to_dict(row)
@@ -704,17 +761,26 @@ class AdvisorDB:
         aggregate_id: str,
         *,
         limit: int = 100,
+        after_sequence: int | None = None,
     ) -> list[dict[str, Any]]:
         if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= self.EVENT_PAGE_MAX:
             raise ValueError(f"event query limit must be between 1 and {self.EVENT_PAGE_MAX}")
+        clauses = ["aggregate_type = ?", "aggregate_id = ?"]
+        params: list[Any] = [aggregate_type, aggregate_id]
+        if after_sequence is not None:
+            if isinstance(after_sequence, bool) or not isinstance(after_sequence, int) or after_sequence < 1:
+                raise ValueError("after_sequence must be a positive integer")
+            clauses.append("sequence > ?")
+            params.append(after_sequence)
+        where_sql = " AND ".join(clauses)
         with self._lock:
             rows = self.conn.execute(
-                """
+                f"""
                 SELECT * FROM advisor_events
-                WHERE aggregate_type = ? AND aggregate_id = ?
+                WHERE {where_sql}
                 ORDER BY sequence ASC LIMIT ?
                 """,
-                (aggregate_type, aggregate_id, limit),
+                (*params, limit),
             ).fetchall()
             return [self._event_row_to_dict(row) for row in rows]
 
@@ -791,9 +857,7 @@ class AdvisorDB:
             signal_id = int(row["id"])
             if inserted:
                 correlation_id = f"signal:{signal_id}"
-                source_message_key = hashlib.sha256(
-                    f"{source_chat_id}:{source_message_id}".encode("utf-8")
-                ).hexdigest()
+                source_message_key = self._source_message_key(source_chat_id, source_message_id)
                 event_base = {
                     "signal_id": signal_id,
                     "source_type": source_type,
@@ -804,7 +868,7 @@ class AdvisorDB:
                     "created_at_utc": to_iso_utc(created_at_utc),
                     "expires_at_utc": to_iso_utc(expires_at_utc),
                 }
-                self._append_event_on_connection(AdvisorEvent(
+                recorded_event = self._append_event_on_connection(AdvisorEvent(
                     event_type="advisor.signal.recorded.v1",
                     aggregate_type="signal",
                     aggregate_id=str(signal_id),
@@ -823,6 +887,7 @@ class AdvisorDB:
                     source="advisor.storage",
                     actor="system",
                     correlation_id=correlation_id,
+                    causation_id=recorded_event["event_id"],
                     idempotency_key=f"signal:{source_message_key}:graded",
                     payload={
                         "signal_id": signal_id,
@@ -980,9 +1045,7 @@ class AdvisorDB:
             ).fetchone()
             intel_id = int(row["id"])
             if inserted:
-                source_message_key = hashlib.sha256(
-                    f"{source_chat_id}:{source_message_id}".encode("utf-8")
-                ).hexdigest()
+                source_message_key = self._source_message_key(source_chat_id, source_message_id)
                 self._append_event_on_connection(AdvisorEvent(
                     event_type="advisor.intel.recorded.v1",
                     aggregate_type="intel",
@@ -1085,25 +1148,92 @@ class AdvisorDB:
     ) -> int:
         sent_iso = to_iso_utc(sent_at_utc) if sent_at_utc is not None else None
         sched_iso = to_iso_utc(scheduled_for_utc)
-        with self._lock, self.conn:
-            existing = self.conn.execute(
-                "SELECT id, status FROM advisor_briefs WHERE brief_date_ict = ?",
-                (brief_date_ict,),
-            ).fetchone()
-            if existing is not None:
-                if existing["status"] == "SENT":
-                    return int(existing["id"])
-                previous_status = str(existing["status"])
-                self.conn.execute(
+        occurred_at = sent_at_utc or scheduled_for_utc
+        correlation_id = f"brief:{brief_date_ict}"
+        with self._lock:
+            self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                existing = self.conn.execute(
+                    "SELECT id, status FROM advisor_briefs WHERE brief_date_ict = ?",
+                    (brief_date_ict,),
+                ).fetchone()
+                if existing is not None:
+                    brief_id = int(existing["id"])
+                    if existing["status"] == "SENT":
+                        self.conn.commit()
+                        return brief_id
+                    previous_status = str(existing["status"])
+                    cur = self.conn.execute(
+                        """
+                        UPDATE advisor_briefs
+                        SET scheduled_for_utc = ?, sent_at_utc = ?, status = ?,
+                            market_snapshot_json = ?, engine_snapshot_json = ?,
+                            included_signal_ids_json = ?, included_intel_ids_json = ?,
+                            rendered_text = ?, telegram_message_id = ?, error_text = ?
+                        WHERE brief_date_ict = ? AND status != 'SENT'
+                        """,
+                        (
+                            sched_iso,
+                            sent_iso,
+                            status,
+                            json.dumps(market_snapshot),
+                            json.dumps(engine_snapshot),
+                            json.dumps(list(included_signal_ids)),
+                            json.dumps(list(included_intel_ids)),
+                            rendered_text,
+                            telegram_message_id,
+                            error_text,
+                            brief_date_ict,
+                        ),
+                    )
+                    if cur.rowcount == 1 and previous_status != status:
+                        prior_row = self.conn.execute(
+                            """
+                            SELECT COUNT(*) AS cnt FROM advisor_events
+                            WHERE aggregate_type = 'brief'
+                              AND aggregate_id = ?
+                              AND event_type = 'advisor.brief.delivery_status_changed.v1'
+                            """,
+                            (str(brief_id),),
+                        ).fetchone()
+                        prior_changes = int(prior_row["cnt"]) if prior_row is not None else 0
+                        idem_key = (
+                            f"brief:{brief_date_ict}:status:SENT"
+                            if status == "SENT"
+                            else f"brief:{brief_date_ict}:transition:{prior_changes + 1}:{previous_status}:{status}"
+                        )
+                        self._append_event_on_connection(AdvisorEvent(
+                            event_type="advisor.brief.delivery_status_changed.v1",
+                            aggregate_type="brief",
+                            aggregate_id=str(brief_id),
+                            occurred_at_utc=occurred_at,
+                            source="advisor.storage",
+                            actor="system",
+                            correlation_id=correlation_id,
+                            idempotency_key=idem_key,
+                            payload={
+                                "brief_id": brief_id,
+                                "brief_date_ict": brief_date_ict,
+                                "previous_status": previous_status,
+                                "status": status,
+                                "scheduled_for_utc": sched_iso,
+                                "sent_at_utc": sent_iso,
+                            },
+                        ))
+                    self.conn.commit()
+                    return brief_id
+
+                cur = self.conn.execute(
                     """
-                    UPDATE advisor_briefs
-                    SET scheduled_for_utc = ?, sent_at_utc = ?, status = ?,
-                        market_snapshot_json = ?, engine_snapshot_json = ?,
-                        included_signal_ids_json = ?, included_intel_ids_json = ?,
-                        rendered_text = ?, telegram_message_id = ?, error_text = ?
-                    WHERE brief_date_ict = ? AND status != 'SENT'
+                    INSERT INTO advisor_briefs (
+                        brief_date_ict, scheduled_for_utc, sent_at_utc, status,
+                        market_snapshot_json, engine_snapshot_json,
+                        included_signal_ids_json, included_intel_ids_json,
+                        rendered_text, telegram_message_id, error_text
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
+                        brief_date_ict,
                         sched_iso,
                         sent_iso,
                         status,
@@ -1114,77 +1244,58 @@ class AdvisorDB:
                         rendered_text,
                         telegram_message_id,
                         error_text,
-                        brief_date_ict,
                     ),
                 )
-                brief_id = int(existing["id"])
-                if previous_status != status:
-                    event_type = (
-                        "advisor.brief.delivery_status_changed.v1"
-                        if status in {"SENT", "FAILED"} or previous_status in {"SENT", "FAILED"}
-                        else "advisor.brief.generated.v1"
+                brief_id = int(cur.lastrowid or 0)
+                generated_event = self._append_event_on_connection(AdvisorEvent(
+                    event_type="advisor.brief.generated.v1",
+                    aggregate_type="brief",
+                    aggregate_id=str(brief_id),
+                    occurred_at_utc=occurred_at,
+                    source="advisor.storage",
+                    actor="system",
+                    correlation_id=correlation_id,
+                    idempotency_key=f"brief:{brief_date_ict}:generated",
+                    payload={
+                        "brief_id": brief_id,
+                        "brief_date_ict": brief_date_ict,
+                        "previous_status": None,
+                        "status": status,
+                        "scheduled_for_utc": sched_iso,
+                        "sent_at_utc": sent_iso,
+                    },
+                ))
+                if status in {"SENT", "FAILED"}:
+                    delivery_key = (
+                        f"brief:{brief_date_ict}:status:SENT"
+                        if status == "SENT"
+                        else f"brief:{brief_date_ict}:transition:1:NONE:{status}"
                     )
                     self._append_event_on_connection(AdvisorEvent(
-                        event_type=event_type,
+                        event_type="advisor.brief.delivery_status_changed.v1",
                         aggregate_type="brief",
                         aggregate_id=str(brief_id),
-                        occurred_at_utc=sent_at_utc or scheduled_for_utc,
+                        occurred_at_utc=occurred_at,
                         source="advisor.storage",
                         actor="system",
-                        idempotency_key=f"brief:{brief_date_ict}:status:{status}",
+                        correlation_id=correlation_id,
+                        causation_id=generated_event["event_id"],
+                        idempotency_key=delivery_key,
                         payload={
                             "brief_id": brief_id,
                             "brief_date_ict": brief_date_ict,
-                            "previous_status": previous_status,
+                            "previous_status": None,
                             "status": status,
                             "scheduled_for_utc": sched_iso,
                             "sent_at_utc": sent_iso,
                         },
                     ))
+                self.conn.commit()
                 return brief_id
-
-            cur = self.conn.execute(
-                """
-                INSERT INTO advisor_briefs (
-                    brief_date_ict, scheduled_for_utc, sent_at_utc, status,
-                    market_snapshot_json, engine_snapshot_json,
-                    included_signal_ids_json, included_intel_ids_json,
-                    rendered_text, telegram_message_id, error_text
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    brief_date_ict,
-                    sched_iso,
-                    sent_iso,
-                    status,
-                    json.dumps(market_snapshot),
-                    json.dumps(engine_snapshot),
-                    json.dumps(list(included_signal_ids)),
-                    json.dumps(list(included_intel_ids)),
-                    rendered_text,
-                    telegram_message_id,
-                    error_text,
-                ),
-            )
-            brief_id = int(cur.lastrowid or 0)
-            self._append_event_on_connection(AdvisorEvent(
-                event_type="advisor.brief.generated.v1",
-                aggregate_type="brief",
-                aggregate_id=str(brief_id),
-                occurred_at_utc=sent_at_utc or scheduled_for_utc,
-                source="advisor.storage",
-                actor="system",
-                idempotency_key=f"brief:{brief_date_ict}:status:{status}",
-                payload={
-                    "brief_id": brief_id,
-                    "brief_date_ict": brief_date_ict,
-                    "previous_status": None,
-                    "status": status,
-                    "scheduled_for_utc": sched_iso,
-                    "sent_at_utc": sent_iso,
-                },
-            ))
-            return brief_id
+            except Exception:
+                if self.conn.in_transaction:
+                    self.conn.rollback()
+                raise
 
     def get_kv(self, key: str, default: Any = None) -> Any:
         with self._lock:
@@ -1646,7 +1757,7 @@ class AdvisorDB:
                     occurred_at_utc=now_dt,
                     source="advisor.storage",
                     actor="system",
-                    correlation_id=f"paper-position:{position_id}",
+                    correlation_id=self._paper_position_correlation_id(result, position_id),
                     idempotency_key=f"paper-position:{position_id}:opened",
                     payload={
                         "position_id": position_id,
@@ -1891,7 +2002,7 @@ class AdvisorDB:
                     occurred_at_utc=datetime.now(timezone.utc),
                     source="advisor.storage",
                     actor="system",
-                    correlation_id=f"paper-position:{position_id}",
+                    correlation_id=self._paper_position_correlation_id(result, position_id),
                     idempotency_key=f"paper-position:{position_id}:leg:{next_leg_num}",
                     payload={
                         "position_id": position_id,
@@ -1981,7 +2092,7 @@ class AdvisorDB:
                 result = self._row_to_paper_position(updated)
                 if next_extreme != cur_extreme or next_trail != cur_trail:
                     trail_key = (
-                        f"paper-position:{position_id}:trail:{next_extreme:.12g}:{next_trail:.12g}"
+                        f"paper-position:{position_id}:trail:{next_extreme:.17g}:{next_trail:.17g}"
                     )
                     self._append_event_on_connection(AdvisorEvent(
                         event_type="advisor.paper_position.updated.v1",
@@ -1990,7 +2101,7 @@ class AdvisorDB:
                         occurred_at_utc=datetime.now(timezone.utc),
                         source="advisor.storage",
                         actor="system",
-                        correlation_id=f"paper-position:{position_id}",
+                        correlation_id=self._paper_position_correlation_id(result, position_id),
                         idempotency_key=trail_key,
                         payload={
                             "position_id": position_id,
@@ -2021,6 +2132,8 @@ class AdvisorDB:
         if next_ms <= 0:
             raise ValueError("last_funding_ms must be positive")
         expected_val = int(expected_last_funding_ms) if expected_last_funding_ms is not None else 0
+        if next_ms <= expected_val:
+            raise ValueError("last_funding_ms must advance past expected_last_funding_ms")
 
         with self._lock:
             self.conn.execute("BEGIN IMMEDIATE")
@@ -2047,7 +2160,7 @@ class AdvisorDB:
                         occurred_at_utc=datetime.now(timezone.utc),
                         source="advisor.storage",
                         actor="system",
-                        correlation_id=f"paper-position:{position_id}",
+                        correlation_id=self._paper_position_correlation_id(result, position_id),
                         idempotency_key=f"paper-position:{position_id}:funding:{next_ms}",
                         payload={
                             "position_id": position_id,
@@ -2155,7 +2268,7 @@ class AdvisorDB:
                     occurred_at_utc=now_dt,
                     source="advisor.storage",
                     actor="system",
-                    correlation_id=f"paper-position:{position_id}",
+                    correlation_id=self._paper_position_correlation_id(result, position_id),
                     idempotency_key=f"paper-position:{position_id}:closed",
                     payload={
                         "position_id": position_id,
