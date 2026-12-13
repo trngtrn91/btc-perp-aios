@@ -16,6 +16,7 @@ from engine.strategy.playbooks import PlaybookConfig, load_enabled_playbooks as 
 from engine.strategy.profiles import ACTIVE_PAPER_PROFILE
 
 from advisor.models import (
+    AdvisorEvent,
     CorePositionSnapshot,
     CoreStateSnapshot,
     ManualExecutionCard,
@@ -206,6 +207,47 @@ CREATE TABLE IF NOT EXISTS advisor_signal_counterfactuals (
 
 CREATE INDEX IF NOT EXISTS idx_advisor_cf_status
     ON advisor_signal_counterfactuals (status, signal_created_at_utc);
+
+
+CREATE TABLE IF NOT EXISTS advisor_events (
+    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id TEXT NOT NULL UNIQUE,
+    event_type TEXT NOT NULL,
+    schema_version INTEGER NOT NULL CHECK (schema_version > 0),
+    aggregate_type TEXT NOT NULL,
+    aggregate_id TEXT NOT NULL,
+    occurred_at_utc TEXT NOT NULL,
+    recorded_at_utc TEXT NOT NULL,
+    source TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    correlation_id TEXT,
+    causation_id TEXT,
+    idempotency_key TEXT,
+    payload_json TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_advisor_events_occurred
+    ON advisor_events (occurred_at_utc DESC, sequence DESC);
+CREATE INDEX IF NOT EXISTS idx_advisor_events_type
+    ON advisor_events (event_type, sequence DESC);
+CREATE INDEX IF NOT EXISTS idx_advisor_events_aggregate
+    ON advisor_events (aggregate_type, aggregate_id, sequence ASC);
+CREATE INDEX IF NOT EXISTS idx_advisor_events_correlation
+    ON advisor_events (correlation_id, sequence ASC);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_advisor_events_idempotency
+    ON advisor_events (source, idempotency_key);
+
+CREATE TRIGGER IF NOT EXISTS advisor_events_no_update
+BEFORE UPDATE ON advisor_events
+BEGIN
+    SELECT RAISE(ABORT, 'advisor_events are append-only');
+END;
+
+CREATE TRIGGER IF NOT EXISTS advisor_events_no_delete
+BEFORE DELETE ON advisor_events
+BEGIN
+    SELECT RAISE(ABORT, 'advisor_events are append-only');
+END;
 """
 
 
@@ -456,6 +498,223 @@ class AdvisorDB:
             raise sqlite3.IntegrityError(
                 f"Foreign key check failed after advisor_paper_positions migration: {fk_violations}"
             )
+
+
+    EVENT_TYPES = frozenset({
+        "advisor.signal.recorded.v1",
+        "advisor.signal.graded.v1",
+        "advisor.intel.recorded.v1",
+        "advisor.manual_card.created.v1",
+        "advisor.paper_position.opened.v1",
+        "advisor.paper_position.updated.v1",
+        "advisor.paper_position.closed.v1",
+        "advisor.brief.generated.v1",
+        "advisor.brief.delivery_status_changed.v1",
+    })
+    EVENT_PAGE_MAX = 500
+    EVENT_PAYLOAD_MAX_BYTES = 64 * 1024
+    _EVENT_SECRET_KEYS = frozenset({
+        "api_key", "apikey", "bot_token", "gemini_api_key", "access_token",
+        "refresh_token", "password", "secret", "cookie", "cookies",
+        "authorization", "telethon_session", "session", "allowed_user_id",
+        "private_user_id",
+    })
+
+    @classmethod
+    def _validate_event_payload(cls, value: Any, path: str = "payload") -> None:
+        if isinstance(value, Mapping):
+            for key, child in value.items():
+                normalized = str(key).strip().lower().replace("-", "_")
+                if normalized in cls._EVENT_SECRET_KEYS:
+                    raise ValueError(f"Secret-bearing field is not allowed in event payload: {path}.{key}")
+                cls._validate_event_payload(child, f"{path}.{key}")
+        elif isinstance(value, (list, tuple)):
+            for index, child in enumerate(value):
+                cls._validate_event_payload(child, f"{path}[{index}]")
+
+    @classmethod
+    def _event_payload_json(cls, payload: Any) -> str:
+        if not isinstance(payload, Mapping):
+            raise ValueError("Advisor event payload must be a JSON object")
+        cls._validate_event_payload(payload)
+        try:
+            encoded = json.dumps(
+                dict(payload),
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=False,
+                allow_nan=False,
+            )
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Advisor event payload is not valid JSON: {exc}") from exc
+        if len(encoded.encode("utf-8")) > cls.EVENT_PAYLOAD_MAX_BYTES:
+            raise ValueError("Advisor event payload exceeds 64 KiB")
+        return encoded
+
+    @classmethod
+    def _event_values(cls, event: AdvisorEvent) -> tuple[Any, ...]:
+        if not isinstance(event, AdvisorEvent):
+            raise TypeError("event must be an AdvisorEvent")
+        if event.event_type not in cls.EVENT_TYPES:
+            raise ValueError(f"Unsupported Advisor event type: {event.event_type}")
+        if isinstance(event.schema_version, bool) or not isinstance(event.schema_version, int) or event.schema_version < 1:
+            raise ValueError("event schema_version must be a positive integer")
+        for name, value in (
+            ("aggregate_type", event.aggregate_type),
+            ("aggregate_id", event.aggregate_id),
+            ("source", event.source),
+            ("actor", event.actor),
+        ):
+            if not isinstance(value, str) or not value.strip() or len(value) > 256:
+                raise ValueError(f"event {name} must be a non-empty string of at most 256 characters")
+        try:
+            event_id = str(uuid.UUID(event.event_id))
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise ValueError("event_id must be a valid UUID") from exc
+        occurred_at = event.occurred_at_utc
+        if not isinstance(occurred_at, datetime) or occurred_at.tzinfo is None or occurred_at.utcoffset() is None:
+            raise ValueError("occurred_at_utc must be a timezone-aware datetime")
+        for name, value in (
+            ("correlation_id", event.correlation_id),
+            ("causation_id", event.causation_id),
+            ("idempotency_key", event.idempotency_key),
+        ):
+            if value is not None and (not isinstance(value, str) or not value.strip() or len(value) > 256):
+                raise ValueError(f"event {name} must be null or a non-empty string of at most 256 characters")
+        payload_json = cls._event_payload_json(event.payload)
+        return (
+            event_id,
+            event.event_type,
+            event.schema_version,
+            event.aggregate_type.strip(),
+            event.aggregate_id.strip(),
+            to_iso_utc(occurred_at),
+            to_iso_utc(datetime.now(timezone.utc)),
+            event.source.strip(),
+            event.actor.strip(),
+            event.correlation_id,
+            event.causation_id,
+            event.idempotency_key,
+            payload_json,
+        )
+
+    @staticmethod
+    def _event_row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+        result = dict(row)
+        result["payload"] = json.loads(result.pop("payload_json"))
+        return result
+
+    def _append_event_on_connection(self, event: AdvisorEvent) -> dict[str, Any]:
+        values = self._event_values(event)
+        cur = self.conn.execute(
+            """
+            INSERT INTO advisor_events (
+                event_id, event_type, schema_version, aggregate_type, aggregate_id,
+                occurred_at_utc, recorded_at_utc, source, actor, correlation_id,
+                causation_id, idempotency_key, payload_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(source, idempotency_key) DO NOTHING
+            """,
+            values,
+        )
+        if cur.rowcount == 0 and event.idempotency_key is not None:
+            row = self.conn.execute(
+                "SELECT * FROM advisor_events WHERE source = ? AND idempotency_key = ?",
+                (event.source.strip(), event.idempotency_key),
+            ).fetchone()
+            if row is not None:
+                return self._event_row_to_dict(row)
+        row = self.conn.execute(
+            "SELECT * FROM advisor_events WHERE event_id = ?",
+            (values[0],),
+        ).fetchone()
+        if row is None:
+            raise sqlite3.IntegrityError("Advisor event insert did not produce a persisted row")
+        return self._event_row_to_dict(row)
+
+    def append_event(self, event: AdvisorEvent) -> dict[str, Any]:
+        """Append one immutable event; retries with the same source/key return the original row."""
+        return self.append_events([event])[0]
+
+    def append_events(self, events: Sequence[AdvisorEvent]) -> list[dict[str, Any]]:
+        """Append a batch atomically, using the same connection and SQLite write lock."""
+        if not events:
+            return []
+        with self._lock:
+            if self.conn.in_transaction:
+                raise RuntimeError("append_events cannot start inside an unrelated open transaction")
+            self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                persisted = [self._append_event_on_connection(event) for event in events]
+                self.conn.commit()
+                return persisted
+            except Exception:
+                self.conn.rollback()
+                raise
+
+    def get_event(self, event_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT * FROM advisor_events WHERE event_id = ?",
+                (str(event_id),),
+            ).fetchone()
+            return self._event_row_to_dict(row) if row is not None else None
+
+    def list_events(
+        self,
+        *,
+        limit: int = 100,
+        before_sequence: int | None = None,
+        event_type: str | None = None,
+        aggregate_type: str | None = None,
+        aggregate_id: str | None = None,
+        correlation_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= self.EVENT_PAGE_MAX:
+            raise ValueError(f"event query limit must be between 1 and {self.EVENT_PAGE_MAX}")
+        clauses: list[str] = []
+        params: list[Any] = []
+        for column, value in (
+            ("event_type", event_type),
+            ("aggregate_type", aggregate_type),
+            ("aggregate_id", aggregate_id),
+            ("correlation_id", correlation_id),
+        ):
+            if value is not None:
+                clauses.append(f"{column} = ?")
+                params.append(value)
+        if before_sequence is not None:
+            if isinstance(before_sequence, bool) or not isinstance(before_sequence, int) or before_sequence < 1:
+                raise ValueError("before_sequence must be a positive integer")
+            clauses.append("sequence < ?")
+            params.append(before_sequence)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._lock:
+            rows = self.conn.execute(
+                f"SELECT * FROM advisor_events {where_sql} ORDER BY sequence DESC LIMIT ?",
+                (*params, limit),
+            ).fetchall()
+            return [self._event_row_to_dict(row) for row in rows]
+
+    def list_aggregate_events(
+        self,
+        aggregate_type: str,
+        aggregate_id: str,
+        *,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= self.EVENT_PAGE_MAX:
+            raise ValueError(f"event query limit must be between 1 and {self.EVENT_PAGE_MAX}")
+        with self._lock:
+            rows = self.conn.execute(
+                """
+                SELECT * FROM advisor_events
+                WHERE aggregate_type = ? AND aggregate_id = ?
+                ORDER BY sequence ASC LIMIT ?
+                """,
+                (aggregate_type, aggregate_id, limit),
+            ).fetchall()
+            return [self._event_row_to_dict(row) for row in rows]
 
     def checkpoint_wal(self, mode: str = "TRUNCATE") -> tuple[int, int, int]:
         """Run a SQLite WAL checkpoint (`PASSIVE`, `FULL`, `RESTART`, or `TRUNCATE`) under lock."""
