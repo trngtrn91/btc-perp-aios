@@ -643,6 +643,14 @@ class OpenBookWatcher:
 
         swept_closed_ids: set[str] = set()
         if self.position_monitor is not None:
+            if hasattr(self.position_monitor, "settle_funding_once"):
+                try:
+                    self.position_monitor.settle_funding_once(now_utc=now)
+                except Exception as exc:
+                    print(
+                        f"[advisor.open_book_watcher] funding settle error: {exc}",
+                        flush=True,
+                    )
             try:
                 swept = self.position_monitor.check_once(now_utc=now)
                 swept_closed_ids = {
@@ -659,14 +667,6 @@ class OpenBookWatcher:
                 except Exception as exc:
                     print(
                         f"[advisor.open_book_watcher] auto-pyramid error: {exc}",
-                        flush=True,
-                    )
-            if hasattr(self.position_monitor, "settle_funding_once"):
-                try:
-                    self.position_monitor.settle_funding_once(now_utc=now)
-                except Exception as exc:
-                    print(
-                        f"[advisor.open_book_watcher] funding settle error: {exc}",
                         flush=True,
                     )
             try:

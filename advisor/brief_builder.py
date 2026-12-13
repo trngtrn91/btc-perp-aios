@@ -17,7 +17,7 @@ from advisor.grader import resolve_h1_risk_and_heat
 from advisor.ingestors.telegram_bot import split_telegram_text
 from advisor.market_context import MarketContextProvider
 from advisor.models import BriefPayload, CoreStateSnapshot
-from advisor.storage import AdvisorDB, ReadOnlyCoreReader, load_enabled_playbooks
+from advisor.storage import ADVISOR_SIDE_FRICTION, AdvisorDB, ReadOnlyCoreReader, load_enabled_playbooks
 
 DIVIDER = "━━━━━━━━━━━━━━━━━━━━"
 
@@ -293,9 +293,9 @@ class PreNycBriefBuilder:
                     f"Gate {top_eval_gate['reason_code']} 24h {top_eval_gate['avg_24h_r']:+.2f}R"
                 )
             if attr_parts:
-                sec1_lines.append(f"  ↳ Attribution: {' | '.join(attr_parts)}")
-        except Exception:
-            pass
+                sec1_lines.append(f"  ↳ Attribution: {' · '.join(attr_parts)}")
+        except Exception as exc:
+            print(f"[advisor.brief_builder] attribution summary error: {exc}", flush=True)
 
         # Section 2: The Play (Directional Bias + Stacked Coin Cards)
         bias_summary, bull_4h, bear_4h, total_valid = _derive_directional_bias(market_snapshots, pos)
@@ -502,10 +502,12 @@ class PreNycBriefBuilder:
                     lev = int(round(float(ap.get("leverage", 5.0) or 5.0)))
                     legs_filled = int(ap.get("legs_filled", 1) or 1)
                     fees_paid = float(ap.get("fees_paid_usdt", 0.0) or 0.0)
+                    funding_paid = float(ap.get("funding_paid_usdt", 0.0) or 0.0)
                     mkt_px = (market_snapshots.get(sym) or {}).get("live_price")
                     mark_px = float(mkt_px) if mkt_px is not None else entry
                     gross_u = (mark_px - entry) * qty if direction == "LONG" else (entry - mark_px) * qty
-                    upnl = gross_u - (fees_paid * 2.0)
+                    est_exit_fee = mark_px * qty * ADVISOR_SIDE_FRICTION
+                    upnl = gross_u - fees_paid - est_exit_fee - funding_paid
                     roe_pct = (upnl / margin * 100.0) if margin > 0 else 0.0
                     if direction == "LONG":
                         locked_gross = (trail - entry) * qty
@@ -513,13 +515,14 @@ class PreNycBriefBuilder:
                     else:
                         locked_gross = (entry - trail) * qty
                         buf_pct = ((trail - mark_px) / mark_px) * 100.0 if mark_px > 0 else 0.0
-                    locked_net = locked_gross - (fees_paid * 2.0)
+                    locked_net = locked_gross - fees_paid - (trail * qty * ADVISOR_SIDE_FRICTION) - funding_paid
                     base_asset = sym[:-4] if sym.endswith("USDT") else sym
+                    fund_suffix = f" · Fund {_fmt_signed_usd(-funding_paid)}" if abs(funding_paid) >= 0.01 else ""
 
                     sec4_lines.append(f"  {sym} {direction} · {lev}x ({legs_filled}/3 Legs)")
                     sec4_lines.append(f"  • Avg Entry: {_fmt_px(entry)}")
                     sec4_lines.append(
-                        f"  • Mark / uPnL: {_fmt_px(mark_px)} · {_fmt_signed_usd(upnl)} ({roe_pct:+.1f}% ROE)"
+                        f"  • Mark / uPnL: {_fmt_px(mark_px)} · {_fmt_signed_usd(upnl)} ({roe_pct:+.1f}% ROE{fund_suffix})"
                     )
                     sec4_lines.append(
                         f"  • Size / Margin: {_fmt_qty(qty)} {base_asset} (${notional:,.2f}) · ${margin:,.2f} margin"

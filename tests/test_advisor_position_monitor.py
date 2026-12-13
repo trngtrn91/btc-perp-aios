@@ -447,6 +447,25 @@ class TestAdvisorPositionMonitor(unittest.TestCase):
                 by_id = {p["position_id"]: p for p in db.list_open_paper_positions()}
                 self.assertEqual(by_id[str(long_pos["position_id"])]["legs_filled"], 2)
                 self.assertEqual(by_id[str(short_pos["position_id"])]["legs_filled"], 2)
+
+                # If mark breaches SL/TP on same tick, check_pyramid_triggers_once skips adding leg
+                _seed_position(
+                    db,
+                    card_id="c-pyr-tp",
+                    symbol="SOLUSDT",
+                    direction="LONG",
+                    entry=200.0,
+                    initial_stop=190.0,
+                    est_liq=180.0,
+                    take_profit=203.0,
+                    msg_id="m-ptp",
+                )
+                mon_tp = AdvisorPositionMonitor(
+                    db=db,
+                    price_fetcher=lambda syms: {"SOLUSDT": 205.0, "ETHUSDT": 2950.0, "BTCUSDT": 50500.0},
+                    klines_fetcher=None,
+                )
+                self.assertEqual(mon_tp.check_pyramid_triggers_once(now_utc=t0 + timedelta(minutes=6)), [])
             finally:
                 db.close()
 

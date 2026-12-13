@@ -415,6 +415,42 @@ class TestAdvisorTelegramCockpit(unittest.TestCase):
                 self.assertIn("📊 ADVISOR STATS", bot.sent[-1][1])
                 self.assertNotIn("|", bot.sent[-1][1])
 
+                # /closed is NOT parsed as /close with ticker "d"
+                svc.handle_update(
+                    {
+                        "update_id": 14,
+                        "message": {"message_id": 54, "chat": {"id": 123456}, "from": {"id": 123456}, "text": "/closed"},
+                    },
+                    now_utc=now + timedelta(minutes=4, seconds=30),
+                )
+                self.assertNotIn("DUSDT", bot.sent[-1][1])
+
+                # Concurrent close/addleg race in /close & /addleg catches ValueError cleanly
+                _seed_card(db, card_id="card-race", symbol="XRPUSDT", now=now + timedelta(minutes=5))
+                pos_race = db.approve_card_to_paper("card-race", fill_price=95000.0, opened_at_utc=now + timedelta(minutes=5))
+                mkt.marks["XRPUSDT"] = 95500.0
+                from unittest.mock import patch
+
+                with patch.object(db, "close_paper_position", side_effect=ValueError("already closed")):
+                    svc.handle_update(
+                        {
+                            "update_id": 15,
+                            "message": {"message_id": 55, "chat": {"id": 123456}, "from": {"id": 123456}, "text": "/close XRP"},
+                        },
+                        now_utc=now + timedelta(minutes=5, seconds=5),
+                    )
+                    self.assertIn("CLOSE SKIPPED", bot.sent[-1][1])
+                with patch.object(db, "add_pyramid_leg", side_effect=ValueError("already filled")):
+                    svc.handle_update(
+                        {
+                            "update_id": 16,
+                            "message": {"message_id": 56, "chat": {"id": 123456}, "from": {"id": 123456}, "text": "/addleg XRP"},
+                        },
+                        now_utc=now + timedelta(minutes=5, seconds=6),
+                    )
+                    self.assertIn("ADD LEG SKIPPED", bot.sent[-1][1])
+                db.close_paper_position(str(pos_race["position_id"]), exit_price=95500.0, closed_at_utc=now + timedelta(minutes=5, seconds=7))
+
                 # OpenBookWatcher attaches keyboard on ADVISOR OPENED
                 _seed_card(db, card_id="card-watch-btn", symbol="ETHUSDT", now=now + timedelta(minutes=5))
                 db.approve_card_to_paper("card-watch-btn", fill_price=95000.0, opened_at_utc=now + timedelta(minutes=5))

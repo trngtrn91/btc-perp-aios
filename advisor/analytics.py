@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import math
+import urllib.error
 from collections import defaultdict
 from collections.abc import Callable, Sequence
 from datetime import datetime, timezone
@@ -151,7 +152,9 @@ class CounterfactualEvaluator:
             return 0
         self._last_run_utc = now
 
-        pending = self.db.list_pending_counterfactual_signals(now_utc=now, limit=self._max_batch)
+        pending = self.db.list_pending_counterfactual_signals(
+            now_utc=now, limit=max(25, self._max_batch * 5)
+        )
         if not pending:
             return 0
 
@@ -183,6 +186,8 @@ class CounterfactualEvaluator:
             row["_entry_ref"] = entry_ref
             row["_initial_stop"] = initial_stop
             by_symbol[sym].append(row)
+            if sum(len(v) for v in by_symbol.values()) + evaluated >= self._max_batch:
+                break
 
         for sym, rows in sorted(by_symbol.items()):
             last_err = self._error_ts_by_symbol.get(sym)
@@ -195,6 +200,30 @@ class CounterfactualEvaluator:
                     self._fetch_klines(sym, "4h", days=days_needed, market="perp", end_time_ms=now_ms)
                 )
             except Exception as exc:
+                is_perm_invalid = (
+                    isinstance(exc, urllib.error.HTTPError) and exc.code in (400, 404)
+                ) or any(
+                    tok in str(exc).lower()
+                    for tok in ("invalid symbol", "http error 400", "http 400", "http 404")
+                )
+                if is_perm_invalid:
+                    for row in rows:
+                        self.db.upsert_signal_counterfactual(
+                            {
+                                "signal_id": int(row["signal_id"]),
+                                "symbol": sym,
+                                "direction": str(row["direction"]),
+                                "entry_ref": float(row["_entry_ref"]),
+                                "initial_stop": row["_initial_stop"],
+                                "reject_reasons_json": str(row.get("reject_reasons_json") or "[]"),
+                                "signal_created_at_utc": str(row["created_at_utc"]),
+                                "status": "SKIPPED",
+                                "skip_reason": "INVALID_SYMBOL",
+                                "evaluated_at_utc": to_iso_utc(now),
+                            }
+                        )
+                        evaluated += 1
+                    continue
                 self._error_ts_by_symbol[sym] = now_sec
                 print(f"[advisor.analytics] counterfactual kline error for {sym}: {exc}", flush=True)
                 continue

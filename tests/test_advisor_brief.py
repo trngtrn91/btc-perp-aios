@@ -420,12 +420,64 @@ class TestAdvisorBrief(unittest.TestCase):
                 db.close()
 
     def test_brief_includes_concise_attribution_line_when_counterfactual_exists(self) -> None:
-        from advisor.models import ParsedSignal
+        from advisor.models import ManualExecutionCard, ParsedSignal, PyramidLeg
 
         with tempfile.TemporaryDirectory() as tmp:
             db = AdvisorDB(Path(tmp) / "advisor.sqlite")
             try:
                 now = datetime(2026, 12, 2, 12, 15, tzinfo=timezone.utc)
+                pass_id, _ = db.record_signal(
+                    source_type="TELETHON",
+                    source_chat_id="-10099",
+                    source_chat_name="VIP Group",
+                    source_message_id="m-pass-brief",
+                    raw_text="ETH LONG",
+                    parsed_signal=ParsedSignal(is_trade_signal=True, symbol="ETHUSDT", direction="LONG", confidence=0.9),
+                    grade="PASS",
+                    reject_reasons=[],
+                    market_snapshot={"live_price": 3000.0},
+                    created_at_utc=now - timedelta(hours=10),
+                    expires_at_utc=now + timedelta(hours=10),
+                )
+                card = ManualExecutionCard(
+                    card_id="card-brief-eth",
+                    symbol="ETHUSDT",
+                    tier="CORE",
+                    direction="LONG",
+                    entry_low=3000.0,
+                    entry_high=3000.0,
+                    entry_ref=3000.0,
+                    initial_stop=2900.0,
+                    sl_distance_pct=3.33,
+                    atr14_pct=1.5,
+                    suggested_leverage=10.0,
+                    est_liq_price=2712.0,
+                    equity_snapshot_usdt=10000.0,
+                    risk_pct_applied=1.0,
+                    macro_size_mult=1.0,
+                    funding_size_mult=1.0,
+                    risk_usdt=100.0,
+                    full_notional_usdt=2000.0,
+                    full_qty=0.666,
+                    leg1_notional_usdt=1000.0,
+                    leg1_qty=0.333,
+                    leg1_margin_usdt=100.0,
+                    pyramid_legs=(
+                        PyramidLeg(1, 50, 3000.0, 0.333, 1000.0, 100.0),
+                        PyramidLeg(2, 30, 3080.0, 0.195, 600.0, 60.0),
+                        PyramidLeg(3, 20, 3160.0, 0.126, 400.0, 40.0),
+                    ),
+                    warnings=(),
+                    gate_summary="OK",
+                    source_label="VIP Group",
+                    signal_tp_ref=None,
+                    created_at_utc=now - timedelta(hours=10),
+                    expires_at_utc=now + timedelta(hours=10),
+                )
+                db.record_manual_card(card, pass_id, "card")
+                pos = db.approve_card_to_paper("card-brief-eth", fill_price=3000.0, opened_at_utc=now - timedelta(hours=10))
+                db.close_paper_position(str(pos["position_id"]), exit_price=3300.0, closed_at_utc=now - timedelta(hours=1))
+
                 sig_id, _ = db.record_signal(
                     source_type="TELETHON",
                     source_chat_id="-10099",
@@ -461,7 +513,8 @@ class TestAdvisorBrief(unittest.TestCase):
                     market_provider=_FakeContextProvider(),
                 )
                 payload = builder.build(now_utc=now)
-                self.assertIn("↳ Attribution: Gate COUNTER_TREND_4H_EMA 24h +1.00R", payload.rendered_text)
+                self.assertIn("↳ Attribution: Top source VIP Group", payload.rendered_text)
+                self.assertIn("Gate COUNTER_TREND_4H_EMA 24h +1.00R", payload.rendered_text)
                 self.assertNotIn("|", payload.rendered_text)
             finally:
                 db.close()

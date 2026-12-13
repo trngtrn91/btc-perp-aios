@@ -339,6 +339,8 @@ class AdvisorPositionMonitor:
             mark = _parse_positive_float(marks.get(sym))
             if mark is None:
                 continue
+            if evaluate_mark_exit(pos, mark) is not None:
+                continue
             legs_filled = int(pos.get("legs_filled", 1))
             legs = list(pos.get("pyramid_legs") or [])
             next_leg_num = legs_filled + 1
@@ -464,6 +466,10 @@ async def advisor_position_monitor_loop(
     interval = max(5.0, float(poll_interval_sec))
     while True:
         try:
+            await asyncio.to_thread(monitor.settle_funding_once)
+        except Exception as exc:
+            print(f"[advisor.position_monitor] funding error: {exc}", flush=True)
+        try:
             await asyncio.to_thread(monitor.check_once)
         except Exception as exc:
             print(f"[advisor.position_monitor] check error: {exc}", flush=True)
@@ -471,10 +477,6 @@ async def advisor_position_monitor_loop(
             await asyncio.to_thread(monitor.check_pyramid_triggers_once)
         except Exception as exc:
             print(f"[advisor.position_monitor] auto-pyramid error: {exc}", flush=True)
-        try:
-            await asyncio.to_thread(monitor.settle_funding_once)
-        except Exception as exc:
-            print(f"[advisor.position_monitor] funding error: {exc}", flush=True)
         try:
             await asyncio.to_thread(monitor.ratchet_trails_once)
         except Exception as exc:

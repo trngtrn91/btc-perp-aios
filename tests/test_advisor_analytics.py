@@ -240,6 +240,80 @@ class TestAdvisorAnalytics(unittest.TestCase):
             finally:
                 db.close()
 
+    def test_invalid_symbol_400_marks_skipped_without_starving_valid_signals(self) -> None:
+        import urllib.error
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = AdvisorDB(Path(tmp) / "advisor.sqlite")
+            try:
+                t_sig = datetime(2026, 12, 1, 0, 0, tzinfo=timezone.utc)
+                bad_sig = ParsedSignal(
+                    is_trade_signal=True,
+                    raw_ticker="FAKE",
+                    symbol="FAKEUSDT",
+                    direction="LONG",
+                    entry_low=10.0,
+                    entry_high=10.0,
+                    stop_loss=9.5,
+                    confidence=0.9,
+                )
+                good_sig = ParsedSignal(
+                    is_trade_signal=True,
+                    raw_ticker="BTC",
+                    symbol="BTCUSDT",
+                    direction="LONG",
+                    entry_low=90000.0,
+                    entry_high=90000.0,
+                    stop_loss=88200.0,
+                    confidence=0.9,
+                )
+                db.record_signal(
+                    source_type="TELETHON",
+                    source_chat_id="-1",
+                    source_chat_name="G",
+                    source_message_id="m-bad",
+                    raw_text="FAKE",
+                    parsed_signal=bad_sig,
+                    grade="REJECT",
+                    reject_reasons=["UNIVERSE_OUT_OF_SCOPE"],
+                    market_snapshot={"live_price": 10.0},
+                    created_at_utc=t_sig,
+                    expires_at_utc=t_sig + timedelta(hours=24),
+                )
+                db.record_signal(
+                    source_type="TELETHON",
+                    source_chat_id="-1",
+                    source_chat_name="G",
+                    source_message_id="m-good",
+                    raw_text="BTC",
+                    parsed_signal=good_sig,
+                    grade="REJECT",
+                    reject_reasons=["COUNTER_TREND_4H_EMA"],
+                    market_snapshot={"live_price": 90000.0},
+                    created_at_utc=t_sig + timedelta(minutes=1),
+                    expires_at_utc=t_sig + timedelta(hours=24),
+                )
+                btc_bars = _make_bars(
+                    [(90000.0, 91000.0, 89500.0, 91000.0) for _ in range(7)],
+                    start_utc=t_sig + timedelta(minutes=1),
+                )
+
+                def _klines(sym: str, interval: str, days: int = 5, market: str = "perp", end_time_ms: int | None = None):
+                    _ = (interval, days, market, end_time_ms)
+                    if sym == "FAKEUSDT":
+                        raise urllib.error.HTTPError("https://fapi.binance.com", 400, "Bad Request", None, None)  # type: ignore[arg-type]
+                    return btc_bars
+
+                ev = CounterfactualEvaluator(db=db, klines_fetcher=_klines, max_batch=1)
+                ev.evaluate_due(now_utc=t_sig + timedelta(hours=30), force=True)
+                ev.evaluate_due(now_utc=t_sig + timedelta(hours=30, minutes=1), force=True)
+                cfs = {c["symbol"]: c for c in db.list_signal_counterfactuals()}
+                self.assertEqual(cfs["FAKEUSDT"]["status"], "SKIPPED")
+                self.assertEqual(cfs["FAKEUSDT"]["skip_reason"], "INVALID_SYMBOL")
+                self.assertEqual(cfs["BTCUSDT"]["status"], "PENDING_72H")
+            finally:
+                db.close()
+
 
 if __name__ == "__main__":
     unittest.main()

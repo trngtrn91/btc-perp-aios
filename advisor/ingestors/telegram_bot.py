@@ -856,7 +856,7 @@ class DropBoxBotService:
                 return
             self._clear_or_update_cb_markup(chat_id, message_id)
             self._notify_advisor_opened_position(position=position, chat_id=chat_id, now=now)
-            self._answer_cb(cb_id, f"Opened {sym} @ ${mark:,.2f}")
+            self._answer_cb(cb_id, f"Opened {sym} @ ${_fmt_needs_sl_price(mark)}")
             return
 
         if action == "leg" and len(parts) == 3:
@@ -893,7 +893,7 @@ class DropBoxBotService:
             self._clear_or_update_cb_markup(
                 chat_id, message_id, build_position_keyboard(pid, int(updated["legs_filled"]))
             )
-            self._answer_cb(cb_id, f"Leg {updated['legs_filled']}/3 filled @ ${mark:,.2f}")
+            self._answer_cb(cb_id, f"Leg {updated['legs_filled']}/3 filled @ ${_fmt_needs_sl_price(mark)}")
             return
 
         if action == "cls" and len(parts) == 2:
@@ -923,7 +923,7 @@ class DropBoxBotService:
             self._clear_or_update_cb_markup(chat_id, message_id)
             pnl = float(closed.get("realized_pnl_usdt") or 0.0)
             sign = "+" if pnl >= 0 else "-"
-            self._answer_cb(cb_id, f"Closed {sym} @ ${mark:,.2f} ({sign}${abs(pnl):,.2f})")
+            self._answer_cb(cb_id, f"Closed {sym} @ ${_fmt_needs_sl_price(mark)} ({sign}${abs(pnl):,.2f})")
             return
 
         self._answer_cb(cb_id, "Unsupported action", show_alert=True)
@@ -971,15 +971,15 @@ class DropBoxBotService:
                 gross = (mark - entry) * qty if pos["direction"] == "LONG" else (entry - mark) * qty
                 upnl = gross - fees - (mark * qty * ADVISOR_SIDE_FRICTION) - funding
                 upnl_s = f"{'+' if upnl >= 0 else '-'}${abs(upnl):,.2f}"
-                mark_s = f"${mark:,.2f}"
+                mark_s = f"${_fmt_needs_sl_price(mark)}"
             else:
                 upnl_s = "n/a"
                 mark_s = "unavailable"
             card_lines = [
                 f"🟢 [ADVISOR] {sym} · {pos['direction']} · {int(round(float(pos['leverage'])))}x (Leg {pos['legs_filled']}/3)",
                 DIVIDER,
-                f"• Entry: ${entry:,.2f} · Mark: {mark_s}",
-                f"• Stop / Trail: ${stop:,.2f} · uPnL: {upnl_s}",
+                f"• Entry: ${_fmt_needs_sl_price(entry)} · Mark: {mark_s}",
+                f"• Stop / Trail: ${_fmt_needs_sl_price(stop)} · uPnL: {upnl_s}",
                 f"• Size: ${float(pos['notional_usdt']):,.2f} · Margin: ${float(pos['margin_allocated_usdt']):,.2f}",
             ]
             kb = build_position_keyboard(str(pos["position_id"]), int(pos["legs_filled"]))
@@ -1062,7 +1062,7 @@ class DropBoxBotService:
             self.bot_client.send_message(chat_id, format_stats_card(self.db))
             return
 
-        if lower_text.startswith("/close"):
+        if lower_text == "/close" or lower_text.startswith("/close "):
             raw_sym = text[len("/close") :].strip()
             sym = normalize_symbol(raw_sym)
             if not sym:
@@ -1078,23 +1078,27 @@ class DropBoxBotService:
                     chat_id, f"LIVE PRICE UNAVAILABLE | Cannot close {sym} safely."
                 )
                 return
-            closed = self.db.close_paper_position(
-                str(pos["position_id"]),
-                exit_price=mark,
-                status="CLOSED_MANUAL",
-                exit_reason="MANUAL_TG",
-                closed_at_utc=now,
-            )
+            try:
+                closed = self.db.close_paper_position(
+                    str(pos["position_id"]),
+                    exit_price=mark,
+                    status="CLOSED_MANUAL",
+                    exit_reason="MANUAL_TG",
+                    closed_at_utc=now,
+                )
+            except (ValueError, KeyError) as exc:
+                self.bot_client.send_message(chat_id, f"CLOSE SKIPPED | {sym}: {exc}")
+                return
             pnl = float(closed.get("realized_pnl_usdt") or 0.0)
             r_mult = float(closed.get("realized_r_multiple") or 0.0)
             sign = "+" if pnl >= 0 else "-"
             self.bot_client.send_message(
                 chat_id,
-                f"✅ CLOSED | {sym} @ ${mark:,.2f} (PnL {sign}${abs(pnl):,.2f} · {r_mult:+.2f}R)",
+                f"✅ CLOSED | {sym} @ ${_fmt_needs_sl_price(mark)} (PnL {sign}${abs(pnl):,.2f} · {r_mult:+.2f}R)",
             )
             return
 
-        if lower_text.startswith("/addleg"):
+        if lower_text == "/addleg" or lower_text.startswith("/addleg "):
             raw_sym = text[len("/addleg") :].strip()
             sym = normalize_symbol(raw_sym)
             if not sym:
@@ -1114,15 +1118,19 @@ class DropBoxBotService:
                     chat_id, f"LIVE PRICE UNAVAILABLE | Cannot add leg on {sym} safely."
                 )
                 return
-            updated = self.db.add_pyramid_leg(
-                str(pos["position_id"]), fill_price=mark, expected_leg=cur_legs + 1
-            )
+            try:
+                updated = self.db.add_pyramid_leg(
+                    str(pos["position_id"]), fill_price=mark, expected_leg=cur_legs + 1
+                )
+            except (ValueError, KeyError) as exc:
+                self.bot_client.send_message(chat_id, f"ADD LEG SKIPPED | {sym}: {exc}")
+                return
             kb = build_position_keyboard(str(updated["position_id"]), int(updated["legs_filled"]))
             send_with_optional_markup(
                 self.bot_client,
                 "send_message",
                 chat_id,
-                f"✅ LEG {updated['legs_filled']}/3 ADDED | {sym} @ ${mark:,.2f} (Avg ${float(updated['entry_price']):,.2f})",
+                f"✅ LEG {updated['legs_filled']}/3 ADDED | {sym} @ ${_fmt_needs_sl_price(mark)} (Avg ${_fmt_needs_sl_price(float(updated['entry_price']))})",
                 reply_markup=kb,
             )
             return
