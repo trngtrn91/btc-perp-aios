@@ -10,6 +10,7 @@ from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from advisor.analytics import CounterfactualEvaluator
 from advisor.brief_builder import PreNycBriefBuilder
 from advisor.card_formatter import format_manual_card, format_reject_summary
 from advisor.config import AdvisorConfig, SIGNAL_TTL_HOURS, load_config
@@ -290,6 +291,7 @@ async def _run_daemon_async(config: AdvisorConfig) -> None:
             repo_root=config.repo_root,
             position_monitor=monitor,
             heartbeat_max_age_min=config.paper_heartbeat_max_age_min,
+            counterfactual_evaluator=CounterfactualEvaluator(db=db),
         )
         tasks = [
             supervise_async_task(

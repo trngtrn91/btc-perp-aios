@@ -419,6 +419,53 @@ class TestAdvisorBrief(unittest.TestCase):
             finally:
                 db.close()
 
+    def test_brief_includes_concise_attribution_line_when_counterfactual_exists(self) -> None:
+        from advisor.models import ParsedSignal
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = AdvisorDB(Path(tmp) / "advisor.sqlite")
+            try:
+                now = datetime(2026, 12, 2, 12, 15, tzinfo=timezone.utc)
+                sig_id, _ = db.record_signal(
+                    source_type="TELETHON",
+                    source_chat_id="-10099",
+                    source_chat_name="VIP Group",
+                    source_message_id="m-cf",
+                    raw_text="BTC SHORT",
+                    parsed_signal=ParsedSignal(is_trade_signal=True, symbol="BTCUSDT", direction="SHORT", confidence=0.9),
+                    grade="REJECT",
+                    reject_reasons=["COUNTER_TREND_4H_EMA"],
+                    market_snapshot={"live_price": 95000.0},
+                    created_at_utc=now - timedelta(hours=30),
+                    expires_at_utc=now,
+                )
+                db.upsert_signal_counterfactual(
+                    {
+                        "signal_id": sig_id,
+                        "symbol": "BTCUSDT",
+                        "direction": "SHORT",
+                        "entry_ref": 95000.0,
+                        "initial_stop": 97000.0,
+                        "reject_reasons_json": '["COUNTER_TREND_4H_EMA"]',
+                        "signal_created_at_utc": (now - timedelta(hours=30)).isoformat().replace("+00:00", "Z"),
+                        "eval_24h_price": 93000.0,
+                        "eval_24h_r": 1.0,
+                        "eval_24h_outcome": "WIN",
+                        "status": "PENDING_72H",
+                        "evaluated_at_utc": now.isoformat().replace("+00:00", "Z"),
+                    }
+                )
+                builder = PreNycBriefBuilder(
+                    db=db,
+                    core_reader=_FakeCoreReader(),
+                    market_provider=_FakeContextProvider(),
+                )
+                payload = builder.build(now_utc=now)
+                self.assertIn("↳ Attribution: Gate COUNTER_TREND_4H_EMA 24h +1.00R", payload.rendered_text)
+                self.assertNotIn("|", payload.rendered_text)
+            finally:
+                db.close()
+
 
 if __name__ == "__main__":
     unittest.main()

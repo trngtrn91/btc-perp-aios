@@ -611,6 +611,12 @@ class OpenBookWatcher:
         except Exception as exc:
             print(f"[advisor.open_book_watcher] heartbeat check error: {exc}", flush=True)
 
+        if self.counterfactual_evaluator is not None:
+            try:
+                self.counterfactual_evaluator.evaluate_due(now_utc=now)
+            except Exception as exc:
+                print(f"[advisor.open_book_watcher] counterfactual eval error: {exc}", flush=True)
+
         swept_closed_ids: set[str] = set()
         if self.position_monitor is not None:
             try:

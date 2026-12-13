@@ -11,6 +11,7 @@ from typing import Any
 from engine.strategy.playbooks import PlaybookConfig, default_primary_playbook, match_playbook_filter
 from engine.strategy.profiles import V32_CTA_CORE_PROFILE
 
+from advisor.analytics import build_attribution_summary
 from advisor.config import ict_tz
 from advisor.grader import resolve_h1_risk_and_heat
 from advisor.ingestors.telegram_bot import split_telegram_text
@@ -276,6 +277,25 @@ class PreNycBriefBuilder:
                 f"• 24h Signal Filter: {grade_counts['PASS']} PASS / {grade_counts['REJECT']} REJECT ({top_rej})",
             ]
         )
+        try:
+            attr = build_attribution_summary(self.db)
+            attr_parts: list[str] = []
+            top_closed_src = next((s for s in attr["sources"] if s["closed_trades"] > 0), None)
+            if top_closed_src is not None:
+                pnl_v = float(top_closed_src["net_pnl_usdt"])
+                pnl_s = f"{'+' if pnl_v >= 0 else '-'}${abs(pnl_v):,.0f}"
+                attr_parts.append(
+                    f"Top source {top_closed_src['source_name']} ({pnl_s}, {top_closed_src['win_rate_pct']:.0f}%W)"
+                )
+            top_eval_gate = next((g for g in attr["gates"] if g["evaluated_24h_count"] > 0), None)
+            if top_eval_gate is not None:
+                attr_parts.append(
+                    f"Gate {top_eval_gate['reason_code']} 24h {top_eval_gate['avg_24h_r']:+.2f}R"
+                )
+            if attr_parts:
+                sec1_lines.append(f"  ↳ Attribution: {' | '.join(attr_parts)}")
+        except Exception:
+            pass
 
         # Section 2: The Play (Directional Bias + Stacked Coin Cards)
         bias_summary, bull_4h, bear_4h, total_valid = _derive_directional_bias(market_snapshots, pos)
