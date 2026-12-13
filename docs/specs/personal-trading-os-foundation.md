@@ -196,9 +196,9 @@ Implemented event families:
 
 The ledger exposes typed append and bounded read methods, uses source-scoped idempotency, and protects rows with SQLite update/delete triggers. Domain-state writes and their events share the existing Advisor DB transaction. The ledger does not backfill old rows, expose an HTTP endpoint, or authorize exchange execution.
 
-## 14. Open decisions for approval
+## 14. Approved decisions
 
-1. Approve the Advisor SQLite database as the initial ledger owner, with the option to revisit a separate system-wide database only if a second persistence owner is introduced.
-2. Approve the initial event set as Advisor and paper-position events only.
-3. Approve no UI or HTTP API in the first implementation slice.
-4. Approve indefinite retention for the personal event history.
+1. The Advisor SQLite database is the initial ledger owner; revisit a separate system-wide database only if a second persistence owner is introduced.
+2. The initial event set is limited to Advisor and paper-position events.
+3. No UI or HTTP API is included in the first implementation slice.
+4. Personal event history is retained indefinitely by default.
