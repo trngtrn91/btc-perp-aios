@@ -1632,6 +1632,29 @@ class AdvisorDB:
                 created = self._select_paper_position_by_id(position_id)
                 assert created is not None
                 result = self._row_to_paper_position(created)
+                self._append_event_on_connection(AdvisorEvent(
+                    event_type="advisor.paper_position.opened.v1",
+                    aggregate_type="paper_position",
+                    aggregate_id=position_id,
+                    occurred_at_utc=now_dt,
+                    source="advisor.storage",
+                    actor="system",
+                    correlation_id=f"paper-position:{position_id}",
+                    idempotency_key=f"paper-position:{position_id}:opened",
+                    payload={
+                        "position_id": position_id,
+                        "card_id": card_id,
+                        "signal_id": int(card["signal_id"]) if card["signal_id"] is not None else None,
+                        "symbol": result["symbol"],
+                        "direction": result["direction"],
+                        "entry_price": result["entry_price"],
+                        "initial_stop": result["initial_stop"],
+                        "qty": result["qty"],
+                        "notional_usdt": result["notional_usdt"],
+                        "risk_usdt": result["risk_usdt"],
+                        "opened_at_utc": result["opened_at_utc"],
+                    },
+                ))
                 self.conn.commit()
                 return result
             except Exception:
@@ -1854,6 +1877,27 @@ class AdvisorDB:
                 updated = self._select_paper_position_by_id(position_id)
                 assert updated is not None
                 result = self._row_to_paper_position(updated)
+                self._append_event_on_connection(AdvisorEvent(
+                    event_type="advisor.paper_position.updated.v1",
+                    aggregate_type="paper_position",
+                    aggregate_id=position_id,
+                    occurred_at_utc=datetime.now(timezone.utc),
+                    source="advisor.storage",
+                    actor="system",
+                    correlation_id=f"paper-position:{position_id}",
+                    idempotency_key=f"paper-position:{position_id}:leg:{next_leg_num}",
+                    payload={
+                        "position_id": position_id,
+                        "change": "PYRAMID_LEG_FILLED",
+                        "legs_filled": result["legs_filled"],
+                        "fill_price": resolved_fill,
+                        "entry_price": result["entry_price"],
+                        "qty": result["qty"],
+                        "notional_usdt": result["notional_usdt"],
+                        "margin_allocated_usdt": result["margin_allocated_usdt"],
+                        "fees_paid_usdt": result["fees_paid_usdt"],
+                    },
+                ))
                 self.conn.commit()
                 return result
             except Exception:
@@ -1928,6 +1972,27 @@ class AdvisorDB:
                 updated = self._select_paper_position_by_id(position_id)
                 assert updated is not None
                 result = self._row_to_paper_position(updated)
+                if next_extreme != cur_extreme or next_trail != cur_trail:
+                    trail_key = (
+                        f"paper-position:{position_id}:trail:{next_extreme:.12g}:{next_trail:.12g}"
+                    )
+                    self._append_event_on_connection(AdvisorEvent(
+                        event_type="advisor.paper_position.updated.v1",
+                        aggregate_type="paper_position",
+                        aggregate_id=position_id,
+                        occurred_at_utc=datetime.now(timezone.utc),
+                        source="advisor.storage",
+                        actor="system",
+                        correlation_id=f"paper-position:{position_id}",
+                        idempotency_key=trail_key,
+                        payload={
+                            "position_id": position_id,
+                            "change": "TRAIL_UPDATED",
+                            "extreme_price": next_extreme,
+                            "trail_stop": next_trail,
+                            "last_trail_bar_ms": next_bar_ms,
+                        },
+                    ))
                 self.conn.commit()
                 return result
             except Exception:
@@ -1967,6 +2032,24 @@ class AdvisorDB:
                     return None
                 updated = self._select_paper_position_by_id(position_id)
                 result = self._row_to_paper_position(updated) if updated is not None else None
+                if result is not None:
+                    self._append_event_on_connection(AdvisorEvent(
+                        event_type="advisor.paper_position.updated.v1",
+                        aggregate_type="paper_position",
+                        aggregate_id=position_id,
+                        occurred_at_utc=datetime.now(timezone.utc),
+                        source="advisor.storage",
+                        actor="system",
+                        correlation_id=f"paper-position:{position_id}",
+                        idempotency_key=f"paper-position:{position_id}:funding:{next_ms}",
+                        payload={
+                            "position_id": position_id,
+                            "change": "FUNDING_APPLIED",
+                            "funding_delta_usdt": delta,
+                            "funding_paid_usdt": result["funding_paid_usdt"],
+                            "last_funding_ms": next_ms,
+                        },
+                    ))
                 self.conn.commit()
                 return result
             except Exception:
@@ -2058,6 +2141,29 @@ class AdvisorDB:
                 updated = self._select_paper_position_by_id(position_id)
                 assert updated is not None
                 result = self._row_to_paper_position(updated)
+                self._append_event_on_connection(AdvisorEvent(
+                    event_type="advisor.paper_position.closed.v1",
+                    aggregate_type="paper_position",
+                    aggregate_id=position_id,
+                    occurred_at_utc=now_dt,
+                    source="advisor.storage",
+                    actor="system",
+                    correlation_id=f"paper-position:{position_id}",
+                    idempotency_key=f"paper-position:{position_id}:closed",
+                    payload={
+                        "position_id": position_id,
+                        "symbol": result["symbol"],
+                        "direction": result["direction"],
+                        "status": result["status"],
+                        "exit_price": result["exit_price"],
+                        "exit_reason": result["exit_reason"],
+                        "realized_pnl_usdt": result["realized_pnl_usdt"],
+                        "realized_r_multiple": result["realized_r_multiple"],
+                        "fees_paid_usdt": result["fees_paid_usdt"],
+                        "funding_paid_usdt": result["funding_paid_usdt"],
+                        "closed_at_utc": result["closed_at_utc"],
+                    },
+                ))
                 self.conn.commit()
                 return result
             except Exception:
