@@ -1143,5 +1143,107 @@ class TestAdvisorEventLedger(unittest.TestCase):
                 db.close()
 
 
+    def test_advisor_domain_writes_emit_atomic_events_and_ignore_duplicate_inputs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = AdvisorDB(Path(tmp) / "advisor.sqlite")
+            now = datetime(2026, 12, 13, 12, 0, tzinfo=timezone.utc)
+            try:
+                parsed = ParsedSignal(
+                    is_trade_signal=True,
+                    symbol="BTCUSDT",
+                    direction="LONG",
+                    confidence=0.8,
+                )
+                signal_id, inserted = db.record_signal(
+                    source_type="CLI",
+                    source_chat_id="test-chat",
+                    source_message_id="signal-1",
+                    raw_text="BTC long",
+                    parsed_signal=parsed,
+                    grade="PASS",
+                    reject_reasons=[],
+                    market_snapshot={"mark_price": 90000.0},
+                    created_at_utc=now,
+                    expires_at_utc=now + timedelta(hours=24),
+                )
+                self.assertTrue(inserted)
+                self.assertEqual(
+                    [event["event_type"] for event in db.list_aggregate_events("signal", str(signal_id))],
+                    ["advisor.signal.recorded.v1", "advisor.signal.graded.v1"],
+                )
+
+                _, duplicate = db.record_signal(
+                    source_type="CLI",
+                    source_chat_id="test-chat",
+                    source_message_id="signal-1",
+                    raw_text="duplicate",
+                    parsed_signal=parsed,
+                    grade="PASS",
+                    reject_reasons=[],
+                    market_snapshot={},
+                    created_at_utc=now,
+                    expires_at_utc=now + timedelta(hours=24),
+                )
+                self.assertFalse(duplicate)
+                self.assertEqual(
+                    db.conn.execute("SELECT COUNT(*) FROM advisor_events WHERE aggregate_type='signal'").fetchone()[0],
+                    2,
+                )
+
+                intel_id, intel_inserted = db.record_intel_item(
+                    source_type="X",
+                    source_chat_id="intel-chat",
+                    source_message_id="intel-1",
+                    source_url="https://x.com/example/status/1",
+                    ticker="BTCUSDT",
+                    bias="BULLISH",
+                    key_levels=["90000", "92000"],
+                    timeframe="4H",
+                    summary="Spot demand remains firm.",
+                    parser_backend="test",
+                    raw_excerpt="untrusted raw excerpt is deliberately not copied to event payload",
+                    created_at_utc=now,
+                    expires_at_utc=now + timedelta(hours=24),
+                )
+                self.assertTrue(intel_inserted)
+                intel_events = db.list_aggregate_events("intel", str(intel_id))
+                self.assertEqual(len(intel_events), 1)
+                self.assertNotIn("raw_excerpt", intel_events[0]["payload"])
+
+                brief_id = db.record_brief(
+                    brief_date_ict="2026-12-13",
+                    scheduled_for_utc=now,
+                    sent_at_utc=None,
+                    status="DRY_RUN",
+                    market_snapshot={},
+                    engine_snapshot={},
+                    included_signal_ids=[signal_id],
+                    included_intel_ids=[intel_id],
+                    rendered_text="private brief text",
+                )
+                db.record_brief(
+                    brief_date_ict="2026-12-13",
+                    scheduled_for_utc=now,
+                    sent_at_utc=now + timedelta(minutes=1),
+                    status="SENT",
+                    market_snapshot={},
+                    engine_snapshot={},
+                    included_signal_ids=[signal_id],
+                    included_intel_ids=[intel_id],
+                    rendered_text="private brief text",
+                    telegram_message_id="message-1",
+                )
+                brief_events = db.list_aggregate_events("brief", str(brief_id))
+                self.assertEqual(
+                    [event["event_type"] for event in brief_events],
+                    [
+                        "advisor.brief.generated.v1",
+                        "advisor.brief.delivery_status_changed.v1",
+                    ],
+                )
+            finally:
+                db.close()
+
+
 if __name__ == "__main__":
     unittest.main()
