@@ -33,7 +33,7 @@ export function AdvisorPaperPositionRow({
         ? (resolvedMark - pos.entry_price) * pos.qty
         : (pos.entry_price - resolvedMark) * pos.qty;
     const estExitFee = resolvedMark * pos.qty * SIDE_FRICTION;
-    upnl = gross - pos.fees_paid_usdt - estExitFee;
+    upnl = gross - pos.fees_paid_usdt - estExitFee - (pos.funding_paid_usdt ?? 0);
   }
   const upnlPct =
     typeof upnl === "number" && Number.isFinite(upnl) && pos.margin_allocated_usdt > 0
@@ -144,6 +144,25 @@ export function AdvisorPaperPositionRow({
         <span>
           RISK{" "}
           <strong className="tabular-nums text-[#0b0c0f]">{formatUsd(pos.risk_usdt)}</strong>
+        </span>
+        <span>
+          FUNDING{" "}
+          {(() => {
+            const netFund = -(pos.funding_paid_usdt ?? 0);
+            const cls =
+              Math.abs(netFund) < 0.01
+                ? "text-[#5c6370]"
+                : netFund > 0
+                  ? "text-emerald-700"
+                  : "text-rose-700";
+            const sign = Math.abs(netFund) < 0.01 ? "" : netFund > 0 ? "+" : "-";
+            return (
+              <strong className={`tabular-nums ${cls}`}>
+                {sign}
+                {formatUsd(Math.abs(netFund))}
+              </strong>
+            );
+          })()}
         </span>
       </div>
     </div>

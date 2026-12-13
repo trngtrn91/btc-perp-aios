@@ -736,6 +736,7 @@ class TestAdvisorOpenBookWatcher(unittest.TestCase):
                     db=db,
                     price_fetcher=lambda syms: {s: mark_by_sym[s] for s in syms if s in mark_by_sym},
                     klines_fetcher=lambda sym, end_ms: bars_by_sym.get(sym, []),
+                    auto_pyramid=False,
                 )
                 watcher = OpenBookWatcher(
                     db=db,
@@ -1067,6 +1068,57 @@ class TestAdvisorOpenBookWatcher(unittest.TestCase):
                 self.assertIn("🔴 CLOSED · [CTA S2 · $500] (TRAIL_STOP)", s2_msg)
                 self.assertIn("• Pool Equity: $525.00 (+5.00%)", s2_msg)
                 self.assertIn("• Free Margin: $525.00", s2_msg)
+            finally:
+                db.close()
+
+    def test_paper_scan_heartbeat_watchdog_alerts_once_and_recovers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache_dir = root / "cache"
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            scan_file = cache_dir / "paper_scan_latest.json"
+            state_path = root / "state.sqlite"
+            sdb = StateDB(state_path)
+            sdb.save_paper_state(_core_state_payload())
+            sdb.close()
+
+            t0 = datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc)
+            scan_file.write_text(
+                json.dumps({"scanned_at_utc": (t0 - timedelta(hours=5)).isoformat().replace("+00:00", "Z")}),
+                encoding="utf-8",
+            )
+
+            db = AdvisorDB(root / "advisor.sqlite")
+            try:
+                bot = _FakeNotifier()
+                watcher = OpenBookWatcher(
+                    db=db,
+                    core_reader=ReadOnlyCoreReader(state_path, core_data_dir=root),
+                    bot_client=bot,
+                    allowed_user_id="123456",
+                    heartbeat_max_age_min=270,
+                )
+                # First poll baselines silently
+                watcher.poll_once(now_utc=t0)
+                self.assertEqual(len(bot.sent), 0)
+
+                # Second poll emits exactly one stale heartbeat alert
+                watcher.poll_once(now_utc=t0 + timedelta(seconds=15))
+                self.assertEqual(len(bot.sent), 1)
+                self.assertIn("⚠️ PAPER DAEMON STALE", bot.sent[0][1])
+
+                # Third poll while still stale does NOT duplicate
+                watcher.poll_once(now_utc=t0 + timedelta(seconds=30))
+                self.assertEqual(len(bot.sent), 1)
+
+                # Fresh scan arrives -> single recovery alert
+                scan_file.write_text(
+                    json.dumps({"scanned_at_utc": (t0 + timedelta(minutes=1)).isoformat().replace("+00:00", "Z")}),
+                    encoding="utf-8",
+                )
+                watcher.poll_once(now_utc=t0 + timedelta(minutes=2))
+                self.assertEqual(len(bot.sent), 2)
+                self.assertIn("✅ PAPER DAEMON RECOVERED", bot.sent[1][1])
             finally:
                 db.close()
 

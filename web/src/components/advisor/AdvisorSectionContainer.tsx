@@ -5,6 +5,7 @@ import { AlertTriangle, RefreshCw, Terminal, X } from "lucide-react";
 import { TechBracketBox, TechButton } from "@/components/ui/TechPrimitives";
 import { ActiveIntelList } from "./ActiveIntelList";
 import { AdvisorStatusBar } from "./AdvisorStatusBar";
+import { CallerAttributionPanel } from "./CallerAttributionPanel";
 import { ManualExecutionCard } from "./ManualExecutionCard";
 import { PreNycBriefDrawer } from "./PreNycBriefDrawer";
 import { SignalAuditTable } from "./SignalAuditTable";
@@ -35,6 +36,7 @@ export function AdvisorSectionContainer({ advisor }: AdvisorSectionContainerProp
   const [briefOpen, setBriefOpen] = useState(false);
   const [intelOpen, setIntelOpen] = useState(false);
   const [auditOpen, setAuditOpen] = useState(false);
+  const [attributionOpen, setAttributionOpen] = useState(false);
 
   const approvedCardSet = new Set(data?.approved_card_ids ?? []);
   const visibleCards = (data?.active_cards ?? []).filter(
@@ -206,6 +208,12 @@ export function AdvisorSectionContainer({ advisor }: AdvisorSectionContainerProp
                   onToggle={setAuditOpen}
                 />
               </div>
+
+              <CallerAttributionPanel
+                attribution={data.attribution}
+                isOpen={attributionOpen}
+                onToggle={setAttributionOpen}
+              />
 
               <PreNycBriefDrawer
                 brief={data.latest_brief}

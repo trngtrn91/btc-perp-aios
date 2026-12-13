@@ -11,6 +11,7 @@ from engine.models import Candle
 from engine.providers.binance_rest import (
     FAPI_BASE,
     _http_get_json,
+    fetch_funding_history,
     fetch_klines,
     fetch_perp_24hr_tickers,
 )
@@ -68,6 +69,11 @@ def _default_4h_klines_fetcher(symbol: str, end_time_ms: int) -> list[Candle]:
     return fetch_klines(symbol, "4h", days=10, market="perp", end_time_ms=end_time_ms)
 
 
+def default_funding_fetcher(symbol: str, start_ms: int, end_ms: int) -> list[Any]:
+    span_days = max(2, int(max(0, end_ms - start_ms) / 86_400_000) + 2)
+    return fetch_funding_history(symbol, days=span_days, end_time_ms=end_ms)
+
+
 def evaluate_mark_exit(pos: Mapping[str, Any], mark: float) -> tuple[str, str] | None:
     """
     Evaluate 100% exit conditions against live mark price:
@@ -119,6 +125,8 @@ class AdvisorPositionMonitor:
         db: AdvisorDB,
         price_fetcher: Callable[[list[str]], Mapping[str, float]] = _default_mark_price_fetcher,
         klines_fetcher: Callable[[str, int], Sequence[Candle]] | None = _default_4h_klines_fetcher,
+        funding_fetcher: Callable[[str, int, int], Sequence[Any]] | None = None,
+        auto_pyramid: bool = True,
         atr_mult: float = 3.0,
         atr_period: int = 14,
         klines_retry_cooldown_sec: float = 60.0,
@@ -126,10 +134,13 @@ class AdvisorPositionMonitor:
         self.db = db
         self._price_fetcher = price_fetcher
         self._klines_fetcher = klines_fetcher
+        self._funding_fetcher = funding_fetcher
+        self._auto_pyramid = bool(auto_pyramid)
         self._atr_mult = float(atr_mult)
         self._atr_period = int(atr_period)
         self._klines_retry_cooldown_sec = max(0.0, float(klines_retry_cooldown_sec))
         self._klines_error_ts: dict[str, float] = {}
+        self._funding_error_ts: dict[str, float] = {}
 
     def check_once(self, *, now_utc: datetime | None = None) -> list[dict[str, Any]]:
         open_positions = self.db.list_open_paper_positions()
@@ -303,19 +314,169 @@ class AdvisorPositionMonitor:
 
         return updated_positions
 
+    def check_pyramid_triggers_once(self, *, now_utc: datetime | None = None) -> list[dict[str, Any]]:
+        """Auto-fill Leg 2 / Leg 3 when `auto_pyramid` is enabled and live mark crosses leg trigger."""
+        _ = now_utc
+        if not self._auto_pyramid:
+            return []
+        open_positions = [
+            pos for pos in self.db.list_open_paper_positions() if int(pos.get("legs_filled", 1)) < 3
+        ]
+        if not open_positions:
+            return []
+        symbols = sorted({str(p["symbol"]).upper().strip() for p in open_positions if p.get("symbol")})
+        if not symbols:
+            return []
+        try:
+            marks = dict(self._price_fetcher(symbols))
+        except Exception as exc:
+            print(f"[advisor.position_monitor] auto-pyramid price fetch error: {exc}", flush=True)
+            return []
+
+        added: list[dict[str, Any]] = []
+        for pos in open_positions:
+            sym = str(pos.get("symbol", "")).upper().strip()
+            mark = _parse_positive_float(marks.get(sym))
+            if mark is None:
+                continue
+            if evaluate_mark_exit(pos, mark) is not None:
+                continue
+            legs_filled = int(pos.get("legs_filled", 1))
+            legs = list(pos.get("pyramid_legs") or [])
+            next_leg_num = legs_filled + 1
+            next_leg = next(
+                (leg for leg in legs if int(leg.get("leg_num", 0)) == next_leg_num),
+                legs[legs_filled] if legs_filled < len(legs) else None,
+            )
+            if not isinstance(next_leg, Mapping):
+                continue
+            trigger_px = _parse_positive_float(next_leg.get("price"))
+            if trigger_px is None:
+                continue
+            direction = str(pos.get("direction", "LONG")).upper()
+            triggered = (
+                (direction == "LONG" and mark >= trigger_px)
+                or (direction == "SHORT" and mark <= trigger_px)
+            )
+            if not triggered:
+                continue
+            try:
+                updated = self.db.add_pyramid_leg(
+                    str(pos["position_id"]),
+                    fill_price=mark,
+                    expected_leg=next_leg_num,
+                )
+                added.append(updated)
+            except (ValueError, KeyError):
+                continue
+        return added
+
+    def settle_funding_once(self, *, now_utc: datetime | None = None) -> list[dict[str, Any]]:
+        """Settle 8h Binance perp funding cashflows idempotently on open Advisor positions."""
+        if self._funding_fetcher is None:
+            return []
+        open_positions = self.db.list_open_paper_positions()
+        if not open_positions:
+            return []
+        now_dt = (now_utc or datetime.now(tz=timezone.utc)).astimezone(timezone.utc)
+        now_sec = now_dt.timestamp()
+        now_ms = int(now_sec * 1000)
+
+        by_symbol: dict[str, list[tuple[dict[str, Any], int, int | None]]] = {}
+        for pos in open_positions:
+            sym = str(pos.get("symbol", "")).upper().strip()
+            if not sym:
+                continue
+            last_err_ts = self._funding_error_ts.get(sym)
+            if last_err_ts is not None and (now_sec - last_err_ts) < self._klines_retry_cooldown_sec:
+                continue
+            try:
+                opened_ms = int(parse_iso_utc(str(pos["opened_at_utc"])).timestamp() * 1000)
+            except ValueError:
+                continue
+            raw_last_f = pos.get("last_funding_ms")
+            last_f_ms = int(raw_last_f) if raw_last_f is not None else None
+            wm_ms = max(opened_ms, last_f_ms or 0)
+            if now_ms <= wm_ms:
+                continue
+            by_symbol.setdefault(sym, []).append((pos, wm_ms, last_f_ms))
+
+        updated_list: list[dict[str, Any]] = []
+        for sym, items in sorted(by_symbol.items()):
+            min_wm = min(item[1] for item in items)
+            try:
+                points = list(self._funding_fetcher(sym, min_wm, now_ms))
+            except Exception as exc:
+                self._funding_error_ts[sym] = now_sec
+                print(f"[advisor.position_monitor] funding fetch error for {sym}: {exc}", flush=True)
+                continue
+            self._funding_error_ts.pop(sym, None)
+            if not points:
+                continue
+
+            for pos, wm_ms, last_f_ms in items:
+                direction = str(pos.get("direction", "LONG")).upper()
+                notional = float(pos.get("notional_usdt", 0.0) or 0.0)
+                if notional <= 0.0:
+                    continue
+                delta = 0.0
+                max_ft_ms = 0
+                for pt in points:
+                    if isinstance(pt, Mapping):
+                        ft_raw = pt.get("funding_time_ms") or pt.get("fundingTime")
+                        rate_raw = pt.get("funding_rate") if "funding_rate" in pt else pt.get("fundingRate")
+                    else:
+                        ft_raw = getattr(pt, "funding_time_ms", None)
+                        rate_raw = getattr(pt, "funding_rate", None)
+                    if ft_raw is None or rate_raw is None:
+                        continue
+                    try:
+                        ft_ms = int(ft_raw)
+                        rate = float(rate_raw)
+                    except (TypeError, ValueError):
+                        continue
+                    if not math.isfinite(rate) or ft_ms <= wm_ms or ft_ms > now_ms:
+                        continue
+                    cashflow = notional * rate
+                    delta += cashflow if direction == "LONG" else -cashflow
+                    if ft_ms > max_ft_ms:
+                        max_ft_ms = ft_ms
+                if max_ft_ms <= 0:
+                    continue
+                try:
+                    updated = self.db.apply_paper_position_funding(
+                        str(pos["position_id"]),
+                        funding_delta_usdt=delta,
+                        last_funding_ms=max_ft_ms,
+                        expected_last_funding_ms=last_f_ms,
+                    )
+                    if updated is not None:
+                        updated_list.append(updated)
+                except (ValueError, KeyError):
+                    continue
+        return updated_list
+
 
 async def advisor_position_monitor_loop(
     monitor: AdvisorPositionMonitor,
     *,
     poll_interval_sec: float = 15.0,
 ) -> None:
-    """Asyncio loop checking OPEN Advisor positions against live TP/SL/LIQ and 4H Chandelier trails."""
+    """Asyncio loop checking OPEN Advisor positions against live TP/SL/LIQ, funding, and 4H Chandelier trails."""
     interval = max(5.0, float(poll_interval_sec))
     while True:
+        try:
+            await asyncio.to_thread(monitor.settle_funding_once)
+        except Exception as exc:
+            print(f"[advisor.position_monitor] funding error: {exc}", flush=True)
         try:
             await asyncio.to_thread(monitor.check_once)
         except Exception as exc:
             print(f"[advisor.position_monitor] check error: {exc}", flush=True)
+        try:
+            await asyncio.to_thread(monitor.check_pyramid_triggers_once)
+        except Exception as exc:
+            print(f"[advisor.position_monitor] auto-pyramid error: {exc}", flush=True)
         try:
             await asyncio.to_thread(monitor.ratchet_trails_once)
         except Exception as exc:

@@ -11,12 +11,13 @@ from typing import Any
 from engine.strategy.playbooks import PlaybookConfig, default_primary_playbook, match_playbook_filter
 from engine.strategy.profiles import V32_CTA_CORE_PROFILE
 
+from advisor.analytics import build_attribution_summary
 from advisor.config import ict_tz
 from advisor.grader import resolve_h1_risk_and_heat
 from advisor.ingestors.telegram_bot import split_telegram_text
 from advisor.market_context import MarketContextProvider
 from advisor.models import BriefPayload, CoreStateSnapshot
-from advisor.storage import AdvisorDB, ReadOnlyCoreReader, load_enabled_playbooks
+from advisor.storage import ADVISOR_SIDE_FRICTION, AdvisorDB, ReadOnlyCoreReader, load_enabled_playbooks
 
 DIVIDER = "━━━━━━━━━━━━━━━━━━━━"
 
@@ -161,6 +162,22 @@ class PreNycBriefBuilder:
         else:
             next_ev_str = "None scheduled"
 
+        calendar_warning_line: str | None = None
+        if hasattr(self.market_provider, "calendar_coverage_days"):
+            days_left, max_cal_date = self.market_provider.calendar_coverage_days(now)
+            if days_left is None:
+                calendar_warning_line = (
+                    "  ↳ ⚠️ Macro calendar coverage missing/empty — refresh config/macro_calendar.json"
+                )
+            elif days_left < 0.0:
+                calendar_warning_line = (
+                    f"  ↳ ⚠️ Macro calendar coverage expired ({max_cal_date}) — refresh config/macro_calendar.json"
+                )
+            elif days_left < 14.0:
+                calendar_warning_line = (
+                    f"  ↳ ⚠️ Macro calendar coverage expires in {int(days_left)}d ({max_cal_date}) — refresh config/macro_calendar.json"
+                )
+
         # Collect Core-6 live snapshots
         market_snapshots: dict[str, dict[str, Any]] = {}
         valid_snaps: list[tuple[str, dict[str, Any]]] = []
@@ -244,8 +261,10 @@ class PreNycBriefBuilder:
             DIVIDER,
             f"• Macro Gate: {macro.get('regime', 'ALLOW')} ({float(macro.get('size_multiplier', 1.0)):.1f}x)",
             f"  ↳ Next Tier-1: {next_ev_str}",
-            f"• Trend (Core-6): {trend_summary}",
         ]
+        if calendar_warning_line:
+            sec1_lines.append(calendar_warning_line)
+        sec1_lines.append(f"• Trend (Core-6): {trend_summary}")
         if failed_syms:
             sec1_lines.append(f"  ↳ Unavailable: {', '.join(failed_syms)}")
         sec1_lines.extend(
@@ -258,6 +277,25 @@ class PreNycBriefBuilder:
                 f"• 24h Signal Filter: {grade_counts['PASS']} PASS / {grade_counts['REJECT']} REJECT ({top_rej})",
             ]
         )
+        try:
+            attr = build_attribution_summary(self.db)
+            attr_parts: list[str] = []
+            top_closed_src = next((s for s in attr["sources"] if s["closed_trades"] > 0), None)
+            if top_closed_src is not None:
+                pnl_v = float(top_closed_src["net_pnl_usdt"])
+                pnl_s = f"{'+' if pnl_v >= 0 else '-'}${abs(pnl_v):,.0f}"
+                attr_parts.append(
+                    f"Top source {top_closed_src['source_name']} ({pnl_s}, {top_closed_src['win_rate_pct']:.0f}%W)"
+                )
+            top_eval_gate = next((g for g in attr["gates"] if g["evaluated_24h_count"] > 0), None)
+            if top_eval_gate is not None:
+                attr_parts.append(
+                    f"Gate {top_eval_gate['reason_code']} 24h {top_eval_gate['avg_24h_r']:+.2f}R"
+                )
+            if attr_parts:
+                sec1_lines.append(f"  ↳ Attribution: {' · '.join(attr_parts)}")
+        except Exception as exc:
+            print(f"[advisor.brief_builder] attribution summary error: {exc}", flush=True)
 
         # Section 2: The Play (Directional Bias + Stacked Coin Cards)
         bias_summary, bull_4h, bear_4h, total_valid = _derive_directional_bias(market_snapshots, pos)
@@ -464,10 +502,12 @@ class PreNycBriefBuilder:
                     lev = int(round(float(ap.get("leverage", 5.0) or 5.0)))
                     legs_filled = int(ap.get("legs_filled", 1) or 1)
                     fees_paid = float(ap.get("fees_paid_usdt", 0.0) or 0.0)
+                    funding_paid = float(ap.get("funding_paid_usdt", 0.0) or 0.0)
                     mkt_px = (market_snapshots.get(sym) or {}).get("live_price")
                     mark_px = float(mkt_px) if mkt_px is not None else entry
                     gross_u = (mark_px - entry) * qty if direction == "LONG" else (entry - mark_px) * qty
-                    upnl = gross_u - (fees_paid * 2.0)
+                    est_exit_fee = mark_px * qty * ADVISOR_SIDE_FRICTION
+                    upnl = gross_u - fees_paid - est_exit_fee - funding_paid
                     roe_pct = (upnl / margin * 100.0) if margin > 0 else 0.0
                     if direction == "LONG":
                         locked_gross = (trail - entry) * qty
@@ -475,13 +515,14 @@ class PreNycBriefBuilder:
                     else:
                         locked_gross = (entry - trail) * qty
                         buf_pct = ((trail - mark_px) / mark_px) * 100.0 if mark_px > 0 else 0.0
-                    locked_net = locked_gross - (fees_paid * 2.0)
+                    locked_net = locked_gross - fees_paid - (trail * qty * ADVISOR_SIDE_FRICTION) - funding_paid
                     base_asset = sym[:-4] if sym.endswith("USDT") else sym
+                    fund_suffix = f" · Fund {_fmt_signed_usd(-funding_paid)}" if abs(funding_paid) >= 0.01 else ""
 
                     sec4_lines.append(f"  {sym} {direction} · {lev}x ({legs_filled}/3 Legs)")
                     sec4_lines.append(f"  • Avg Entry: {_fmt_px(entry)}")
                     sec4_lines.append(
-                        f"  • Mark / uPnL: {_fmt_px(mark_px)} · {_fmt_signed_usd(upnl)} ({roe_pct:+.1f}% ROE)"
+                        f"  • Mark / uPnL: {_fmt_px(mark_px)} · {_fmt_signed_usd(upnl)} ({roe_pct:+.1f}% ROE{fund_suffix})"
                     )
                     sec4_lines.append(
                         f"  • Size / Margin: {_fmt_qty(qty)} {base_asset} (${notional:,.2f}) · ${margin:,.2f} margin"

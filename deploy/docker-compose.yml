@@ -10,15 +10,30 @@ services:
     volumes:
       - ../data:/app/data
 
+  advisor:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.advisor
+    container_name: btcperp-advisor
+    restart: unless-stopped
+    env_file:
+      - ../.env
+    volumes:
+      - ../data:/app/data
+    depends_on:
+      - engine
+
   web:
     build:
       context: ..
       dockerfile: deploy/Dockerfile.web
     container_name: btcperp-web
     restart: unless-stopped
+    env_file:
+      - ../.env
     ports:
       - "3001:3001"
     volumes:
-      - ../data:/app/data:ro
+      - ../data:/app/data
     depends_on:
       - engine

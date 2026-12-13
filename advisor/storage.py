@@ -169,6 +169,8 @@ CREATE TABLE IF NOT EXISTS advisor_paper_positions (
     margin_allocated_usdt REAL NOT NULL,
     risk_usdt REAL NOT NULL,
     fees_paid_usdt REAL NOT NULL DEFAULT 0.0,
+    funding_paid_usdt REAL NOT NULL DEFAULT 0.0,
+    last_funding_ms INTEGER,
     opened_at_utc TEXT NOT NULL,
     closed_at_utc TEXT,
     exit_price REAL,
@@ -181,6 +183,29 @@ CREATE INDEX IF NOT EXISTS idx_advisor_paper_status_opened
     ON advisor_paper_positions (status, opened_at_utc DESC);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_advisor_paper_open_symbol
     ON advisor_paper_positions (symbol) WHERE status = 'OPEN';
+
+CREATE TABLE IF NOT EXISTS advisor_signal_counterfactuals (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    signal_id INTEGER UNIQUE NOT NULL REFERENCES advisor_signals(id) ON DELETE CASCADE,
+    symbol TEXT NOT NULL,
+    direction TEXT NOT NULL CHECK (direction IN ('LONG', 'SHORT')),
+    entry_ref REAL NOT NULL,
+    initial_stop REAL,
+    reject_reasons_json TEXT NOT NULL DEFAULT '[]',
+    signal_created_at_utc TEXT NOT NULL,
+    eval_24h_price REAL,
+    eval_24h_r REAL,
+    eval_24h_outcome TEXT CHECK (eval_24h_outcome IN ('WIN', 'LOSS', 'STOPPED', 'PENDING') OR eval_24h_outcome IS NULL),
+    eval_72h_price REAL,
+    eval_72h_r REAL,
+    eval_72h_outcome TEXT CHECK (eval_72h_outcome IN ('WIN', 'LOSS', 'STOPPED', 'PENDING') OR eval_72h_outcome IS NULL),
+    status TEXT NOT NULL CHECK (status IN ('PENDING_72H', 'COMPLETE', 'SKIPPED')),
+    skip_reason TEXT,
+    evaluated_at_utc TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_advisor_cf_status
+    ON advisor_signal_counterfactuals (status, signal_created_at_utc);
 """
 
 
@@ -306,6 +331,16 @@ class AdvisorDB:
         if "exit_reason" not in cols:
             self.conn.execute("ALTER TABLE advisor_paper_positions ADD COLUMN exit_reason TEXT")
             added_col = True
+        if "funding_paid_usdt" not in cols:
+            self.conn.execute(
+                "ALTER TABLE advisor_paper_positions ADD COLUMN funding_paid_usdt REAL NOT NULL DEFAULT 0.0"
+            )
+            added_col = True
+        if "last_funding_ms" not in cols:
+            self.conn.execute(
+                "ALTER TABLE advisor_paper_positions ADD COLUMN last_funding_ms INTEGER"
+            )
+            added_col = True
         if added_col:
             self.conn.commit()
 
@@ -359,6 +394,8 @@ class AdvisorDB:
                     margin_allocated_usdt REAL NOT NULL,
                     risk_usdt REAL NOT NULL,
                     fees_paid_usdt REAL NOT NULL DEFAULT 0.0,
+                    funding_paid_usdt REAL NOT NULL DEFAULT 0.0,
+                    last_funding_ms INTEGER,
                     opened_at_utc TEXT NOT NULL,
                     closed_at_utc TEXT,
                     exit_price REAL,
@@ -419,6 +456,17 @@ class AdvisorDB:
             raise sqlite3.IntegrityError(
                 f"Foreign key check failed after advisor_paper_positions migration: {fk_violations}"
             )
+
+    def checkpoint_wal(self, mode: str = "TRUNCATE") -> tuple[int, int, int]:
+        """Run a SQLite WAL checkpoint (`PASSIVE`, `FULL`, `RESTART`, or `TRUNCATE`) under lock."""
+        clean_mode = str(mode or "TRUNCATE").strip().upper()
+        if clean_mode not in {"PASSIVE", "FULL", "RESTART", "TRUNCATE"}:
+            raise ValueError(f"Unsupported WAL checkpoint mode: {mode}")
+        with self._lock:
+            row = self.conn.execute(f"PRAGMA wal_checkpoint({clean_mode});").fetchone()
+            if row is None:
+                return (0, 0, 0)
+            return (int(row[0] or 0), int(row[1] or 0), int(row[2] or 0))
 
     def close(self) -> None:
         with self._lock:
@@ -543,6 +591,14 @@ class AdvisorDB:
                 """,
                 (telegram_message_id, to_iso_utc(delivered_at_utc), card_id),
             )
+
+    def get_manual_card(self, card_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT * FROM advisor_manual_cards WHERE card_id = ? LIMIT 1",
+                (str(card_id),),
+            ).fetchone()
+            return dict(row) if row is not None else None
 
     def record_intel_item(
         self,
@@ -1059,6 +1115,16 @@ class AdvisorDB:
             "margin_allocated_usdt": float(row["margin_allocated_usdt"]),
             "risk_usdt": float(row["risk_usdt"]),
             "fees_paid_usdt": float(row["fees_paid_usdt"]),
+            "funding_paid_usdt": (
+                float(row["funding_paid_usdt"])
+                if ("funding_paid_usdt" in cols and row["funding_paid_usdt"] is not None)
+                else 0.0
+            ),
+            "last_funding_ms": (
+                int(row["last_funding_ms"])
+                if ("last_funding_ms" in cols and row["last_funding_ms"] is not None)
+                else None
+            ),
             "opened_at_utc": str(row["opened_at_utc"]),
             "closed_at_utc": str(row["closed_at_utc"]) if row["closed_at_utc"] is not None else None,
             "exit_price": float(row["exit_price"]) if row["exit_price"] is not None else None,
@@ -1288,6 +1354,20 @@ class AdvisorDB:
             ).fetchall()
             return [self._row_to_paper_position(row) for row in rows]
 
+    def get_paper_position(self, position_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._select_paper_position_by_id(str(position_id))
+            return self._row_to_paper_position(row) if row is not None else None
+
+    def get_open_paper_position_by_symbol(self, symbol: str) -> dict[str, Any] | None:
+        clean_sym = str(symbol or "").upper().strip()
+        with self._lock:
+            row = self.conn.execute(
+                f"{self._PAPER_POSITION_SELECT} WHERE p.symbol = ? AND p.status = 'OPEN' LIMIT 1",
+                (clean_sym,),
+            ).fetchone()
+            return self._row_to_paper_position(row) if row is not None else None
+
     def list_closed_paper_positions(self, limit: int = 20) -> list[dict[str, Any]]:
         with self._lock:
             rows = self.conn.execute(
@@ -1308,6 +1388,7 @@ class AdvisorDB:
         position_id: str,
         *,
         fill_price: float | None = None,
+        expected_leg: int | None = None,
     ) -> dict[str, Any]:
         with self._lock:
             self.conn.execute("BEGIN IMMEDIATE")
@@ -1322,6 +1403,10 @@ class AdvisorDB:
                     raise ValueError(f"Position {position_id} is not OPEN")
 
                 legs_filled = int(row["legs_filled"])
+                if expected_leg is not None and int(expected_leg) != legs_filled + 1:
+                    raise ValueError(
+                        f"Expected Leg {expected_leg} but position is currently on Leg {legs_filled}"
+                    )
                 if legs_filled >= 3:
                     raise ValueError(f"Position {position_id} already has all 3 legs filled")
 
@@ -1460,6 +1545,45 @@ class AdvisorDB:
                 self.conn.rollback()
                 raise
 
+    def apply_paper_position_funding(
+        self,
+        position_id: str,
+        *,
+        funding_delta_usdt: float,
+        last_funding_ms: int,
+        expected_last_funding_ms: int | None,
+    ) -> dict[str, Any] | None:
+        delta = float(funding_delta_usdt)
+        next_ms = int(last_funding_ms)
+        if not math.isfinite(delta):
+            raise ValueError("funding_delta_usdt must be finite")
+        if next_ms <= 0:
+            raise ValueError("last_funding_ms must be positive")
+        expected_val = int(expected_last_funding_ms) if expected_last_funding_ms is not None else 0
+
+        with self._lock:
+            self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = self.conn.execute(
+                    """
+                    UPDATE advisor_paper_positions
+                    SET funding_paid_usdt = funding_paid_usdt + ?,
+                        last_funding_ms = ?
+                    WHERE position_id = ? AND status = 'OPEN' AND COALESCE(last_funding_ms, 0) = ?
+                    """,
+                    (delta, next_ms, position_id, expected_val),
+                )
+                if cur.rowcount != 1:
+                    self.conn.rollback()
+                    return None
+                updated = self._select_paper_position_by_id(position_id)
+                result = self._row_to_paper_position(updated) if updated is not None else None
+                self.conn.commit()
+                return result
+            except Exception:
+                self.conn.rollback()
+                raise
+
     def close_paper_position(
         self,
         position_id: str,
@@ -1505,11 +1629,16 @@ class AdvisorDB:
                 risk_usdt = float(row["risk_usdt"])
                 exit_fees = resolved_exit * qty * ADVISOR_SIDE_FRICTION
                 total_fees = float(row["fees_paid_usdt"]) + exit_fees
+                funding_paid = (
+                    float(row["funding_paid_usdt"])
+                    if ("funding_paid_usdt" in row.keys() and row["funding_paid_usdt"] is not None)
+                    else 0.0
+                )
                 if str(row["direction"]) == "LONG":
                     gross_pnl = (resolved_exit - entry) * qty
                 else:
                     gross_pnl = (entry - resolved_exit) * qty
-                net_pnl = gross_pnl - total_fees
+                net_pnl = gross_pnl - total_fees - funding_paid
                 net_r = (net_pnl / risk_usdt) if risk_usdt > 0.0 else 0.0
 
                 cur = self.conn.execute(
@@ -1545,6 +1674,112 @@ class AdvisorDB:
             except Exception:
                 self.conn.rollback()
                 raise
+
+    def list_pending_counterfactual_signals(
+        self,
+        *,
+        now_utc: datetime,
+        limit: int = 5,
+    ) -> list[dict[str, Any]]:
+        now_dt = now_utc.astimezone(timezone.utc)
+        cutoff_24h = to_iso_utc(now_dt - timedelta(hours=24))
+        cutoff_72h = to_iso_utc(now_dt - timedelta(hours=72))
+        with self._lock:
+            rows = self.conn.execute(
+                """
+                SELECT s.id AS signal_id, s.symbol, s.direction, s.parsed_json,
+                       s.reject_reasons_json, s.market_snapshot_json, s.created_at_utc,
+                       cf.status AS cf_status, cf.eval_24h_price, cf.eval_24h_r, cf.eval_24h_outcome
+                FROM advisor_signals s
+                LEFT JOIN advisor_signal_counterfactuals cf ON cf.signal_id = s.id
+                WHERE s.grade = 'REJECT'
+                  AND s.symbol IS NOT NULL
+                  AND s.direction IN ('LONG', 'SHORT')
+                  AND s.created_at_utc <= ?
+                  AND (
+                      cf.signal_id IS NULL
+                      OR (cf.status = 'PENDING_72H' AND s.created_at_utc <= ?)
+                  )
+                ORDER BY s.created_at_utc ASC, s.id ASC
+                LIMIT ?
+                """,
+                (cutoff_24h, cutoff_72h, max(1, int(limit))),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def upsert_signal_counterfactual(self, record: Mapping[str, Any]) -> None:
+        with self._lock, self.conn:
+            self.conn.execute(
+                """
+                INSERT INTO advisor_signal_counterfactuals (
+                    signal_id, symbol, direction, entry_ref, initial_stop,
+                    reject_reasons_json, signal_created_at_utc,
+                    eval_24h_price, eval_24h_r, eval_24h_outcome,
+                    eval_72h_price, eval_72h_r, eval_72h_outcome,
+                    status, skip_reason, evaluated_at_utc
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(signal_id) DO UPDATE SET
+                    eval_24h_price = COALESCE(excluded.eval_24h_price, advisor_signal_counterfactuals.eval_24h_price),
+                    eval_24h_r = COALESCE(excluded.eval_24h_r, advisor_signal_counterfactuals.eval_24h_r),
+                    eval_24h_outcome = COALESCE(excluded.eval_24h_outcome, advisor_signal_counterfactuals.eval_24h_outcome),
+                    eval_72h_price = COALESCE(excluded.eval_72h_price, advisor_signal_counterfactuals.eval_72h_price),
+                    eval_72h_r = COALESCE(excluded.eval_72h_r, advisor_signal_counterfactuals.eval_72h_r),
+                    eval_72h_outcome = COALESCE(excluded.eval_72h_outcome, advisor_signal_counterfactuals.eval_72h_outcome),
+                    status = excluded.status,
+                    skip_reason = excluded.skip_reason,
+                    evaluated_at_utc = excluded.evaluated_at_utc
+                """,
+                (
+                    int(record["signal_id"]),
+                    str(record["symbol"]),
+                    str(record["direction"]),
+                    float(record["entry_ref"]),
+                    record.get("initial_stop"),
+                    str(record.get("reject_reasons_json") or "[]"),
+                    str(record["signal_created_at_utc"]),
+                    record.get("eval_24h_price"),
+                    record.get("eval_24h_r"),
+                    record.get("eval_24h_outcome"),
+                    record.get("eval_72h_price"),
+                    record.get("eval_72h_r"),
+                    record.get("eval_72h_outcome"),
+                    str(record["status"]),
+                    record.get("skip_reason"),
+                    str(record["evaluated_at_utc"]),
+                ),
+            )
+
+    def list_signal_counterfactuals(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT * FROM advisor_signal_counterfactuals ORDER BY signal_created_at_utc DESC, id DESC"
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def list_all_signals_for_attribution(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self.conn.execute(
+                """
+                SELECT id, source_type, source_chat_name, grade, reject_reasons_json
+                FROM advisor_signals
+                ORDER BY id DESC
+                """
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def list_closed_paper_positions_for_attribution(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self.conn.execute(
+                """
+                SELECT p.position_id, p.signal_id, p.realized_pnl_usdt, p.realized_r_multiple,
+                       p.funding_paid_usdt, s.source_type, s.source_chat_name
+                FROM advisor_paper_positions p
+                LEFT JOIN advisor_signals s ON s.id = p.signal_id
+                WHERE p.status != 'OPEN'
+                ORDER BY p.closed_at_utc DESC
+                """
+            ).fetchall()
+            return [dict(r) for r in rows]
 
 
 class ReadOnlyCoreReader:
@@ -2205,3 +2440,42 @@ class ReadOnlyCoreReader:
                 }
             )
         return skips
+
+    def load_latest_scan_timestamp(self) -> datetime | None:
+        """Read-only timestamp of latest paper scan (`paper_scan_latest.json` or `paper_bar_audits`)."""
+        candidates: list[datetime] = []
+        scan_latest = self._read_json_optional(self.core_data_dir / "cache" / "paper_scan_latest.json")
+        if isinstance(scan_latest, dict):
+            raw_ts = scan_latest.get("scanned_at_utc")
+            if raw_ts:
+                try:
+                    candidates.append(parse_iso_utc(str(raw_ts)))
+                except ValueError:
+                    pass
+
+        if self.state_db_path.is_file():
+            try:
+                conn = self._connect_ro()
+                try:
+                    for table_name in ("paper_bar_audits", "paper_cycles"):
+                        if not self._table_exists(conn, table_name):
+                            continue
+                        if self._table_has_column(conn, table_name, "is_sample"):
+                            row = conn.execute(
+                                f"SELECT MAX(scanned_at_utc) AS ts FROM {table_name} WHERE is_sample = 0"
+                            ).fetchone()
+                        else:
+                            row = conn.execute(
+                                f"SELECT MAX(scanned_at_utc) AS ts FROM {table_name}"
+                            ).fetchone()
+                        if row is not None and row["ts"]:
+                            try:
+                                candidates.append(parse_iso_utc(str(row["ts"])))
+                            except ValueError:
+                                pass
+                finally:
+                    conn.close()
+            except Exception:
+                pass
+
+        return max(candidates) if candidates else None

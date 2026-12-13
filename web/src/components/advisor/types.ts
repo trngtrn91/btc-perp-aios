@@ -57,6 +57,7 @@ export interface AdvisorPaperPosition {
   margin_allocated_usdt: number;
   risk_usdt: number;
   fees_paid_usdt: number;
+  funding_paid_usdt: number;
   opened_at_utc: string;
   closed_at_utc: string | null;
   exit_price: number | null;
@@ -118,6 +119,38 @@ export interface AdvisorStatusSummary {
   advisor_realized_pnl_usdt: number;
 }
 
+export interface SourceAttributionRow {
+  source_name: string;
+  source_type: string;
+  total_signals: number;
+  pass_count: number;
+  reject_count: number;
+  needs_sl_count: number;
+  closed_trades: number;
+  win_count: number;
+  win_rate_pct: number | null;
+  avg_r: number | null;
+  net_pnl_usdt: number;
+}
+
+export interface GateAttributionRow {
+  reason_code: string;
+  rejected_count: number;
+  evaluated_24h_count: number;
+  hypothetical_win_rate_24h_pct: number | null;
+  avg_24h_r: number | null;
+  evaluated_72h_count: number;
+  hypothetical_win_rate_72h_pct: number | null;
+  avg_72h_r: number | null;
+}
+
+export interface AdvisorAttributionSummary {
+  sources: SourceAttributionRow[];
+  gates: GateAttributionRow[];
+  evaluated_count: number;
+  pending_count: number;
+}
+
 export interface AdvisorApiResponse {
   available: boolean;
   db_path: string;
@@ -131,4 +164,5 @@ export interface AdvisorApiResponse {
   closed_paper_positions: AdvisorPaperPosition[];
   approved_card_ids: string[];
   watch_chats: string[];
+  attribution: AdvisorAttributionSummary;
 }

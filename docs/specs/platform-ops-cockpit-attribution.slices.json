@@ -1,0 +1,114 @@
+{
+  "spec": "docs/specs/platform-ops-cockpit-attribution.md",
+  "feature": "platform-ops-cockpit-attribution",
+  "branch": "feat/platform-ops-cockpit-attribution",
+  "slices": [
+    {
+      "id": "slice-1-ops-docker-ci-calendar",
+      "title": "Ops Scripts, Docker/Compose Parity, CI, Macro Calendar & Web PROJECT_ROOT",
+      "depends_on": [],
+      "allowed_files": [
+        "scripts/run-paper-daemon.ps1",
+        "deploy/Dockerfile.engine",
+        "deploy/Dockerfile.advisor",
+        "deploy/docker-compose.yml",
+        ".gitignore",
+        ".github/workflows/ci.yml",
+        "config/macro_calendar.json",
+        "web/src/app/api/positioning/route.ts",
+        "web/src/app/api/backtest/route.ts",
+        "tests/test_advisor_ops_hygiene.py"
+      ],
+      "verify_cmd": "python -m unittest tests.test_macro_and_sheets tests.test_advisor_ops_hygiene tests.test_advisor_guardrails -v"
+    },
+    {
+      "id": "slice-2-heartbeat-wal-macro-guard",
+      "title": "Paper-Scan Heartbeat Watchdog, Hourly WAL Checkpoint & Macro Expiry Guard",
+      "depends_on": [
+        "slice-1-ops-docker-ci-calendar"
+      ],
+      "allowed_files": [
+        "advisor/config.py",
+        "advisor/storage.py",
+        "advisor/market_context.py",
+        "advisor/open_book_watcher.py",
+        "advisor/brief_builder.py",
+        "advisor/ingestors/telegram_bot.py",
+        "advisor/cli.py",
+        "tests/test_advisor_ops_hygiene.py",
+        "tests/test_advisor_open_book_watcher.py",
+        "tests/test_advisor_brief.py"
+      ],
+      "verify_cmd": "python -m unittest tests.test_advisor_ops_hygiene tests.test_advisor_open_book_watcher tests.test_advisor_brief tests.test_advisor_guardrails -v"
+    },
+    {
+      "id": "slice-3-funding-and-auto-pyramid",
+      "title": "8h Perp Funding Settlement & Automated Leg 2/3 Pyramid Triggers",
+      "depends_on": [
+        "slice-2-heartbeat-wal-macro-guard"
+      ],
+      "allowed_files": [
+        "advisor/storage.py",
+        "advisor/position_monitor.py",
+        "advisor/open_book_watcher.py",
+        "advisor/cli.py",
+        "tests/test_advisor_position_monitor.py",
+        "tests/test_advisor_paper_positions.py"
+      ],
+      "verify_cmd": "python -m unittest tests.test_advisor_position_monitor tests.test_advisor_paper_positions tests.test_advisor_open_book_watcher tests.test_advisor_guardrails -v"
+    },
+    {
+      "id": "slice-4-caller-attribution-counterfactuals",
+      "title": "Caller Attribution & Rejected-Signal 24h/72h Counterfactual Scorer",
+      "depends_on": [
+        "slice-3-funding-and-auto-pyramid"
+      ],
+      "allowed_files": [
+        "advisor/storage.py",
+        "advisor/analytics.py",
+        "advisor/open_book_watcher.py",
+        "advisor/brief_builder.py",
+        "advisor/cli.py",
+        "tests/test_advisor_analytics.py",
+        "tests/test_advisor_brief.py"
+      ],
+      "verify_cmd": "python -m unittest tests.test_advisor_analytics tests.test_advisor_brief tests.test_advisor_open_book_watcher tests.test_advisor_guardrails -v"
+    },
+    {
+      "id": "slice-5-telegram-mobile-cockpit",
+      "title": "Telegram Mobile Cockpit Commands, Inline Keyboards & Callback Handlers",
+      "depends_on": [
+        "slice-4-caller-attribution-counterfactuals"
+      ],
+      "allowed_files": [
+        "advisor/ingestors/telegram_bot.py",
+        "advisor/ingestors/telethon_listener.py",
+        "advisor/open_book_watcher.py",
+        "advisor/storage.py",
+        "tests/test_advisor_telegram_cockpit.py",
+        "tests/test_advisor_telethon_listener.py",
+        "tests/test_advisor_open_book_watcher.py"
+      ],
+      "verify_cmd": "python -m unittest discover -s tests -v"
+    },
+    {
+      "id": "slice-6-web-funding-and-attribution-ui",
+      "title": "Web API & UI Funding Display and CallerAttributionPanel",
+      "depends_on": [
+        "slice-5-telegram-mobile-cockpit"
+      ],
+      "allowed_files": [
+        "web/src/components/advisor/types.ts",
+        "web/src/lib/advisorDb.ts",
+        "web/src/app/api/advisor/route.ts",
+        "web/src/app/api/advisor/positions/[id]/route.ts",
+        "web/src/components/advisor/AdvisorPaperPositionRow.tsx",
+        "web/src/components/advisor/ClosedAdvisorTradesPanel.tsx",
+        "web/src/components/advisor/CallerAttributionPanel.tsx",
+        "web/src/components/advisor/AdvisorSectionContainer.tsx",
+        "web/tests/advisorDb.test.mjs"
+      ],
+      "verify_cmd": "Push-Location web; npm.cmd run lint; node --test tests/advisorDb.test.mjs; Pop-Location"
+    }
+  ]
+}

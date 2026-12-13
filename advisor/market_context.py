@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import math
 import time
 from datetime import datetime, timezone
@@ -22,7 +23,7 @@ from engine.providers.binance_rest import (
 from engine.strategy.macro_guard import evaluate_macro_regime
 from engine.strategy.profiles import V32_CTA_CORE_PROFILE
 
-from advisor.models import SymbolMarketSnapshot, to_iso_utc
+from advisor.models import SymbolMarketSnapshot, parse_iso_utc, to_iso_utc
 
 
 class MarketContextProvider:
@@ -95,6 +96,37 @@ class MarketContextProvider:
             now_utc=now_utc or datetime.now(tz=timezone.utc),
             sentinel_override=sentinel_override,
         )
+
+    def calendar_coverage_days(
+        self, now_utc: datetime | None = None
+    ) -> tuple[float | None, str | None]:
+        """Return (days_remaining, max_event_date_utc) for macro_calendar.json coverage."""
+        if not self.calendar_path.is_file():
+            return None, None
+        try:
+            data = json.loads(self.calendar_path.read_text(encoding="utf-8"))
+        except Exception:
+            return None, None
+        events = data.get("events") if isinstance(data, dict) else None
+        if not isinstance(events, list) or not events:
+            return None, None
+        parsed_dates: list[datetime] = []
+        for ev in events:
+            if not isinstance(ev, dict):
+                continue
+            raw_ts = ev.get("timestamp_utc")
+            if not raw_ts:
+                continue
+            try:
+                parsed_dates.append(parse_iso_utc(str(raw_ts)))
+            except ValueError:
+                continue
+        if not parsed_dates:
+            return None, None
+        max_dt = max(parsed_dates)
+        now = (now_utc or datetime.now(tz=timezone.utc)).astimezone(timezone.utc)
+        days_left = (max_dt - now).total_seconds() / 86400.0
+        return days_left, max_dt.strftime("%Y-%m-%d")
 
     def get_symbol_context(
         self,

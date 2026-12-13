@@ -10,6 +10,7 @@ from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from advisor.analytics import CounterfactualEvaluator
 from advisor.brief_builder import PreNycBriefBuilder
 from advisor.card_formatter import format_manual_card, format_reject_summary
 from advisor.config import AdvisorConfig, SIGNAL_TTL_HOURS, load_config
@@ -21,7 +22,7 @@ from advisor.ingestors.telethon_listener import TelethonSignalProcessor, run_tel
 from advisor.llm_client import GeminiRESTClient
 from advisor.market_context import MarketContextProvider
 from advisor.open_book_watcher import OpenBookWatcher, open_book_watcher_loop
-from advisor.position_monitor import AdvisorPositionMonitor
+from advisor.position_monitor import AdvisorPositionMonitor, default_funding_fetcher
 from advisor.scheduler import brief_scheduler_loop, run_brief_once
 from advisor.storage import AdvisorDB, ReadOnlyCoreReader
 
@@ -277,7 +278,11 @@ async def _run_daemon_async(config: AdvisorConfig) -> None:
                 playbook_filter=flt, persist=False, on_demand=on_demand
             ).rendered_text,
         )
-        monitor = AdvisorPositionMonitor(db=db)
+        monitor = AdvisorPositionMonitor(
+            db=db,
+            funding_fetcher=default_funding_fetcher,
+            auto_pyramid=config.auto_pyramid,
+        )
         watcher = OpenBookWatcher(
             db=db,
             core_reader=core_reader,
@@ -285,6 +290,8 @@ async def _run_daemon_async(config: AdvisorConfig) -> None:
             allowed_user_id=config.allowed_user_id,
             repo_root=config.repo_root,
             position_monitor=monitor,
+            heartbeat_max_age_min=config.paper_heartbeat_max_age_min,
+            counterfactual_evaluator=CounterfactualEvaluator(db=db),
         )
         tasks = [
             supervise_async_task(

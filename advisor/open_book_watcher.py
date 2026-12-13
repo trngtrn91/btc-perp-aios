@@ -11,7 +11,7 @@ from typing import Any, Literal, Protocol
 
 from engine.strategy.playbooks import PlaybookConfig, default_primary_playbook, load_enabled_playbooks
 
-from advisor.models import parse_iso_utc
+from advisor.models import parse_iso_utc, to_iso_utc
 from advisor.position_monitor import AdvisorPositionMonitor
 from advisor.storage import AdvisorDB, OPEN_BOOK_WATCHER_KV_KEY, ReadOnlyCoreReader
 
@@ -257,6 +257,11 @@ def format_open_book_closed(
                 f"• Hold Time: {hold_str}",
             ]
         )
+        if source == "ADVISOR":
+            funding_paid = float(record.get("funding_paid_usdt", 0.0) or 0.0)
+            if abs(funding_paid) >= 0.01:
+                # positive funding_paid means cost paid by position (-$X.XX)
+                lines.append(f"• Funding: {_fmt_signed_usd(-funding_paid)}")
 
     if pool_equity_usdt is not None:
         ret_str = f" ({pool_return_pct:+.2f}%)" if pool_return_pct is not None else ""
@@ -332,6 +337,9 @@ class OpenBookWatcher:
         repo_root: Path | None = None,
         playbooks: tuple[PlaybookConfig, ...] | None = None,
         position_monitor: AdvisorPositionMonitor | None = None,
+        heartbeat_max_age_min: int | None = None,
+        wal_checkpoint_interval_sec: float = 3600.0,
+        counterfactual_evaluator: Any = None,
     ) -> None:
         self.db = db
         self.core_reader = core_reader
@@ -340,7 +348,22 @@ class OpenBookWatcher:
         self.repo_root = repo_root
         self._explicit_playbooks = playbooks
         self.position_monitor = position_monitor
+        self._heartbeat_max_age_min: int | None = (
+            max(60, int(heartbeat_max_age_min)) if heartbeat_max_age_min is not None else None
+        )
+        self._wal_checkpoint_interval_sec = max(60.0, float(wal_checkpoint_interval_sec))
+        self._last_wal_checkpoint_utc: datetime | None = None
+        self.counterfactual_evaluator = counterfactual_evaluator
         self._supports_account_key = "account_key" in inspect.signature(core_reader.load_open_book_state).parameters
+
+    @staticmethod
+    def _build_advisor_pos_markup(position_id: str, legs_filled: int) -> dict[str, Any]:
+        row: list[dict[str, str]] = []
+        if int(legs_filled) < 3:
+            nxt = int(legs_filled) + 1
+            row.append({"text": f"➕ Leg {nxt}", "callback_data": f"leg:{position_id}:{nxt}"})
+        row.append({"text": "🔴 Close @ Mark", "callback_data": f"cls:{position_id}"})
+        return {"inline_keyboard": [row]}
 
     def _active_playbooks(self) -> tuple[PlaybookConfig, ...]:
         if self._explicit_playbooks is not None:
@@ -360,6 +383,8 @@ class OpenBookWatcher:
             "advisor_open": {},
             "advisor_closed_ids": [],
             "stale_bar_alerted_keys": [],
+            "paper_heartbeat_stale_alerted": False,
+            "paper_heartbeat_last_scan_utc": None,
         }
 
     def _load_book_for_playbook(self, account_key: str) -> dict[str, Any]:
@@ -393,6 +418,62 @@ class OpenBookWatcher:
 
         self.db.update_kv_atomic(OPEN_BOOK_WATCHER_KV_KEY, _mut, now_utc=now_utc)
         print(f"[advisor.open_book_watcher] diagnostic skip logged silently: {skip_key}", flush=True)
+
+    def _maybe_checkpoint_wal(self, now: datetime) -> None:
+        if not hasattr(self.db, "checkpoint_wal"):
+            return
+        if (
+            self._last_wal_checkpoint_utc is not None
+            and (now - self._last_wal_checkpoint_utc).total_seconds() < self._wal_checkpoint_interval_sec
+        ):
+            return
+        try:
+            self.db.checkpoint_wal("TRUNCATE")
+            self._last_wal_checkpoint_utc = now
+        except Exception as exc:
+            print(f"[advisor.open_book_watcher] WAL checkpoint error: {exc}", flush=True)
+
+    def _check_paper_heartbeat(self, prev: Mapping[str, Any], now: datetime) -> None:
+        if self._heartbeat_max_age_min is None:
+            return
+        if not hasattr(self.core_reader, "load_latest_scan_timestamp"):
+            return
+        latest_ts = self.core_reader.load_latest_scan_timestamp()
+        if latest_ts is None:
+            return
+        age_min = (now - latest_ts).total_seconds() / 60.0
+        was_alerted = bool(prev.get("paper_heartbeat_stale_alerted", False))
+        latest_iso = to_iso_utc(latest_ts)
+        if age_min > self._heartbeat_max_age_min and not was_alerted:
+            msg = (
+                f"⚠️ PAPER DAEMON STALE | Last scan {latest_ts.strftime('%Y-%m-%d %H:%M')} UTC "
+                f"({age_min / 60.0:.1f}h ago · threshold {self._heartbeat_max_age_min / 60.0:.1f}h). "
+                "Check run-paper-daemon / cron."
+            )
+            if self.bot_client is not None and self.allowed_user_id:
+                self.bot_client.send_message(self.allowed_user_id, msg)
+
+            def _set_stale(current: Any) -> dict[str, Any]:
+                st = dict(current) if isinstance(current, dict) else self._empty_state()
+                st["initialized"] = True
+                st["paper_heartbeat_stale_alerted"] = True
+                st["paper_heartbeat_last_scan_utc"] = latest_iso
+                return st
+
+            self.db.update_kv_atomic(OPEN_BOOK_WATCHER_KV_KEY, _set_stale, now_utc=now)
+        elif age_min <= self._heartbeat_max_age_min and was_alerted:
+            msg = f"✅ PAPER DAEMON RECOVERED | Fresh scan at {latest_ts.strftime('%Y-%m-%d %H:%M')} UTC."
+            if self.bot_client is not None and self.allowed_user_id:
+                self.bot_client.send_message(self.allowed_user_id, msg)
+
+            def _clear_stale(current: Any) -> dict[str, Any]:
+                st = dict(current) if isinstance(current, dict) else self._empty_state()
+                st["initialized"] = True
+                st["paper_heartbeat_stale_alerted"] = False
+                st["paper_heartbeat_last_scan_utc"] = latest_iso
+                return st
+
+            self.db.update_kv_atomic(OPEN_BOOK_WATCHER_KV_KEY, _clear_stale, now_utc=now)
 
     def _commit_event(
         self,
@@ -459,9 +540,24 @@ class OpenBookWatcher:
         is_primary: bool = True,
         legacy_core_key: str | None = None,
         now_utc: datetime,
+        reply_markup: dict[str, Any] | None = None,
     ) -> None:
         if self.bot_client is not None and self.allowed_user_id:
-            self.bot_client.send_message(self.allowed_user_id, event.message_text)
+            sent = False
+            if reply_markup is not None:
+                try:
+                    sig = inspect.signature(self.bot_client.send_message)
+                    if "reply_markup" in sig.parameters or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                    ):
+                        self.bot_client.send_message(
+                            self.allowed_user_id, event.message_text, reply_markup=reply_markup
+                        )
+                        sent = True
+                except (TypeError, ValueError):
+                    pass
+            if not sent:
+                self.bot_client.send_message(self.allowed_user_id, event.message_text)
         self._commit_event(
             event,
             payload=payload,
@@ -526,12 +622,35 @@ class OpenBookWatcher:
                     [str(pos["position_id"]) for pos in advisor_closed_list if pos.get("position_id")]
                 ),
                 "stale_bar_alerted_keys": _cap_closed_ids(stale_keys, limit=MAX_TRACKED_STALE_BAR_KEYS),
+                "paper_heartbeat_stale_alerted": False,
+                "paper_heartbeat_last_scan_utc": None,
             }
             self.db.set_kv(OPEN_BOOK_WATCHER_KV_KEY, baseline, now)
             return []
 
+        self._maybe_checkpoint_wal(now)
+        assert isinstance(prev, dict)
+        try:
+            self._check_paper_heartbeat(prev, now)
+        except Exception as exc:
+            print(f"[advisor.open_book_watcher] heartbeat check error: {exc}", flush=True)
+
+        if self.counterfactual_evaluator is not None:
+            try:
+                self.counterfactual_evaluator.evaluate_due(now_utc=now)
+            except Exception as exc:
+                print(f"[advisor.open_book_watcher] counterfactual eval error: {exc}", flush=True)
+
         swept_closed_ids: set[str] = set()
         if self.position_monitor is not None:
+            if hasattr(self.position_monitor, "settle_funding_once"):
+                try:
+                    self.position_monitor.settle_funding_once(now_utc=now)
+                except Exception as exc:
+                    print(
+                        f"[advisor.open_book_watcher] funding settle error: {exc}",
+                        flush=True,
+                    )
             try:
                 swept = self.position_monitor.check_once(now_utc=now)
                 swept_closed_ids = {
@@ -542,6 +661,14 @@ class OpenBookWatcher:
                     f"[advisor.open_book_watcher] position monitor check error: {exc}",
                     flush=True,
                 )
+            if hasattr(self.position_monitor, "check_pyramid_triggers_once"):
+                try:
+                    self.position_monitor.check_pyramid_triggers_once(now_utc=now)
+                except Exception as exc:
+                    print(
+                        f"[advisor.open_book_watcher] auto-pyramid error: {exc}",
+                        flush=True,
+                    )
             try:
                 self.position_monitor.ratchet_trails_once(now_utc=now)
             except Exception as exc:
@@ -927,7 +1054,14 @@ class OpenBookWatcher:
                     ),
                     account_key="advisor",
                 )
-                self._deliver_and_commit(ev, payload=cur_pos, closed_id=None, is_primary=False, now_utc=now)
+                self._deliver_and_commit(
+                    ev,
+                    payload=cur_pos,
+                    closed_id=None,
+                    is_primary=False,
+                    now_utc=now,
+                    reply_markup=self._build_advisor_pos_markup(pid, int(cur_pos.get("legs_filled", 1))),
+                )
                 emitted.append(ev)
             elif int(cur_pos.get("legs_filled", 1)) > int(old_pos.get("legs_filled", 1)):
                 ev = OpenBookEvent(
@@ -941,7 +1075,14 @@ class OpenBookWatcher:
                     ),
                     account_key="advisor",
                 )
-                self._deliver_and_commit(ev, payload=cur_pos, closed_id=None, is_primary=False, now_utc=now)
+                self._deliver_and_commit(
+                    ev,
+                    payload=cur_pos,
+                    closed_id=None,
+                    is_primary=False,
+                    now_utc=now,
+                    reply_markup=self._build_advisor_pos_markup(pid, int(cur_pos.get("legs_filled", 1))),
+                )
                 emitted.append(ev)
 
         return emitted

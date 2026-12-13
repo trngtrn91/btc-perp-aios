@@ -15,6 +15,9 @@ DEFAULT_LLM_DAILY_CAP = 60
 DEFAULT_CHAT_HOURLY_CAP = 10
 DEFAULT_OPEN_BOOK_POLL_SEC = 15
 MIN_OPEN_BOOK_POLL_SEC = 5
+DEFAULT_PAPER_HEARTBEAT_MAX_AGE_MIN = 270
+MIN_PAPER_HEARTBEAT_MAX_AGE_MIN = 60
+DEFAULT_AUTO_PYRAMID = True
 SIGNAL_TTL_HOURS = 24
 X_INTEL_TTL_HOURS = 24
 X_INTEL_MAX_TTL_HOURS = 48
@@ -88,6 +91,8 @@ class AdvisorConfig:
     watch_chat_ids: tuple[str, ...]
     brief_time_ict: str
     open_book_poll_sec: int = DEFAULT_OPEN_BOOK_POLL_SEC
+    paper_heartbeat_max_age_min: int = DEFAULT_PAPER_HEARTBEAT_MAX_AGE_MIN
+    auto_pyramid: bool = DEFAULT_AUTO_PYRAMID
 
 
 def load_config(
@@ -127,6 +132,21 @@ def load_config(
         max(MIN_OPEN_BOOK_POLL_SEC, int(poll_raw)) if poll_raw.isdigit() else DEFAULT_OPEN_BOOK_POLL_SEC
     )
 
+    hb_raw = merged.get("ADVISOR_PAPER_HEARTBEAT_MAX_AGE_MIN", "").strip()
+    paper_heartbeat_max_age_min = (
+        max(MIN_PAPER_HEARTBEAT_MAX_AGE_MIN, int(hb_raw))
+        if hb_raw.isdigit()
+        else DEFAULT_PAPER_HEARTBEAT_MAX_AGE_MIN
+    )
+
+    auto_pyr_raw = merged.get("ADVISOR_AUTO_PYRAMID", "").strip().lower()
+    if auto_pyr_raw in {"0", "false", "no", "off"}:
+        auto_pyramid = False
+    elif auto_pyr_raw in {"1", "true", "yes", "on"}:
+        auto_pyramid = True
+    else:
+        auto_pyramid = DEFAULT_AUTO_PYRAMID
+
     allowed_user_id = (
         merged.get("ADVISOR_ALLOWED_TELEGRAM_USER_ID", "").strip()
         or merged.get("ADVISOR_OWNER_CHAT_ID", "").strip()
@@ -149,4 +169,6 @@ def load_config(
         watch_chat_ids=watch_chat_ids,
         brief_time_ict=merged.get("ADVISOR_BRIEF_TIME_ICT", "").strip() or DEFAULT_BRIEF_TIME_ICT,
         open_book_poll_sec=open_book_poll_sec,
+        paper_heartbeat_max_age_min=paper_heartbeat_max_age_min,
+        auto_pyramid=auto_pyramid,
     )

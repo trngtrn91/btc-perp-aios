@@ -49,7 +49,7 @@ export function ClosedAdvisorTradesPanel({
               <th className="px-1.5 py-2.5">Dir</th>
               <th className="px-1.5 py-2.5">Lev</th>
               <th className="px-1.5 py-2.5">Entry → Exit</th>
-              <th className="px-1.5 py-2.5">Fees</th>
+              <th className="px-1.5 py-2.5">Fees / Fund</th>
               <th className="px-1.5 py-2.5">Net PnL / R</th>
               <th className="px-1.5 py-2.5">Status</th>
             </tr>
@@ -84,7 +84,17 @@ export function ClosedAdvisorTradesPanel({
                       {pos.exit_price !== null ? formatPrice(pos.exit_price) : "—"}
                     </td>
                     <td className="tabular-nums whitespace-nowrap px-1.5 py-2 text-[#5c6370]">
-                      -{formatUsd(pos.fees_paid_usdt)}
+                      <div>-{formatUsd(pos.fees_paid_usdt)}</div>
+                      {Math.abs(pos.funding_paid_usdt ?? 0) >= 0.01 ? (
+                        <div
+                          className={`text-[9.5px] ${
+                            -(pos.funding_paid_usdt ?? 0) >= 0 ? "text-emerald-700" : "text-rose-700"
+                          }`}
+                        >
+                          {-(pos.funding_paid_usdt ?? 0) >= 0 ? "+" : "-"}
+                          {formatUsd(Math.abs(pos.funding_paid_usdt ?? 0))} fund
+                        </div>
+                      ) : null}
                     </td>
                     <td
                       className={`tabular-nums whitespace-nowrap px-1.5 py-2 font-semibold ${
