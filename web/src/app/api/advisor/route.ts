@@ -13,6 +13,7 @@ import {
   fetchLiveMarkPrices,
   isFutureIso,
   listPaperPositions,
+  loadAttributionSummary,
   mapPaperPositionRow,
   openAdvisorDbReadOnly,
   parseJsonStringArray,
@@ -60,6 +61,12 @@ function emptyPayload(dbDisplay: string, dailyCap: number): AdvisorApiResponse {
     closed_paper_positions: [],
     approved_card_ids: [],
     watch_chats: defaultWatchChatsFromEnv(),
+    attribution: {
+      sources: [],
+      gates: [],
+      evaluated_count: 0,
+      pending_count: 0,
+    },
   };
 }
 
@@ -306,6 +313,7 @@ export async function GET() {
       closed_paper_positions: closedPaperPositions,
       approved_card_ids: approvedCardIds,
       watch_chats: watchChats,
+      attribution: loadAttributionSummary(db),
     };
 
     return NextResponse.json(payload);

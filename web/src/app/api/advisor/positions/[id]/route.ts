@@ -199,6 +199,7 @@ export async function PATCH(
       const qty = Number(lockedRow.qty ?? 0);
       const entryPrice = Number(lockedRow.entry_price ?? 0);
       const feesPaid = Number(lockedRow.fees_paid_usdt ?? 0);
+      const fundingPaid = Number(lockedRow.funding_paid_usdt ?? 0);
       const riskUsdt = Number(lockedRow.risk_usdt ?? 0);
       const { totalFees, realizedPnl, realizedR } = computeRealizedClose(
         lockedDirection,
@@ -207,6 +208,7 @@ export async function PATCH(
         qty,
         feesPaid,
         riskUsdt,
+        Number.isFinite(fundingPaid) ? fundingPaid : 0,
       );
 
       const res = db

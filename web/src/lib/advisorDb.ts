@@ -1,6 +1,12 @@
 import fs from "node:fs";
 import path from "node:path";
-import type { AdvisorPaperPosition, PyramidLeg } from "../components/advisor/types";
+import type {
+  AdvisorAttributionSummary,
+  AdvisorPaperPosition,
+  GateAttributionRow,
+  PyramidLeg,
+  SourceAttributionRow,
+} from "../components/advisor/types";
 
 export function resolveProjectRoot(cwd: string = process.cwd()): string {
   const normalized = path.resolve(cwd);
@@ -47,6 +53,8 @@ CREATE TABLE IF NOT EXISTS advisor_paper_positions (
     margin_allocated_usdt REAL NOT NULL,
     risk_usdt REAL NOT NULL,
     fees_paid_usdt REAL NOT NULL DEFAULT 0.0,
+    funding_paid_usdt REAL NOT NULL DEFAULT 0.0,
+    last_funding_ms INTEGER,
     opened_at_utc TEXT NOT NULL,
     closed_at_utc TEXT,
     exit_price REAL,
@@ -320,11 +328,12 @@ export function computeUnrealizedPnl(
   markPrice: number,
   qty: number,
   feesPaidUsdt: number,
+  fundingPaidUsdt = 0,
 ): number {
   const gross =
     direction === "LONG" ? (markPrice - entryPrice) * qty : (entryPrice - markPrice) * qty;
   const estExitFee = markPrice * qty * SIDE_FRICTION;
-  return gross - feesPaidUsdt - estExitFee;
+  return gross - feesPaidUsdt - estExitFee - fundingPaidUsdt;
 }
 
 export function computeWeightedAvgEntry(
@@ -345,12 +354,13 @@ export function computeRealizedClose(
   qty: number,
   feesPaidUsdt: number,
   riskUsdt: number,
+  fundingPaidUsdt = 0,
 ): { totalFees: number; realizedPnl: number; realizedR: number } {
   const exitFees = exitPrice * qty * SIDE_FRICTION;
   const totalFees = feesPaidUsdt + exitFees;
   const gross =
     direction === "LONG" ? (exitPrice - entryPrice) * qty : (entryPrice - exitPrice) * qty;
-  const realizedPnl = gross - totalFees;
+  const realizedPnl = gross - totalFees - fundingPaidUsdt;
   const realizedR = riskUsdt > 0 ? realizedPnl / riskUsdt : 0;
   return { totalFees, realizedPnl, realizedR };
 }
@@ -425,12 +435,16 @@ export function mapPaperPositionRow(
   const entryPrice = Number(row.entry_price ?? 0);
   const qty = Number(row.qty ?? 0);
   const feesPaid = Number(row.fees_paid_usdt ?? 0);
+  const rawFunding = Number(row.funding_paid_usdt ?? 0);
+  const fundingPaid = Number.isFinite(rawFunding) ? rawFunding : 0;
   const riskUsdt = Number(row.risk_usdt ?? 0);
 
   const liveMark =
     status === "OPEN" && typeof livePrices[symbol] === "number" ? livePrices[symbol] : null;
   const unrealizedPnl =
-    liveMark !== null ? computeUnrealizedPnl(direction, entryPrice, liveMark, qty, feesPaid) : null;
+    liveMark !== null
+      ? computeUnrealizedPnl(direction, entryPrice, liveMark, qty, feesPaid, fundingPaid)
+      : null;
   const unrealizedR =
     unrealizedPnl !== null && riskUsdt > 0 ? unrealizedPnl / riskUsdt : null;
 
@@ -453,6 +467,7 @@ export function mapPaperPositionRow(
     margin_allocated_usdt: Number(row.margin_allocated_usdt ?? 0),
     risk_usdt: riskUsdt,
     fees_paid_usdt: feesPaid,
+    funding_paid_usdt: fundingPaid,
     opened_at_utc: String(row.opened_at_utc ?? ""),
     closed_at_utc: row.closed_at_utc ? String(row.closed_at_utc) : null,
     exit_price: row.exit_price === null || row.exit_price === undefined ? null : Number(row.exit_price),
@@ -468,6 +483,238 @@ export function mapPaperPositionRow(
     unrealized_pnl_usdt: unrealizedPnl,
     unrealized_r: unrealizedR,
     take_profit: extractTakeProfit(row.signal_parsed_json),
+  };
+}
+
+function tableHasColumn(db: NodeSqliteDatabase, tableName: string, colName: string): boolean {
+  try {
+    const cols = db.prepare(`PRAGMA table_info(${tableName})`).all();
+    return cols.some((c) => String(c.name ?? "") === colName);
+  } catch {
+    return false;
+  }
+}
+
+function resolveSourceKey(sourceType: unknown, sourceChatName: unknown): [string, string] {
+  const stype = String(sourceType ?? "UNKNOWN").toUpperCase();
+  const cname = String(sourceChatName ?? "").trim();
+  return [cname || stype, stype];
+}
+
+export function loadAttributionSummary(db: NodeSqliteDatabase): AdvisorAttributionSummary {
+  const empty: AdvisorAttributionSummary = {
+    sources: [],
+    gates: [],
+    evaluated_count: 0,
+    pending_count: 0,
+  };
+  if (
+    !tableExists(db, "advisor_signals") ||
+    !tableHasColumn(db, "advisor_signals", "grade") ||
+    !tableHasColumn(db, "advisor_signals", "source_type")
+  ) {
+    return empty;
+  }
+
+  const signals = db
+    .prepare(
+      `SELECT id, source_type, source_chat_name, grade, reject_reasons_json
+       FROM advisor_signals
+       ORDER BY id DESC`,
+    )
+    .all();
+
+  const hasPositions = tableExists(db, "advisor_paper_positions");
+  const closedPositions = hasPositions
+    ? db
+        .prepare(
+          `SELECT p.realized_pnl_usdt, p.realized_r_multiple, s.source_type, s.source_chat_name
+           FROM advisor_paper_positions p
+           LEFT JOIN advisor_signals s ON s.id = p.signal_id
+           WHERE p.status != 'OPEN'`,
+        )
+        .all()
+    : [];
+
+  const hasCounterfactuals = tableExists(db, "advisor_signal_counterfactuals");
+  const counterfactuals = hasCounterfactuals
+    ? db.prepare(`SELECT * FROM advisor_signal_counterfactuals`).all()
+    : [];
+
+  const sourceBuckets = new Map<
+    string,
+    {
+      source_name: string;
+      source_type: string;
+      total_signals: number;
+      pass_count: number;
+      reject_count: number;
+      needs_sl_count: number;
+      closed_trades: number;
+      win_count: number;
+      r_sum: number;
+      net_pnl_usdt: number;
+    }
+  >();
+
+  const ensureSource = (sName: string, sType: string) => {
+    const key = `${sType}::${sName}`;
+    let bucket = sourceBuckets.get(key);
+    if (!bucket) {
+      bucket = {
+        source_name: sName,
+        source_type: sType,
+        total_signals: 0,
+        pass_count: 0,
+        reject_count: 0,
+        needs_sl_count: 0,
+        closed_trades: 0,
+        win_count: 0,
+        r_sum: 0,
+        net_pnl_usdt: 0,
+      };
+      sourceBuckets.set(key, bucket);
+    }
+    return bucket;
+  };
+
+  for (const sig of signals) {
+    const [sName, sType] = resolveSourceKey(sig.source_type, sig.source_chat_name);
+    const bucket = ensureSource(sName, sType);
+    bucket.total_signals += 1;
+    const grade = String(sig.grade ?? "").toUpperCase();
+    if (grade === "PASS") bucket.pass_count += 1;
+    else if (grade === "REJECT") bucket.reject_count += 1;
+    else if (grade === "NEEDS_SL") bucket.needs_sl_count += 1;
+  }
+
+  for (const pos of closedPositions) {
+    const [sName, sType] = resolveSourceKey(pos.source_type ?? "DROPBOX", pos.source_chat_name);
+    const bucket = ensureSource(sName, sType);
+    const pnl = Number(pos.realized_pnl_usdt ?? 0);
+    const rMult = Number(pos.realized_r_multiple ?? 0);
+    bucket.closed_trades += 1;
+    if (pnl > 0) bucket.win_count += 1;
+    bucket.r_sum += Number.isFinite(rMult) ? rMult : 0;
+    bucket.net_pnl_usdt += Number.isFinite(pnl) ? pnl : 0;
+  }
+
+  const sources: SourceAttributionRow[] = Array.from(sourceBuckets.values())
+    .map((b) => ({
+      source_name: b.source_name,
+      source_type: b.source_type,
+      total_signals: b.total_signals,
+      pass_count: b.pass_count,
+      reject_count: b.reject_count,
+      needs_sl_count: b.needs_sl_count,
+      closed_trades: b.closed_trades,
+      win_count: b.win_count,
+      win_rate_pct:
+        b.closed_trades > 0 ? Math.round((b.win_count / b.closed_trades) * 1000) / 10 : null,
+      avg_r: b.closed_trades > 0 ? Math.round((b.r_sum / b.closed_trades) * 100) / 100 : null,
+      net_pnl_usdt: Math.round(b.net_pnl_usdt * 100) / 100,
+    }))
+    .sort(
+      (a, b) =>
+        b.closed_trades - a.closed_trades ||
+        b.pass_count - a.pass_count ||
+        b.total_signals - a.total_signals ||
+        a.source_name.localeCompare(b.source_name),
+    );
+
+  const cfBySig = new Map<number, Record<string, unknown>>();
+  for (const cf of counterfactuals) {
+    cfBySig.set(Number(cf.signal_id), cf);
+  }
+
+  const gateBuckets = new Map<
+    string,
+    {
+      reason_code: string;
+      rejected_count: number;
+      evaluated_24h_count: number;
+      win24: number;
+      r24_sum: number;
+      evaluated_72h_count: number;
+      win72: number;
+      r72_sum: number;
+    }
+  >();
+
+  for (const sig of signals) {
+    if (String(sig.grade ?? "").toUpperCase() !== "REJECT") continue;
+    const reasons = Array.from(new Set(parseJsonStringArray(sig.reject_reasons_json)));
+    const cf = cfBySig.get(Number(sig.id));
+    for (const reason of reasons) {
+      let gb = gateBuckets.get(reason);
+      if (!gb) {
+        gb = {
+          reason_code: reason,
+          rejected_count: 0,
+          evaluated_24h_count: 0,
+          win24: 0,
+          r24_sum: 0,
+          evaluated_72h_count: 0,
+          win72: 0,
+          r72_sum: 0,
+        };
+        gateBuckets.set(reason, gb);
+      }
+      gb.rejected_count += 1;
+      if (cf && String(cf.status ?? "") !== "SKIPPED") {
+        const o24 = String(cf.eval_24h_outcome ?? "");
+        if (cf.eval_24h_r !== null && cf.eval_24h_r !== undefined && ["WIN", "LOSS", "STOPPED"].includes(o24)) {
+          gb.evaluated_24h_count += 1;
+          gb.r24_sum += Number(cf.eval_24h_r);
+          if (o24 === "WIN") gb.win24 += 1;
+        }
+        const o72 = String(cf.eval_72h_outcome ?? "");
+        if (cf.eval_72h_r !== null && cf.eval_72h_r !== undefined && ["WIN", "LOSS", "STOPPED"].includes(o72)) {
+          gb.evaluated_72h_count += 1;
+          gb.r72_sum += Number(cf.eval_72h_r);
+          if (o72 === "WIN") gb.win72 += 1;
+        }
+      }
+    }
+  }
+
+  const gates: GateAttributionRow[] = Array.from(gateBuckets.values())
+    .map((gb) => ({
+      reason_code: gb.reason_code,
+      rejected_count: gb.rejected_count,
+      evaluated_24h_count: gb.evaluated_24h_count,
+      hypothetical_win_rate_24h_pct:
+        gb.evaluated_24h_count > 0
+          ? Math.round((gb.win24 / gb.evaluated_24h_count) * 1000) / 10
+          : null,
+      avg_24h_r:
+        gb.evaluated_24h_count > 0
+          ? Math.round((gb.r24_sum / gb.evaluated_24h_count) * 100) / 100
+          : null,
+      evaluated_72h_count: gb.evaluated_72h_count,
+      hypothetical_win_rate_72h_pct:
+        gb.evaluated_72h_count > 0
+          ? Math.round((gb.win72 / gb.evaluated_72h_count) * 1000) / 10
+          : null,
+      avg_72h_r:
+        gb.evaluated_72h_count > 0
+          ? Math.round((gb.r72_sum / gb.evaluated_72h_count) * 100) / 100
+          : null,
+    }))
+    .sort((a, b) => b.rejected_count - a.rejected_count || a.reason_code.localeCompare(b.reason_code));
+
+  const evaluatedCount = counterfactuals.filter((c) =>
+    ["PENDING_72H", "COMPLETE"].includes(String(c.status ?? "")),
+  ).length;
+  const pendingCount = counterfactuals.filter(
+    (c) => String(c.status ?? "") === "PENDING_72H",
+  ).length;
+
+  return {
+    sources,
+    gates,
+    evaluated_count: evaluatedCount,
+    pending_count: pendingCount,
   };
 }
 

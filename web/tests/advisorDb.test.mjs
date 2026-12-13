@@ -6,8 +6,11 @@ import path from "node:path";
 import test from "node:test";
 import {
   ADVISOR_PAPER_POSITIONS_DDL,
+  computeRealizedClose,
+  computeUnrealizedPnl,
   extractTakeProfit,
   listPaperPositions,
+  loadAttributionSummary,
   mapPaperPositionRow,
   resolveLiveOrExplicitPrice,
   resolveProjectRoot,
@@ -135,4 +138,71 @@ test("resolveLiveOrExplicitPrice fails closed when live price is unavailable and
 
   const explicit = await resolveLiveOrExplicitPrice("BTCUSDT", 60900, async () => ({}));
   assert.deepEqual(explicit, { ok: true, price: 60900 });
+});
+
+test("computeUnrealizedPnl and computeRealizedClose net fundingPaidUsdt accurately", () => {
+  const upnl = computeUnrealizedPnl("LONG", 100, 110, 2, 0.5, 1.25);
+  // gross = 20, exitFee = 110 * 2 * 0.0006 = 0.132, net = 20 - 0.5 - 0.132 - 1.25 = 18.118
+  assert.ok(Math.abs(upnl - 18.118) < 1e-6);
+
+  const close = computeRealizedClose("LONG", 100, 110, 2, 0.5, 10, 1.25);
+  assert.ok(Math.abs(close.realizedPnl - 18.118) < 1e-6);
+  assert.ok(Math.abs(close.realizedR - 1.8118) < 1e-6);
+});
+
+test("loadAttributionSummary aggregates sources and counterfactual gates and falls back cleanly", () => {
+  const db = openMemoryDb();
+  try {
+    assert.deepEqual(loadAttributionSummary(db), {
+      sources: [],
+      gates: [],
+      evaluated_count: 0,
+      pending_count: 0,
+    });
+
+    db.exec(ADVISOR_PAPER_POSITIONS_DDL);
+    db.exec(`
+      CREATE TABLE advisor_signals (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        source_type TEXT NOT NULL,
+        source_chat_name TEXT NOT NULL DEFAULT '',
+        grade TEXT NOT NULL,
+        reject_reasons_json TEXT NOT NULL DEFAULT '[]',
+        parsed_json TEXT NOT NULL DEFAULT '{}'
+      );
+      CREATE TABLE advisor_signal_counterfactuals (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        signal_id INTEGER UNIQUE NOT NULL,
+        eval_24h_r REAL,
+        eval_24h_outcome TEXT,
+        eval_72h_r REAL,
+        eval_72h_outcome TEXT,
+        status TEXT NOT NULL
+      );
+    `);
+
+    db.prepare(
+      `INSERT INTO advisor_signals (source_type, source_chat_name, grade, reject_reasons_json)
+       VALUES ('TELETHON', 'Alpha Desk', 'REJECT', '["COUNTER_TREND_4H_EMA"]')`,
+    ).run();
+    db.prepare(
+      `INSERT INTO advisor_signals (source_type, source_chat_name, grade, reject_reasons_json)
+       VALUES ('TELETHON', 'Alpha Desk', 'PASS', '[]')`,
+    ).run();
+    db.prepare(
+      `INSERT INTO advisor_signal_counterfactuals (signal_id, eval_24h_r, eval_24h_outcome, eval_72h_r, eval_72h_outcome, status)
+       VALUES (1, 1.5, 'WIN', 2.0, 'WIN', 'COMPLETE')`,
+    ).run();
+
+    const summary = loadAttributionSummary(db);
+    assert.equal(summary.evaluated_count, 1);
+    assert.equal(summary.pending_count, 0);
+    assert.equal(summary.sources[0].source_name, "Alpha Desk");
+    assert.equal(summary.sources[0].total_signals, 2);
+    assert.equal(summary.gates[0].reason_code, "COUNTER_TREND_4H_EMA");
+    assert.equal(summary.gates[0].avg_24h_r, 1.5);
+    assert.equal(summary.gates[0].avg_72h_r, 2.0);
+  } finally {
+    db.close();
+  }
 });
