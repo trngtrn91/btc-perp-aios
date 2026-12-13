@@ -1,0 +1,70 @@
+{
+  "feature": "personal-trading-os-foundation",
+  "spec": "docs/specs/personal-trading-os-foundation.md",
+  "branch": "feat/personal-trading-os-foundation",
+  "worktree": "../btc-perp-aios-personal-trading-os",
+  "status": "ready-for-review",
+  "constraints": {
+    "single_operator": true,
+    "live_execution": false,
+    "ui_changes": false,
+    "frozen": [
+      "engine/**",
+      "config/**",
+      "data/**",
+      ".env",
+      "*.sqlite*",
+      "*.session",
+      "exchange integration",
+      "web/**"
+    ]
+  },
+  "slices": [
+    {
+      "id": "slice-1-event-ledger-primitives",
+      "title": "Add validated event envelope, additive SQLite schema, append/query APIs, and storage tests",
+      "allowed_files": [
+        "advisor/models.py",
+        "advisor/storage.py",
+        "tests/test_advisor_storage.py"
+      ],
+      "verify_cmd": "python -m unittest tests.test_advisor_storage -v",
+      "status": "complete",
+      "ci": "passed"
+    },
+    {
+      "id": "slice-2-advisor-event-producers",
+      "title": "Emit idempotent signal, grading, intel, manual-card, and brief lifecycle events atomically with Advisor DB writes",
+      "allowed_files": [
+        "advisor/storage.py",
+        "tests/test_advisor_storage.py"
+      ],
+      "verify_cmd": "python -m unittest tests.test_advisor_storage tests.test_advisor_grader tests.test_advisor_brief -v",
+      "status": "complete",
+      "ci": "passed"
+    },
+    {
+      "id": "slice-3-paper-position-event-producers",
+      "title": "Emit atomic paper-position opened, updated, and closed events for Advisor paper-position state transitions",
+      "allowed_files": [
+        "advisor/storage.py",
+        "tests/test_advisor_storage.py",
+        "tests/test_advisor_paper_positions.py"
+      ],
+      "verify_cmd": "python -m unittest tests.test_advisor_storage tests.test_advisor_paper_positions tests.test_advisor_position_monitor -v",
+      "status": "complete",
+      "ci": "passed"
+    },
+    {
+      "id": "slice-4-regression-and-operational-documentation",
+      "title": "Run full backend regression and document event ledger semantics, retention, and operational recovery",
+      "allowed_files": [
+        "docs/specs/personal-trading-os-foundation.md",
+        "docs/specs/personal-trading-os-foundation.slices.json"
+      ],
+      "verify_cmd": "python -m unittest discover -s tests -p 'test_*.py' -v",
+      "status": "complete",
+      "ci": "passed"
+    }
+  ]
+}

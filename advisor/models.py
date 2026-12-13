@@ -3,11 +3,30 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Literal
+import uuid
 
 GradeStatus = Literal["PASS", "REJECT", "IGNORED", "NEEDS_SL"]
 Direction = Literal["LONG", "SHORT"]
 IntelSourceType = Literal["X", "YOUTUBE", "NOTE"]
 IntelBias = Literal["BULLISH", "BEARISH", "NEUTRAL", "MIXED"]
+
+
+@dataclass(frozen=True)
+class AdvisorEvent:
+    """Validated-by-storage immutable envelope for an Advisor domain event."""
+
+    event_type: str
+    aggregate_type: str
+    aggregate_id: str
+    occurred_at_utc: datetime
+    source: str
+    actor: str
+    payload: dict[str, Any]
+    schema_version: int = 1
+    event_id: str = field(default_factory=lambda: str(uuid.uuid4()))
+    correlation_id: str | None = None
+    causation_id: str | None = None
+    idempotency_key: str | None = None
 
 
 def utc_now() -> datetime:
