@@ -1,0 +1,171 @@
+{
+  "feature": "paper-trading-integrity-pr2a",
+  "milestone": "PR #2A — PAPER Transactional Integrity",
+  "spec": "docs/specs/paper-trading-integrity.md",
+  "roadmap": "docs/roadmap/MASTER_ROADMAP.md",
+  "branch": "feat/paper-trading-integrity",
+  "worktree": "../btc-perp-aios-paper-trading-integrity",
+  "status": "ready-for-review",
+  "verified_preconditions": {
+    "advisor_realized_pnl_snapshot_wired_in_paper_loop": false,
+    "advisor_realized_pnl_note": "Verified zero references to advisor_realized_pnl_snapshot or advisor.sqlite in engine/execution/paper_loop.py on origin/main (sum_advisor_realized_pnl exists only in advisor/storage.py:2161). If shared-pool Advisor PnL snapshots are ever wired later, they MUST be excluded from the (account_key, bar_close_ms) closed-bar conflict digest so manual Advisor closes mid-window never trigger false conflicts.",
+    "live_paper_trades_pk": "PRIMARY KEY (account_key, trade_id)",
+    "live_state_sqlite_foreign_key_check": "[] (zero violations on live data/state.sqlite; current SCHEMA_SQL has no FOREIGN KEY clauses, so running PRAGMA foreign_key_check before enabling PRAGMA foreign_keys=ON has zero migration hazard for existing rows)"
+  },
+  "constraints": {
+    "single_operator": true,
+    "live_execution": false,
+    "ui_changes": false,
+    "strategy_behavior_frozen": true,
+    "event_sourcing": false,
+    "no_speculative_orders_fills_tables": true,
+    "frozen": [
+      "advisor/**",
+      "web/**",
+      "config/**",
+      "data/**",
+      ".env",
+      "*.sqlite*",
+      "*.session",
+      "*.patch",
+      "engine/backtest/basket_4h.py",
+      "engine/strategy/profiles.py",
+      "engine/strategy/h1_risk.py",
+      "scripts/**",
+      "deploy/**",
+      "exchange integration"
+    ]
+  },
+  "todo_before_pr2b_and_pr2c": {
+    "relabel_soak_before_pr2b": "Relabel the 30-60d operational soak strictly as an uptime/parity soak (not statistical alpha validation) before opening PR #2B.",
+    "revisit_pr2c_intrabar_rules": [
+      "Re-evaluate stop-before-add vs add-before-stop: stop-before-add is optimistic (-0.50R / -0.60R) relative to add-before-stop (-1.04R / -1.56R / -1.40R); verify realistic vs worst-case intrabar model rigorously before PR #2C approval.",
+      "Reconcile unconditional liquidation-before-stop against the March 5, 2024 1m forensic audit before adopting in PR #2C.",
+      "Review funding settlement mechanics on flat / receiving bars prior to PR #2C approval."
+    ]
+  },
+  "slices": [
+    {
+      "id": "slice-2a-1-statedb-transactions-and-hygiene",
+      "title": "Add StateDB BEGIN IMMEDIATE transaction context, PRAGMA foreign_keys=ON, append-only paper_trades, partial settlement uniqueness, and account-scoped sheets_outbox",
+      "findings": [
+        "PTI-01",
+        "PTI-08",
+        "PTI-13"
+      ],
+      "requirements": [
+        "Open StateDB connections with sqlite3.connect(..., isolation_level=None) and use explicit BEGIN IMMEDIATE / COMMIT / ROLLBACK statements for StateDB.transaction() and _migrate_schema() DDL migrations instead of relying on executescript().",
+        "Run PRAGMA foreign_key_check cleanly before enabling PRAGMA foreign_keys=ON in StateDB.__init__ and assert zero violations.",
+        "Verify and preserve composite uniqueness PRIMARY KEY (account_key, trade_id) on paper_trades (not trade_id alone), migrating any legacy single-PK tables safely and switching save_paper_state() to append-only insert-once for newly closed trades (no O(N) historical ON CONFLICT DO UPDATE rewrite loop).",
+        "Add a partial unique index on completed bar settlements scoped by (account_key, bar_close_ms) WHERE status = 'COMPLETED' so a retry after a Tier-2 ERROR row never collides with the failure record.",
+        "Make daily_risk_state, sheets_outbox, paper_cycles, paper_quote_telemetry, paper_equity_snapshots, paper_bar_audits, and save_paper_state participate cleanly in an active StateDB.transaction() without intermediate commits, and add Tier-2 record_cycle_failure_audit(...) helper.",
+        "Scope SheetsReporter.enqueue_trade() idempotency_key by account_key (trade:{account_key}:{trade_id}) while preserving backward compatibility."
+      ],
+      "allowed_files": [
+        "engine/storage/db.py",
+        "engine/execution/circuit_breaker.py",
+        "engine/reporting/sheets_reporter.py",
+        "tests/test_paper_atomicity.py",
+        "tests/test_circuit_breaker.py"
+      ],
+      "verify_cmd": "python -m unittest tests.test_paper_atomicity tests.test_circuit_breaker tests.test_macro_and_sheets -v",
+      "status": "complete",
+      "ci": "passed"
+    },
+    {
+      "id": "slice-2a-2-minimal-paper-events-ledger",
+      "title": "Add minimal append-only paper_events table (7 essential facts), allow-list payload validation, and idempotency conflict rollback in StateDB",
+      "findings": [
+        "PTI-01",
+        "PTI-13"
+      ],
+      "requirements": [
+        "Add PaperEvent dataclass, PaperEventIdempotencyConflictError, paper_events table + indexes + BEFORE UPDATE / BEFORE DELETE append-only triggers in data/state.sqlite, plus bounded read/query APIs.",
+        "Enforce strict per-event-type allow-list validation across the 7 approved operational facts only: paper.cycle.completed.v1, paper.bar.catchup_replayed.v1, paper.position.opened.v1, paper.position.pyramid_filled.v1, paper.position.closed.v1, paper.risk.guard_triggered.v1, paper.cycle.failed.v1.",
+        "Exclude per-run correlation_id UUIDs from PaperEventIdempotencyConflictError semantic equality (or derive correlation_id deterministically from the cycle key cycle:{account_key}:{bar_close_ms}) so legitimate retries never trigger false rollbacks.",
+        "Skip emitting paper.cycle.completed.v1 on idempotent no-op re-runs.",
+        "Test append-only triggers, identical retry idempotency, correlation_id invariance across retries, conflict rollback, and secret/unexpected field rejection."
+      ],
+      "allowed_files": [
+        "engine/storage/db.py",
+        "tests/test_paper_atomicity.py"
+      ],
+      "verify_cmd": "python -m unittest tests.test_paper_atomicity -v",
+      "status": "complete",
+      "ci": "passed"
+    },
+    {
+      "id": "slice-2a-3-cycle-idempotency-and-bar-conflict-guard",
+      "title": "Enforce Phase 2A/2B prev_seen_ms duplicate-bar guard and durable (account_key, bar_close_ms) closed-bar conflict detection",
+      "findings": [
+        "PTI-03"
+      ],
+      "requirements": [
+        "Enforce b.close_time_ms <= fr['prev_seen_ms'] guard at the top of process_paper_bar_cycle Phase 2A (CTA) and Phase 2B (WICK).",
+        "Compute a deterministic closed-bar digest for (account_key, bar_close_ms) using closed OHLCV candles and funding history ONLY, explicitly excluding transient live_tickers, book_tickers, now_utc, and any future advisor_realized_pnl_snapshot.",
+        "Use the WHERE status = 'COMPLETED' partial unique settlement index so a retry after a Tier-2 ERROR row executes cleanly without colliding with the failure row, and skip emitting paper.cycle.completed.v1 on idempotent no-op re-runs.",
+        "Add explicit Section 5.2 CycleIdempotencyConflictError tests: (a) altered closed OHLCV or funding on an already-settled (account_key, bar_close_ms) raises CycleIdempotencyConflictError and rolls back; (b) altered live_tickers / book_tickers / now_utc on an already-settled bar stays a clean no-op."
+      ],
+      "allowed_files": [
+        "engine/storage/db.py",
+        "engine/execution/paper_loop.py",
+        "engine/strategy/s2_playbook.py",
+        "tests/test_paper_atomicity.py",
+        "tests/test_session3_hardening.py"
+      ],
+      "verify_cmd": "python -m unittest tests.test_paper_atomicity tests.test_session3_hardening -v",
+      "status": "complete",
+      "ci": "passed"
+    },
+    {
+      "id": "slice-2a-4-atomic-cycle-wiring-and-tier2-failure-audit",
+      "title": "Wire single Tier-1 BEGIN IMMEDIATE cycle commit, Tier-2 post-rollback failure audit, CLI non-zero exit on failure, and unmocked ReadOnlyCoreReader seam test",
+      "findings": [
+        "PTI-01",
+        "PTI-08",
+        "PTI-13"
+      ],
+      "requirements": [
+        "Wrap each playbook cycle in run_paper_cycle and run_all_playbooks_cycle inside a single Tier-1 with db.transaction(): block committing state, daily_risk_state, sheets_outbox, telemetry, and Tier-1 paper_events atomically while keeping parity_replay.py compatible.",
+        "Execute all network I/O and atomic_write_json strictly outside/post-commit of the Tier-1 write transaction.",
+        "On Tier-1 exception/rollback, confirm rollback, record independent Tier-2 paper_bar_audits (status='ERROR') + paper.cycle.failed.v1 (falling back to stderr if Tier-2 DB write fails), verify a subsequent clean retry on the same bar succeeds against the partial settlement index, and propagate non-zero exit code from paper_loop.py:main() when any playbook fails so run_all_playbooks_cycle cannot exit 0 silently.",
+        "Add fault-injection crash tests proving zero double-closes, zero partial commits, and observable failure records.",
+        "Add one unmocked cross-module seam test (AGENTS.md Rule 2) in tests/test_paper_atomicity.py that writes state via paper_loop under v3.5-cta-core-h1 and reads it back with the real unmodified ReadOnlyCoreReader from advisor/storage.py (load_snapshot and load_open_book_state) without modifying advisor/."
+      ],
+      "allowed_files": [
+        "engine/storage/db.py",
+        "engine/execution/paper_loop.py",
+        "engine/strategy/s2_playbook.py",
+        "tests/test_paper_atomicity.py",
+        "tests/test_h1_paper_parity.py",
+        "tests/test_multi_playbook.py"
+      ],
+      "verify_cmd": "python -m unittest tests.test_paper_atomicity tests.test_h1_paper_parity tests.test_multi_playbook tests.test_session3_hardening -v",
+      "status": "complete",
+      "ci": "passed"
+    },
+    {
+      "id": "slice-2a-5-full-regression-and-plan-closeout",
+      "title": "Run full Python regression suite, verify frozen boundaries & strategy baseline, and record verification results",
+      "findings": [
+        "PTI-01",
+        "PTI-03",
+        "PTI-08",
+        "PTI-13"
+      ],
+      "requirements": [
+        "Execute full Python unittest discovery across tests/ and existing read-only web checks.",
+        "Confirm FROZEN_V31_PROFILE baseline, continuous parity tests, and all frozen boundaries (advisor/**, web/**, config/**, basket_4h.py, profiles.py, h1_risk.py) remain untouched.",
+        "Update docs/specs/paper-trading-integrity.slices.json and docs/specs/paper-trading-integrity.md with observed test commands and results."
+      ],
+      "allowed_files": [
+        "docs/specs/paper-trading-integrity.md",
+        "docs/specs/paper-trading-integrity.slices.json",
+        "tests/test_advisor_guardrails.py"
+      ],
+      "verify_cmd": "python -m unittest discover -s tests -p \"test_*.py\" -v",
+      "status": "complete",
+      "ci": "passed"
+    }
+  ]
+}
