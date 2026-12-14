@@ -54,11 +54,13 @@ class SheetsReporter:
             return "service_account"
         return "unconfigured"
 
-    def enqueue_trade(self, trade: dict[str, Any]) -> None:
+    def enqueue_trade(self, trade: dict[str, Any], *, account_key: str | None = None) -> None:
         now = datetime.now(tz=timezone.utc).isoformat()
+        trade_id = str(trade["trade_id"])
+        idem_key = f"trade:{account_key}:{trade_id}" if account_key else f"trade:{trade_id}"
         self.db.enqueue_sheet_row(
             tab_name="Trade_Log",
-            idempotency_key=f"trade:{trade['trade_id']}",
+            idempotency_key=idem_key,
             payload=trade,
             created_at_utc=now,
         )
@@ -119,6 +121,7 @@ class SheetsReporter:
             return {"processed": 0, "synced": 0, "queued": len(pending)}
 
         synced = 0
+        updates: list[tuple[str | None, str | None, int]] = []
         if self.mode == "webhook":
             for row in pending:
                 try:
@@ -127,18 +130,23 @@ class SheetsReporter:
                         row["idempotency_key"],
                         json.loads(row["payload_json"]),
                     )
-                    self.db.conn.execute(
-                        "UPDATE sheets_outbox SET status = 'SYNCED', attempts = attempts + 1, last_error = NULL WHERE id = ?",
-                        (row["id"],),
-                    )
+                    updates.append(("SYNCED", None, int(row["id"])))
                     synced += 1
                 except Exception as exc:
-                    self.db.conn.execute(
-                        "UPDATE sheets_outbox SET attempts = attempts + 1, last_error = ? WHERE id = ?",
-                        (str(exc)[:300], row["id"]),
-                    )
+                    updates.append((None, str(exc)[:300], int(row["id"])))
                     break
-            self.db.conn.commit()
+            with self.db.transaction():
+                for new_status, err_txt, row_id in updates:
+                    if new_status is not None:
+                        self.db.conn.execute(
+                            "UPDATE sheets_outbox SET status = ?, attempts = attempts + 1, last_error = NULL WHERE id = ?",
+                            (new_status, row_id),
+                        )
+                    else:
+                        self.db.conn.execute(
+                            "UPDATE sheets_outbox SET attempts = attempts + 1, last_error = ? WHERE id = ?",
+                            (err_txt, row_id),
+                        )
             return {"processed": len(pending), "synced": synced, "queued": len(pending) - synced}
 
         # Service Account fallback via gspread
@@ -151,19 +159,26 @@ class SheetsReporter:
                 ws = sh.worksheet(row["tab_name"])
                 payload = json.loads(row["payload_json"])
                 ws.append_row([str(v) for v in payload.values()], value_input_option="USER_ENTERED")
-                self.db.conn.execute(
-                    "UPDATE sheets_outbox SET status = 'SYNCED', attempts = attempts + 1, last_error = NULL WHERE id = ?",
-                    (row["id"],),
-                )
+                updates.append(("SYNCED", None, int(row["id"])))
                 synced += 1
-            self.db.conn.commit()
         except Exception as exc:
+            err_txt = str(exc)[:300]
             for row in pending[synced:]:
-                self.db.conn.execute(
-                    "UPDATE sheets_outbox SET attempts = attempts + 1, last_error = ? WHERE id = ?",
-                    (str(exc)[:300], row["id"]),
-                )
-            self.db.conn.commit()
+                updates.append((None, err_txt, int(row["id"])))
+
+        if updates:
+            with self.db.transaction():
+                for new_status, err_txt, row_id in updates:
+                    if new_status is not None:
+                        self.db.conn.execute(
+                            "UPDATE sheets_outbox SET status = ?, attempts = attempts + 1, last_error = NULL WHERE id = ?",
+                            (new_status, row_id),
+                        )
+                    else:
+                        self.db.conn.execute(
+                            "UPDATE sheets_outbox SET attempts = attempts + 1, last_error = ? WHERE id = ?",
+                            (err_txt, row_id),
+                        )
 
         return {"processed": len(pending), "synced": synced, "queued": len(pending) - synced}
 
