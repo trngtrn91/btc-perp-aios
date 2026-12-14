@@ -1,11 +1,19 @@
 from __future__ import annotations
 
+from contextlib import redirect_stderr, redirect_stdout
+import copy
 from datetime import datetime, timedelta, timezone
+import io
+import json
 import sqlite3
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any
+from unittest.mock import patch
 
+from advisor.storage import ReadOnlyCoreReader
 from engine.execution import paper_loop
 from engine.execution.circuit_breaker import CircuitBreaker
 from engine.models import Candle, FundingPoint
@@ -16,6 +24,7 @@ from engine.storage.db import (
     PaperEventIdempotencyConflictError,
     StateDB,
 )
+from tests.test_session3_hardening import _make_breakout_series, _make_flat_series
 
 
 def _sample_pos(symbol: str = "BTCUSDT") -> dict[str, object]:
@@ -136,14 +145,14 @@ class TestStateDBTransactionsAndHygiene(unittest.TestCase):
             finally:
                 db.close()
 
-    def test_paper_trades_pk_mismatch_raises_runtime_error_without_dead_rebuild(self) -> None:
+    def test_paper_trades_incompatible_pk_raises_runtime_error(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "legacy_bad_pk.sqlite"
             conn = sqlite3.connect(str(db_path))
             conn.execute(
                 """
                 CREATE TABLE paper_trades (
-                    trade_id TEXT PRIMARY KEY,
+                    trade_id TEXT NOT NULL,
                     account_key TEXT NOT NULL DEFAULT 'default',
                     mode TEXT NOT NULL DEFAULT 'PAPER',
                     strategy_version TEXT NOT NULL,
@@ -151,7 +160,7 @@ class TestStateDBTransactionsAndHygiene(unittest.TestCase):
                     code_hash TEXT NOT NULL,
                     config_hash TEXT NOT NULL,
                     sleeve TEXT NOT NULL,
-                    symbol TEXT NOT NULL,
+                    symbol TEXT PRIMARY KEY,
                     direction TEXT NOT NULL,
                     leverage REAL NOT NULL,
                     legs_filled INTEGER NOT NULL,
@@ -805,6 +814,381 @@ class TestCycleIdempotencyAndBarConflict(unittest.TestCase):
                 self.assertEqual(st["equity_usdt"], 10000.0)
             finally:
                 db.close()
+
+
+class TestAtomicCycleWiringAndTier2(unittest.TestCase):
+    @staticmethod
+    def _build_stopout_datasets() -> tuple[dict[str, dict[str, list[Any]]], int]:
+        btc_perp, btc_spot, btc_fr = _make_flat_series(total_bars=185, base_price=90000.0)
+        b_last = btc_perp[-1]
+        # Force stop-out on last bar (trail_stop at 88000)
+        btc_perp[-1] = Candle(
+            open_time_ms=b_last.open_time_ms,
+            close_time_ms=b_last.close_time_ms,
+            open=90000.0,
+            high=90100.0,
+            low=86500.0,
+            close=87000.0,
+            volume=5000.0,
+            taker_buy_volume=1000.0,
+        )
+        datasets: dict[str, dict[str, list[Any]]] = {
+            "BTCUSDT": {"perp": btc_perp, "spot": btc_spot, "funding": btc_fr},
+        }
+        for sym in ("ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT", "LINKUSDT"):
+            fp, fs, ff = _make_flat_series(total_bars=185, base_price=100.0)
+            datasets[sym] = {"perp": fp, "spot": fs, "funding": ff}
+        return datasets, int(b_last.close_time_ms)
+
+    @staticmethod
+    def _seed_open_position(
+        db_path: Path,
+        *,
+        account_key: str,
+        initial_equity: float,
+        prev_bar_ms: int,
+    ) -> None:
+        db = StateDB(db_path)
+        try:
+            pos = _sample_pos("BTCUSDT")
+            pos["strategy_version"] = account_key
+            pos["opened_at_ms"] = prev_bar_ms - 14_400_000
+            pos["trail_stop"] = 88000.0
+            db.save_paper_state(
+                {
+                    "strategy_version": account_key,
+                    "mode": "PAPER",
+                    "initial_equity_usdt": initial_equity,
+                    "equity_usdt": initial_equity,
+                    "peak_mtm_equity": initial_equity,
+                    "mtm_dd_pct": 0.0,
+                    "h1_tier": "NORMAL_5PCT",
+                    "active_risk_pct": 5.0 if initial_equity >= 1000.0 else 1.5,
+                    "open_positions": {"BTCUSDT": pos},
+                    "week_counts": {},
+                    "closed_count": 0,
+                    "closed_trades": [],
+                    "last_bar_ms_by_symbol": {"BTCUSDT": prev_bar_ms},
+                },
+                account_key=account_key,
+            )
+        finally:
+            db.close()
+
+    def test_cta_fault_injection_rolls_back_writes_tier2_error_and_recovers_on_retry(self) -> None:
+        datasets, bar_ms = self._build_stopout_datasets()
+        prev_bar_ms = datasets["BTCUSDT"]["perp"][-2].close_time_ms
+        tickers = {s: {"last_price": float(datasets[s]["perp"][-1].close), "price_change_pct_24h": 0.0} for s in datasets}
+        books = {
+            s: {
+                "bid_price": float(datasets[s]["perp"][-1].close) * 0.9999,
+                "ask_price": float(datasets[s]["perp"][-1].close) * 1.0001,
+                "mid_price": float(datasets[s]["perp"][-1].close),
+            }
+            for s in datasets
+        }
+
+        def fake_klines(sym: str, interval: str, days: int = 35, market: str = "perp", end_time_ms: int | None = None):
+            return datasets[sym]["perp"] if market == "perp" else datasets[sym]["spot"]
+
+        def fake_funding(sym: str, days: int = 60, end_time_ms: int | None = None):
+            return datasets[sym]["funding"]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / "data"
+            cache_dir = data_dir / "cache"
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            db_path = data_dir / "state.sqlite"
+            self._seed_open_position(
+                db_path,
+                account_key="v3.5-cta-core-h1",
+                initial_equity=10000.0,
+                prev_bar_ms=prev_bar_ms,
+            )
+
+            orig_save = StateDB.save_paper_state
+
+            def crash_after_manage(self_db: StateDB, state: dict, account_key: str = "default", **kwargs):
+                orig_save(self_db, state, account_key=account_key, **kwargs)
+                raise RuntimeError("injected tier1 crash after save_paper_state")
+
+            repo_root = Path(__file__).resolve().parent.parent
+            with (
+                patch.object(paper_loop, "DATA_DIR", data_dir),
+                patch.object(paper_loop, "CACHE_DIR", cache_dir),
+                patch.object(paper_loop, "PAPER_STATE_PATH", data_dir / "paper_state.json"),
+                patch.object(paper_loop, "require_clean_working_tree", return_value={"status": "clean"}),
+                patch.object(paper_loop, "get_git_sha", return_value="testsha"),
+                patch.object(paper_loop, "compute_code_hash", return_value="c" * 64),
+                patch.object(paper_loop, "fetch_perp_24hr_tickers", return_value=tickers),
+                patch.object(paper_loop, "fetch_perp_book_tickers", return_value=books),
+                patch.object(paper_loop, "fetch_klines", side_effect=fake_klines),
+                patch.object(paper_loop, "fetch_funding_history", side_effect=fake_funding),
+            ):
+                with patch.object(StateDB, "save_paper_state", crash_after_manage):
+                    with self.assertRaises(RuntimeError):
+                        paper_loop.run_paper_cycle(
+                            allow_dirty=True,
+                            repo_root=repo_root,
+                            profile_name="v3.5-cta-core-h1",
+                            max_entry_bar_age_sec=None,
+                        )
+
+                # Verify full Tier-1 rollback + Tier-2 ERROR audit + integrity ok
+                db = StateDB(db_path)
+                try:
+                    self.assertEqual(db.conn.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+                    st = db.load_paper_state("v3.5-cta-core-h1")
+                    assert st is not None
+                    self.assertEqual(list(st["open_positions"].keys()), ["BTCUSDT"])
+                    self.assertEqual(st["equity_usdt"], 10000.0)
+                    self.assertEqual(st["closed_count"], 0)
+                    self.assertEqual(st["closed_trades"], [])
+                    day_utc = datetime.fromtimestamp(bar_ms / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d")
+                    dr = db.get_or_init_daily_state(day_utc, 10000.0, account_key="v3.5-cta-core-h1")
+                    self.assertEqual(dr["realized_pnl"], 0.0)
+                    self.assertEqual(dr["consecutive_losses"], 0)
+                    self.assertEqual(SheetsReporter(db, env_path=Path(tmp) / ".env").get_outbox_stats()["pending"], 0)
+                    cyc_err = db.conn.execute(
+                        "SELECT status, bar_close_ms FROM paper_cycles WHERE account_key = ?",
+                        ("v3.5-cta-core-h1",),
+                    ).fetchall()
+                    self.assertEqual([(r["status"], r["bar_close_ms"]) for r in cyc_err], [("ERROR", bar_ms)])
+                    latest_audit = db.load_latest_bar_audit("v3.5-cta-core-h1")
+                    assert latest_audit is not None
+                    self.assertEqual(latest_audit["soak_status"], "ERROR")
+                    failed_ev = db.list_paper_events(event_type="paper.cycle.failed.v1")
+                    self.assertEqual(len(failed_ev), 1)
+                    self.assertEqual(db.list_paper_events(event_type="paper.cycle.completed.v1"), [])
+                    self.assertFalse((data_dir / "paper_state.json").exists())
+                finally:
+                    db.close()
+
+                # Clean retry on the same bar MUST succeed cleanly with exact 1 close and post-commit JSON
+                summary = paper_loop.run_paper_cycle(
+                    allow_dirty=True,
+                    repo_root=repo_root,
+                    profile_name="v3.5-cta-core-h1",
+                    max_entry_bar_age_sec=None,
+                )
+                self.assertEqual(len(summary["closed_now"]), 1)
+                self.assertTrue((data_dir / "paper_state.json").is_file())
+
+                # Repeat run with altered live quotes MUST be a clean idempotent no-op
+                alt_tickers = {s: {"last_price": float(v["last_price"]) + 50.0, "price_change_pct_24h": 5.0} for s, v in tickers.items()}
+                with patch.object(paper_loop, "fetch_perp_24hr_tickers", return_value=alt_tickers):
+                    noop_summary = paper_loop.run_paper_cycle(
+                        allow_dirty=True,
+                        repo_root=repo_root,
+                        profile_name="v3.5-cta-core-h1",
+                        max_entry_bar_age_sec=None,
+                    )
+                self.assertTrue(noop_summary.get("idempotent_noop"))
+                self.assertEqual(noop_summary["closed_now"], [])
+
+                # Altered closed OHLCV on same settled bar MUST trigger Tier-2 ERROR + non-zero CLI exit
+                altered_datasets = copy.deepcopy(datasets)
+                b_alt = altered_datasets["BTCUSDT"]["perp"][-1]
+                altered_datasets["BTCUSDT"]["perp"][-1] = Candle(
+                    open_time_ms=b_alt.open_time_ms,
+                    close_time_ms=b_alt.close_time_ms,
+                    open=b_alt.open,
+                    high=b_alt.high,
+                    low=b_alt.low,
+                    close=b_alt.close + 250.0,
+                    volume=b_alt.volume,
+                    taker_buy_volume=b_alt.taker_buy_volume,
+                )
+                with (
+                    patch.object(
+                        paper_loop,
+                        "fetch_klines",
+                        side_effect=lambda sym, interval, days=35, market="perp", end_time_ms=None: (
+                            altered_datasets[sym]["perp"] if market == "perp" else altered_datasets[sym]["spot"]
+                        ),
+                    ),
+                    patch.object(sys, "argv", ["paper_loop", "--allow-dirty", "--profile", "v3.5-cta-core-h1"]),
+                ):
+                    with self.assertRaises(SystemExit) as sys_exc:
+                        paper_loop.main()
+                    self.assertNotEqual(sys_exc.exception.code, 0)
+
+                db2 = StateDB(db_path)
+                try:
+                    self.assertEqual(db2.conn.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+                    self.assertEqual(len(db2.list_paper_events(event_type="paper.cycle.completed.v1")), 1)
+                    self.assertEqual(len(db2.list_paper_events(event_type="paper.cycle.failed.v1")), 2)
+                    self.assertEqual(len(db2.load_paper_state("v3.5-cta-core-h1")["closed_trades"]), 1)
+                finally:
+                    db2.close()
+
+    def test_s2_fault_injection_cli_nonzero_and_unmocked_readonly_core_reader_seam(self) -> None:
+        datasets, bar_ms = self._build_stopout_datasets()
+        prev_bar_ms = datasets["BTCUSDT"]["perp"][-2].close_time_ms
+        tickers = {s: {"last_price": float(datasets[s]["perp"][-1].close), "price_change_pct_24h": 0.0} for s in datasets}
+        books = {
+            s: {
+                "bid_price": float(datasets[s]["perp"][-1].close) * 0.9999,
+                "ask_price": float(datasets[s]["perp"][-1].close) * 1.0001,
+                "mid_price": float(datasets[s]["perp"][-1].close),
+            }
+            for s in datasets
+        }
+        filters = {
+            "BTCUSDT": {"stepSize": "0.001", "minQty": "0.001", "minNotional": 50.0},
+            "ETHUSDT": {"stepSize": "0.001", "minQty": "0.001", "minNotional": 20.0},
+            "SOLUSDT": {"stepSize": "0.01", "minQty": "0.01", "minNotional": 5.0},
+            "BNBUSDT": {"stepSize": "0.01", "minQty": "0.01", "minNotional": 5.0},
+            "XRPUSDT": {"stepSize": "0.1", "minQty": "0.1", "minNotional": 5.0},
+            "LINKUSDT": {"stepSize": "0.01", "minQty": "0.01", "minNotional": 20.0},
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / "data"
+            cache_dir = data_dir / "cache"
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            db_path = data_dir / "state.sqlite"
+            self._seed_open_position(
+                db_path,
+                account_key="v3.5-cta-core-h1",
+                initial_equity=10000.0,
+                prev_bar_ms=prev_bar_ms,
+            )
+            self._seed_open_position(
+                db_path,
+                account_key="cta-s2-500",
+                initial_equity=500.0,
+                prev_bar_ms=prev_bar_ms,
+            )
+
+            orig_save = StateDB.save_paper_state
+
+            def crash_only_s2(self_db: StateDB, state: dict, account_key: str = "default", **kwargs):
+                orig_save(self_db, state, account_key=account_key, **kwargs)
+                if account_key == "cta-s2-500":
+                    raise RuntimeError("injected s2 tier1 crash")
+
+            with (
+                patch.object(paper_loop, "DATA_DIR", data_dir),
+                patch.object(paper_loop, "CACHE_DIR", cache_dir),
+                patch.object(paper_loop, "PAPER_STATE_PATH", data_dir / "paper_state.json"),
+                patch.object(paper_loop, "require_clean_working_tree", return_value={"status": "clean"}),
+                patch.object(paper_loop, "get_git_sha", return_value="testsha"),
+                patch.object(paper_loop, "compute_code_hash", return_value="c" * 64),
+                patch.object(paper_loop, "fetch_perp_24hr_tickers", return_value=tickers),
+                patch.object(paper_loop, "fetch_perp_book_tickers", return_value=books),
+                patch.object(paper_loop, "fetch_exchange_filters", return_value=filters),
+                patch.object(
+                    paper_loop,
+                    "fetch_klines",
+                    side_effect=lambda sym, interval, days=35, market="perp", end_time_ms=None: (
+                        datasets[sym]["perp"] if market == "perp" else datasets[sym]["spot"]
+                    ),
+                ),
+                patch.object(
+                    paper_loop,
+                    "fetch_funding_history",
+                    side_effect=lambda sym, days=60, end_time_ms=None: datasets[sym]["funding"],
+                ),
+            ):
+                # 1) Fault-inject S2 via CLI main() -> exits non-zero, S2 rolls back & writes Tier-2 ERROR,
+                #    while H1 committed cleanly!
+                with (
+                    patch.object(StateDB, "save_paper_state", crash_only_s2),
+                    patch.object(sys, "argv", ["paper_loop", "--all-playbooks", "--allow-dirty"]),
+                ):
+                    with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                        with self.assertRaises(SystemExit) as s2_exit:
+                            paper_loop.main()
+                        self.assertNotEqual(s2_exit.exception.code, 0)
+
+                db = StateDB(db_path)
+                try:
+                    self.assertEqual(db.conn.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+                    st_h1 = db.load_paper_state("v3.5-cta-core-h1")
+                    st_s2 = db.load_paper_state("cta-s2-500")
+                    assert st_h1 is not None and st_s2 is not None
+                    self.assertEqual(st_h1["closed_count"], 1)
+                    self.assertEqual(st_s2["closed_count"], 0)
+                    self.assertEqual(list(st_s2["open_positions"].keys()), ["BTCUSDT"])
+                    self.assertEqual(db.load_latest_bar_audit("cta-s2-500")["soak_status"], "ERROR")  # type: ignore[index]
+                    day_utc = datetime.fromtimestamp(bar_ms / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d")
+                    dr_s2 = db.get_or_init_daily_state(day_utc, 500.0, account_key="cta-s2-500")
+                    self.assertEqual(dr_s2["realized_pnl"], 0.0)
+                finally:
+                    db.close()
+
+                # Unmocked cross-module ReadOnlyCoreReader seam BEFORE retry AND after ERROR audit!
+                reader = ReadOnlyCoreReader(db_path, core_data_dir=data_dir)
+                snap_h1 = reader.load_snapshot(account_key="v3.5-cta-core-h1", default_equity=10000.0)
+                snap_s2 = reader.load_snapshot(account_key="cta-s2-500", default_equity=500.0)
+                self.assertEqual(snap_h1.open_positions, ())
+                self.assertLess(snap_h1.equity_usdt, 10000.0)
+                self.assertEqual(len(snap_s2.open_positions), 1)
+                self.assertEqual(snap_s2.open_positions[0].symbol, "BTCUSDT")
+                self.assertEqual(snap_s2.equity_usdt, 500.0)
+                book_s2 = reader.load_open_book_state(account_key="cta-s2-500")
+                self.assertEqual(len(book_s2["open_positions"]), 1)
+
+                # 2) Multi-account clean retry on same bar settles S2 cleanly without colliding
+                summary = paper_loop.run_all_playbooks_cycle(
+                    allow_dirty=True,
+                    max_entry_bar_age_sec=None,
+                )
+                self.assertFalse(summary["has_failures"])
+                db_check = StateDB(db_path)
+                try:
+                    self.assertEqual(db_check.load_paper_state("cta-s2-500")["closed_count"], 1)  # type: ignore[index]
+                    # Check both H1 and S2 trades enqueued cleanly with account-scoped keys
+                    outbox_rows = db_check.conn.execute(
+                        "SELECT idempotency_key FROM sheets_outbox ORDER BY id ASC"
+                    ).fetchall()
+                    self.assertEqual(len(outbox_rows), 2)
+                finally:
+                    db_check.close()
+
+                # 3) When Tier-2 audit write ALSO fails on Tier-1 rollback -> writes stderr fallback AND exits non-zero
+                next_bar_ms = bar_ms + 14_400_000
+                self._seed_open_position(
+                    db_path,
+                    account_key="cta-s2-500",
+                    initial_equity=500.0,
+                    prev_bar_ms=bar_ms,
+                )
+                datasets_next = copy.deepcopy(datasets)
+                b_n = datasets_next["BTCUSDT"]["perp"][-1]
+                datasets_next["BTCUSDT"]["perp"].append(
+                    Candle(
+                        open_time_ms=b_n.close_time_ms + 1,
+                        close_time_ms=next_bar_ms,
+                        open=90000.0,
+                        high=90050.0,
+                        low=86500.0,
+                        close=87000.0,
+                        volume=4000.0,
+                        taker_buy_volume=1000.0,
+                    )
+                )
+                datasets_next["BTCUSDT"]["spot"].append(datasets_next["BTCUSDT"]["perp"][-1])
+                stderr_buf = io.StringIO()
+                with (
+                    patch.object(
+                        paper_loop,
+                        "fetch_klines",
+                        side_effect=lambda sym, interval, days=35, market="perp", end_time_ms=None: (
+                            datasets_next[sym]["perp"] if market == "perp" else datasets_next[sym]["spot"]
+                        ),
+                    ),
+                    patch.object(StateDB, "save_paper_state", crash_only_s2),
+                    patch.object(StateDB, "record_cycle_failure_audit", side_effect=OSError("disk full")),
+                    patch.object(sys, "argv", ["paper_loop", "--all-playbooks", "--allow-dirty"]),
+                    redirect_stdout(io.StringIO()),
+                    redirect_stderr(stderr_buf),
+                ):
+                    with self.assertRaises(SystemExit) as both_fail_exit:
+                        paper_loop.main()
+                    self.assertNotEqual(both_fail_exit.exception.code, 0)
+                self.assertIn("tier2_audit_write_failed", stderr_buf.getvalue())
 
 
 if __name__ == "__main__":

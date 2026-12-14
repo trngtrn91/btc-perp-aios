@@ -269,7 +269,7 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
         account_key TEXT NOT NULL DEFAULT 'v3.5-cta-core-h1',
         scanned_at_utc TEXT NOT NULL,
         bar_close_ms INTEGER,
-        status TEXT NOT NULL DEFAULT 'COMPLETED' CHECK (status IN ('COMPLETED', 'ERROR')),
+        status TEXT NOT NULL DEFAULT 'COMPLETED' CHECK (status IN ('COMPLETED', 'NOOP', 'ERROR')),
         closed_bar_digest TEXT,
         strategy_version TEXT NOT NULL,
         git_sha TEXT NOT NULL,
@@ -623,17 +623,56 @@ class StateDB:
                 ):
                     self.conn.execute(stmt)
 
-            pt_pks = [
-                str(row["name"])
-                for row in sorted(
-                    (
-                        r
-                        for r in self.conn.execute("PRAGMA table_info(paper_trades)").fetchall()
-                        if int(r["pk"]) > 0
-                    ),
-                    key=lambda r: int(r["pk"]),
-                )
-            ]
+            def _paper_trades_pk_cols() -> list[str]:
+                return [
+                    str(row["name"])
+                    for row in sorted(
+                        (
+                            r
+                            for r in self.conn.execute("PRAGMA table_info(paper_trades)").fetchall()
+                            if int(r["pk"]) > 0
+                        ),
+                        key=lambda r: int(r["pk"]),
+                    )
+                ]
+
+            pt_pks = _paper_trades_pk_cols()
+            if pt_pks == ["trade_id"]:
+                for stmt in (
+                    """
+                    CREATE TABLE paper_trades_new (
+                        trade_id TEXT NOT NULL,
+                        account_key TEXT NOT NULL DEFAULT 'default',
+                        mode TEXT NOT NULL DEFAULT 'PAPER',
+                        strategy_version TEXT NOT NULL,
+                        git_sha TEXT NOT NULL,
+                        code_hash TEXT NOT NULL,
+                        config_hash TEXT NOT NULL,
+                        sleeve TEXT NOT NULL,
+                        symbol TEXT NOT NULL,
+                        direction TEXT NOT NULL,
+                        leverage REAL NOT NULL,
+                        legs_filled INTEGER NOT NULL,
+                        opened_at_ms INTEGER NOT NULL,
+                        closed_at_ms INTEGER NOT NULL,
+                        entry REAL NOT NULL,
+                        exit REAL NOT NULL,
+                        net_pnl REAL NOT NULL,
+                        net_r REAL NOT NULL,
+                        fees REAL NOT NULL,
+                        funding REAL NOT NULL,
+                        equity_after REAL NOT NULL,
+                        exit_reason TEXT NOT NULL,
+                        payload_json TEXT NOT NULL,
+                        PRIMARY KEY (account_key, trade_id)
+                    )
+                    """,
+                    "INSERT INTO paper_trades_new SELECT * FROM paper_trades",
+                    "DROP TABLE paper_trades",
+                    "ALTER TABLE paper_trades_new RENAME TO paper_trades",
+                ):
+                    self.conn.execute(stmt)
+                pt_pks = _paper_trades_pk_cols()
             if pt_pks != ["account_key", "trade_id"]:
                 raise RuntimeError(
                     f"Incompatible paper_trades primary key {pt_pks}; expected ['account_key', 'trade_id']"
@@ -654,7 +693,7 @@ class StateDB:
                 self.conn.execute("ALTER TABLE paper_cycles ADD COLUMN bar_close_ms INTEGER")
             if "status" not in cyc_cols:
                 self.conn.execute(
-                    "ALTER TABLE paper_cycles ADD COLUMN status TEXT NOT NULL DEFAULT 'COMPLETED' CHECK (status IN ('COMPLETED', 'ERROR'))"
+                    "ALTER TABLE paper_cycles ADD COLUMN status TEXT NOT NULL DEFAULT 'COMPLETED' CHECK (status IN ('COMPLETED', 'NOOP', 'ERROR'))"
                 )
             if "closed_bar_digest" not in cyc_cols:
                 self.conn.execute("ALTER TABLE paper_cycles ADD COLUMN closed_bar_digest TEXT")
@@ -836,8 +875,10 @@ class StateDB:
     def record_paper_cycle(self, cycle: dict[str, Any], account_key: str | None = None) -> int:
         resolved_key = str(account_key or cycle.get("account_key") or "v3.5-cta-core-h1")
         status = str(cycle.get("status", "COMPLETED"))
-        if status not in ("COMPLETED", "ERROR"):
-            raise ValueError(f"Invalid paper_cycles status {status!r}; expected 'COMPLETED' or 'ERROR'")
+        if status not in ("COMPLETED", "NOOP", "ERROR"):
+            raise ValueError(
+                f"Invalid paper_cycles status {status!r}; expected 'COMPLETED', 'NOOP', or 'ERROR'"
+            )
         bar_close_ms_raw = cycle.get("bar_close_ms")
         bar_close_ms = int(bar_close_ms_raw) if bar_close_ms_raw is not None else None
         closed_bar_digest = cycle.get("closed_bar_digest")

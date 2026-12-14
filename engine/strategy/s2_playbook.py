@@ -127,6 +127,7 @@ def _manage_s2_position(
     enforce_filters: bool,
     filter_skips: dict[str, int],
     strategy_version: str,
+    pyramid_fills: list[dict[str, Any]] | None = None,
 ) -> None:
     b = perp[idx]
     sym = str(pos["symbol"])
@@ -152,6 +153,18 @@ def _manage_s2_position(
                 pos["notional"] += leg_qty * leg["px"]
                 pos["margin_allocated_usdt"] = round(pos["notional"] / pos["leverage"], 2)
                 pos["legs_filled"] += 1
+                if pyramid_fills is not None:
+                    pyramid_fills.append(
+                        {
+                            "pos_key": pos_key,
+                            "symbol": sym,
+                            "leg_num": int(pos["legs_filled"]),
+                            "fill_px": float(leg["px"]),
+                            "new_qty": float(new_qty),
+                            "legs_filled": int(pos["legs_filled"]),
+                            "opened_at_ms": int(pos["opened_at_ms"]),
+                        }
+                    )
 
     # 2. Exact 8H funding accrual
     prev_ms = prev_seen_ms if prev_seen_ms > 0 else (perp[idx - 1].close_time_ms if idx >= 1 else 0)
@@ -221,7 +234,7 @@ def _manage_s2_position(
             "equity_after": state["equity_usdt"],
             "exit_reason": hit_reason,
         }
-        reporter.enqueue_trade(closed_rec)
+        reporter.enqueue_trade(closed_rec, account_key=cb.account_key or strategy_version)
         state.setdefault("closed_trades", []).append(closed_rec)
         closed_now.append(closed_rec)
         del state["open_positions"][pos_key]
@@ -249,6 +262,7 @@ def process_s2_bar_cycle(
     filters_map = exchange_filters or DEFAULT_EXCHANGE_FILTERS
     new_entries: list[dict[str, Any]] = []
     closed_now: list[dict[str, Any]] = []
+    pyramid_fills: list[dict[str, Any]] = []
     diagnostics: dict[str, dict[str, Any]] = {}
     telemetry_rows: list[dict[str, Any]] = []
     entry_dirs_by_sym: dict[str, str] = {}
@@ -349,6 +363,7 @@ def process_s2_bar_cycle(
                 enforce_filters=playbook.enforce_exchange_filters,
                 filter_skips=cycle_filter_skips,
                 strategy_version=strategy_version,
+                pyramid_fills=pyramid_fills,
             )
 
     # Evaluate MTM drawdown & Soak Guard
@@ -626,6 +641,7 @@ def process_s2_bar_cycle(
     return {
         "new_entries": new_entries,
         "closed_now": closed_now,
+        "pyramid_fills": pyramid_fills,
         "diagnostics": diagnostics,
         "telemetry_rows": telemetry_rows,
         "cb_locked": cb_locked,
