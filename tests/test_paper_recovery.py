@@ -5,11 +5,17 @@ from datetime import datetime, timedelta, timezone
 import io
 import json
 import math
+import os
+import shutil
+import subprocess
+import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+
+from advisor.storage import ReadOnlyCoreReader
 
 from engine.execution import paper_loop
 from engine.execution.circuit_breaker import CircuitBreaker
@@ -1537,6 +1543,321 @@ class TestSlice2B3MultibarCatchupAndFailClosedRunner(unittest.TestCase):
             now_ms=now_ms,
         )
         self.assertEqual(req_190, 35)
+
+
+class TestSlice2B4DaemonChaosAndSeam(unittest.TestCase):
+    def test_powershell_daemon_once_banner_alert_and_lock_contention(self) -> None:
+        if os.name != "nt":
+            self.skipTest("PowerShell daemon integration test requires Windows")
+        ps_exe = shutil.which("powershell.exe") or "powershell.exe"
+        repo_root = Path(__file__).resolve().parent.parent
+        src_ps1 = repo_root / "scripts" / "run-paper-daemon.ps1"
+        src_yaml = repo_root / "config" / "playbooks.yaml"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sandbox = Path(tmp) / "sandbox"
+            (sandbox / "scripts").mkdir(parents=True, exist_ok=True)
+            (sandbox / "config").mkdir(parents=True, exist_ok=True)
+            (sandbox / "bin").mkdir(parents=True, exist_ok=True)
+            daemon_ps1 = sandbox / "scripts" / "run-paper-daemon.ps1"
+            shutil.copy2(src_ps1, daemon_ps1)
+            shutil.copy2(src_yaml, sandbox / "config" / "playbooks.yaml")
+
+            log_file = sandbox / "python_calls.log"
+            py_stub = sandbox / "bin" / "python.bat"
+            py_stub.write_text(
+                "\n".join(
+                    [
+                        "@echo off",
+                        "echo %*>>\"%STUB_LOG_FILE%\"",
+                        "echo %* | findstr /C:\"paper_loop\" >nul",
+                        "if %ERRORLEVEL%==0 exit /b %STUB_PAPER_EXIT%",
+                        "echo %* | findstr /C:\"positioning\" >nul",
+                        "if %ERRORLEVEL%==0 exit /b %STUB_POS_EXIT%",
+                        "exit /b 0",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            env = os.environ.copy()
+            env["PATH"] = f"{sandbox / 'bin'};{env.get('PATH', '')}"
+            env["STUB_LOG_FILE"] = str(log_file)
+            env["STUB_PAPER_EXIT"] = "0"
+            env["STUB_POS_EXIT"] = "0"
+
+            # 1. Clean -Once pass -> exit 0, startup banner + escaped $0, zero alert call
+            proc_ok = subprocess.run(
+                [ps_exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(daemon_ps1), "-Once"],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=30,
+                check=False,
+            )
+            self.assertEqual(proc_ok.returncode, 0, proc_ok.stderr + proc_ok.stdout)
+            self.assertIn("Startup Identity", proc_ok.stdout)
+            self.assertIn("state.sqlite", proc_ok.stdout)
+            self.assertIn("playbooks.yaml", proc_ok.stdout)
+            self.assertIn("v3.5-cta-core-h1", proc_ok.stdout)
+            self.assertIn("cta-s2-500", proc_ok.stdout)
+            self.assertIn("$0 positioning refresh", proc_ok.stdout)
+            calls_ok = log_file.read_text(encoding="utf-8")
+            self.assertIn("-m engine.execution.paper_loop --all-playbooks", calls_ok)
+            self.assertNotIn("advisor.cli alert", calls_ok)
+
+            # 2. Non-zero exit (4 DEGRADED_DATA) + positioning warning -> Telegram alert fires & daemon exits 4
+            log_file.unlink(missing_ok=True)
+            env["STUB_PAPER_EXIT"] = "4"
+            env["STUB_POS_EXIT"] = "1"
+            proc_deg = subprocess.run(
+                [ps_exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(daemon_ps1), "-Once"],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=30,
+                check=False,
+            )
+            self.assertEqual(proc_deg.returncode, 4, proc_deg.stderr + proc_deg.stdout)
+            calls_deg = log_file.read_text(encoding="utf-8")
+            self.assertIn("advisor.cli alert", calls_deg)
+            self.assertIn("exited with code 4", calls_deg)
+
+            # 3. Exclusive lock contention -> exits 3 without launching paper_loop
+            log_file.unlink(missing_ok=True)
+            lock_path = sandbox / "data" / "paper_daemon.lock"
+            holder_cmd = (
+                f"$fs=[System.IO.FileStream]::new('{lock_path}',[System.IO.FileMode]::OpenOrCreate,"
+                "[System.IO.FileAccess]::ReadWrite,[System.IO.FileShare]::None);"
+                "[Console]::Out.WriteLine('LOCKED');[Console]::Out.Flush();"
+                "[Console]::In.ReadLine()|Out-Null;$fs.Dispose()"
+            )
+            holder = subprocess.Popen(
+                [ps_exe, "-NoProfile", "-Command", holder_cmd],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                ready = holder.stdout.readline().strip() if holder.stdout else ""
+                self.assertEqual(ready, "LOCKED")
+                proc_locked = subprocess.run(
+                    [ps_exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(daemon_ps1), "-Once"],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    timeout=30,
+                    check=False,
+                )
+                self.assertEqual(proc_locked.returncode, 3, proc_locked.stderr + proc_locked.stdout)
+                self.assertFalse(log_file.exists())
+            finally:
+                if holder.stdin:
+                    try:
+                        holder.stdin.write("\n")
+                        holder.stdin.flush()
+                    except Exception:
+                        pass
+                for pipe in (holder.stdin, holder.stdout, holder.stderr):
+                    if pipe is not None:
+                        pipe.close()
+                holder.wait(timeout=10)
+                lock_path.unlink(missing_ok=True)
+
+    def test_mid_catchup_crash_resume_and_unmocked_readonly_core_reader_seam(self) -> None:
+        # 4 unseen bars: inject crash on bar 2 of 4 -> bar 1 stays committed, retry finishes bars 2..4 cleanly!
+        bar_181_dt = datetime(2026, 12, 6, 0, 0, 0, tzinfo=timezone.utc)
+        start_open_ms = int(bar_181_dt.timestamp() * 1000) - 181 * BAR_MS
+        perp, spot, funding = _make_flat_series(start_open_ms=start_open_ms, total_bars=185, base_price=500.0)
+        stop_b = perp[182]
+        perp[182] = Candle(stop_b.open_time_ms, stop_b.close_time_ms, 495.0, 496.0, 480.0, 485.0, 800.0, 400.0)
+        now_utc = datetime.fromtimestamp((perp[-1].close_time_ms + 60_000) / 1000.0, tz=timezone.utc)
+
+        class FixedDateTime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return now_utc
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / "data"
+            cache_dir = data_dir / "cache"
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            db_path = data_dir / "state.sqlite"
+            db = StateDB(db_path)
+            try:
+                prev_seen = perp[180].close_time_ms
+                pos = {
+                    "symbol": "BTCUSDT", "sleeve": "CTA", "tier": "CORE", "direction": "LONG",
+                    "leverage": 5.0, "margin_allocated_usdt": 100.0, "est_liq_price": 400.0,
+                    "opened_at_ms": perp[179].close_time_ms, "entry": 500.0, "qty": 1.0, "notional": 500.0,
+                    "risk_usdt": 10.0, "initial_stop": 490.0, "trail_stop": 490.0, "extreme": 500.0,
+                    "funding_pnl": 0.0, "legs_filled": 1, "pending_legs": [],
+                }
+                for ak, eq in (("v3.5-cta-core-h1", 10000.0), ("cta-s2-500", 500.0)):
+                    db.save_paper_state(
+                        {
+                            "strategy_version": ak,
+                            "equity_usdt": eq,
+                            "initial_equity_usdt": eq,
+                            "open_positions": {"BTCUSDT": dict(pos)},
+                            "closed_trades": [],
+                            "closed_count": 0,
+                            "last_bar_ms_by_symbol": {s: prev_seen for s in ("BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT", "LINKUSDT")},
+                        },
+                        account_key=ak,
+                    )
+            finally:
+                db.close()
+
+            orig_save = StateDB.save_paper_state
+            s2_saves = {"n": 0}
+
+            def crash_bar2_s2(self_db: StateDB, state: dict, account_key: str = "default", **kwargs):
+                orig_save(self_db, state, account_key=account_key, **kwargs)
+                if account_key == "cta-s2-500":
+                    s2_saves["n"] += 1
+                    if s2_saves["n"] == 2:
+                        raise RuntimeError("mid-catchup simulated disk error on bar 2")
+
+            repo_root = Path(__file__).resolve().parent.parent
+            with (
+                patch.object(paper_loop, "DATA_DIR", data_dir),
+                patch.object(paper_loop, "CACHE_DIR", cache_dir),
+                patch.object(paper_loop, "PAPER_STATE_PATH", data_dir / "paper_state.json"),
+                patch.object(paper_loop, "require_clean_working_tree", return_value={"status": "clean"}),
+                patch.object(paper_loop, "get_git_sha", return_value="testsha"),
+                patch.object(paper_loop, "compute_code_hash", return_value="c" * 64),
+                patch.object(paper_loop, "fetch_perp_24hr_tickers", return_value={}),
+                patch.object(paper_loop, "fetch_perp_book_tickers", return_value={}),
+                patch.object(paper_loop, "fetch_exchange_filters", return_value=DEFAULT_EXCHANGE_FILTERS),
+                patch.object(paper_loop, "fetch_klines", side_effect=lambda sym, interval, days=35, market="perp", end_time_ms=None: perp if market == "perp" else spot),
+                patch.object(paper_loop, "fetch_funding_history", return_value=funding),
+                patch.object(paper_loop, "datetime", FixedDateTime),
+            ):
+                with patch.object(StateDB, "save_paper_state", crash_bar2_s2):
+                    sum_crash = paper_loop.run_all_playbooks_cycle(allow_dirty=True, repo_root=repo_root)
+
+                self.assertEqual(sum_crash["playbooks"]["v3.5-cta-core-h1"]["bars_replayed"], 4)
+                self.assertTrue(sum_crash["playbooks"]["cta-s2-500"]["failed"])
+                # Bar 1 of S2 committed cleanly to derived JSON in finally: even though bar 2 rolled back!
+                s2_json = json.loads((data_dir / "paper_state_cta-s2-500.json").read_text(encoding="utf-8"))
+                self.assertEqual(s2_json["last_bar_ms_by_symbol"]["BTCUSDT"], perp[181].close_time_ms)
+                self.assertEqual(len(s2_json["closed_trades"]), 0)
+
+                # Retry resumes cta-s2-500 cleanly from bar 182..184 (3 remaining bars), primary is clean NOOP!
+                sum_resume = paper_loop.run_all_playbooks_cycle(allow_dirty=True, repo_root=repo_root)
+                self.assertFalse(sum_resume["has_failures"])
+                self.assertTrue(sum_resume["playbooks"]["v3.5-cta-core-h1"]["idempotent_noop"])
+                self.assertEqual(sum_resume["playbooks"]["cta-s2-500"]["bars_replayed"], 3)
+                self.assertEqual(len(sum_resume["playbooks"]["cta-s2-500"]["closed_now"]), 1)
+
+            # Simulate a subsequent DEGRADED_DATA cycle and verify unmocked ReadOnlyCoreReader across BOTH accounts
+            db_deg = StateDB(db_path)
+            try:
+                max_ts = db_deg.load_max_audit_or_snapshot_ts("cta-s2-500") or now_utc
+                with db_deg.transaction():
+                    db_deg.record_bar_audit(
+                        account_key="cta-s2-500",
+                        scanned_at_utc=(max_ts + timedelta(microseconds=1)).isoformat(),
+                        bar_close_ms=perp[-1].close_time_ms,
+                        strategy_version="cta-s2-500",
+                        macro_regime="ALLOW",
+                        cb_locked=False,
+                        cb_reason=None,
+                        soak_status="DEGRADED_DATA",
+                        liquidations_count=0,
+                        diagnostics={"BTCUSDT": {"close": float(perp[-1].close), "blocking_reason": "DEGRADED_DATA"}},
+                        filter_skips={},
+                        errors=["SOLUSDT: transient timeout"],
+                    )
+                self.assertEqual(db_deg.conn.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+                trades_s2 = db_deg.conn.execute(
+                    "SELECT COUNT(*) FROM paper_trades WHERE account_key = 'cta-s2-500'"
+                ).fetchone()[0]
+                self.assertEqual(int(trades_s2), 1)
+            finally:
+                db_deg.close()
+
+            reader = ReadOnlyCoreReader(db_path, core_data_dir=data_dir)
+            tel_h1 = reader.load_playbook_telemetry("v3.5-cta-core-h1", initial_equity=10000.0)
+            tel_s2 = reader.load_playbook_telemetry("cta-s2-500", initial_equity=500.0)
+            self.assertEqual(tel_h1["trades_count"], 1)
+            self.assertEqual(tel_s2["trades_count"], 1)
+            self.assertEqual(tel_s2["soak_status"], "DEGRADED_DATA")
+
+    def test_divergent_per_symbol_watermarks_never_double_manage_or_regress(self) -> None:
+        perp, spot, funding = _make_flat_series(total_bars=185, base_price=500.0)
+        # Bar 182 has low 480 triggering stop-out on BTCUSDT, EXCEPT BTCUSDT is ALREADY caught up through bar 184!
+        # Meanwhile ETHUSDT lags 3 bars behind (watermark at bar 181) and replays bars 182..184.
+        b_stop = perp[182]
+        perp[182] = Candle(b_stop.open_time_ms, b_stop.close_time_ms, 495.0, 496.0, 480.0, 485.0, 800.0, 400.0)
+        now_utc = datetime.fromtimestamp((perp[-1].close_time_ms + 60_000) / 1000.0, tz=timezone.utc)
+
+        class FixedDateTime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return now_utc
+
+        profile = get_strategy_profile("v3.5-cta-core-h1")
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / "data"
+            cache_dir = data_dir / "cache"
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            db = StateDB(data_dir / "state.sqlite")
+            try:
+                btc_pos = {
+                    "symbol": "BTCUSDT", "sleeve": "CTA", "tier": "CORE", "direction": "LONG",
+                    "leverage": 5.0, "margin_allocated_usdt": 100.0, "est_liq_price": 400.0,
+                    "opened_at_ms": perp[184].close_time_ms, "entry": 500.0, "qty": 1.0, "notional": 500.0,
+                    "risk_usdt": 10.0, "initial_stop": 490.0, "trail_stop": 490.0, "extreme": 500.0,
+                    "funding_pnl": 0.0, "legs_filled": 1, "pending_legs": [],
+                }
+                watermarks = {s: perp[184].close_time_ms for s in profile.universe}
+                watermarks["ETHUSDT"] = perp[181].close_time_ms  # ONLY ETHUSDT lags behind!
+                db.save_paper_state(
+                    {
+                        "strategy_version": profile.strategy_version,
+                        "equity_usdt": 10000.0,
+                        "open_positions": {"BTCUSDT": btc_pos},
+                        "closed_trades": [],
+                        "closed_count": 0,
+                        "last_bar_ms_by_symbol": watermarks,
+                    },
+                    account_key=profile.name,
+                )
+            finally:
+                db.close()
+
+            repo_root = Path(__file__).resolve().parent.parent
+            with (
+                patch.object(paper_loop, "DATA_DIR", data_dir),
+                patch.object(paper_loop, "CACHE_DIR", cache_dir),
+                patch.object(paper_loop, "PAPER_STATE_PATH", data_dir / "paper_state.json"),
+                patch.object(paper_loop, "require_clean_working_tree", return_value={"status": "clean"}),
+                patch.object(paper_loop, "get_git_sha", return_value="testsha"),
+                patch.object(paper_loop, "compute_code_hash", return_value="c" * 64),
+                patch.object(paper_loop, "fetch_perp_24hr_tickers", return_value={}),
+                patch.object(paper_loop, "fetch_perp_book_tickers", return_value={}),
+                patch.object(paper_loop, "fetch_exchange_filters", return_value=DEFAULT_EXCHANGE_FILTERS),
+                patch.object(paper_loop, "fetch_klines", side_effect=lambda sym, interval, days=35, market="perp", end_time_ms=None: perp if market == "perp" else spot),
+                patch.object(paper_loop, "fetch_funding_history", return_value=funding),
+                patch.object(paper_loop, "datetime", FixedDateTime),
+            ):
+                summary = paper_loop.run_paper_cycle(allow_dirty=True, repo_root=repo_root)
+
+            # BTCUSDT watermark stayed >= perp[184] and BTCUSDT was NOT closed during ETHUSDT's replay!
+            self.assertEqual(summary["bars_replayed"], 3)
+            self.assertEqual(summary["closed_now"], [])
+            self.assertEqual(summary["open_positions"], ["BTCUSDT"])
+            db_check = StateDB(data_dir / "state.sqlite")
+            try:
+                loaded = db_check.load_paper_state(profile.name)
+                self.assertEqual(loaded["last_bar_ms_by_symbol"]["BTCUSDT"], perp[184].close_time_ms)
+                self.assertEqual(loaded["last_bar_ms_by_symbol"]["ETHUSDT"], perp[184].close_time_ms)
+            finally:
+                db_check.close()
 
 
 if __name__ == "__main__":
