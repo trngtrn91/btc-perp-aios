@@ -1668,6 +1668,16 @@ class StateDB:
             parsed.append(dt.astimezone(timezone.utc))
         return max(parsed) if parsed else None
 
+    def peek_daily_cb_status(self, account_key: str, date_utc: str) -> tuple[bool, str | None]:
+        """Read daily circuit breaker lock status without inserting a new daily_risk_state row."""
+        row = self.conn.execute(
+            "SELECT locked, lock_reason FROM daily_risk_state WHERE account_key = ? AND date_utc = ?",
+            (account_key, str(date_utc)),
+        ).fetchone()
+        if row is None:
+            return False, None
+        return bool(row["locked"]), row["lock_reason"]
+
     def get_quote_telemetry(
         self,
         limit: int = 200,

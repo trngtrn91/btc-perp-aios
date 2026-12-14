@@ -1009,12 +1009,19 @@ class TestSlice2B3MultibarCatchupAndFailClosedRunner(unittest.TestCase):
                     payload = json.loads(row_e["payload_json"])
                     self.assertEqual(payload["to_ms"], perp_btc[181 + idx_e].close_time_ms)
                     self.assertEqual(payload["from_ms"], perp_btc[181 + idx_e].close_time_ms - BAR_MS)
-                # Verify CB day rolled cleanly to Dec 2 without locking false DD from Dec 1 trade loss
+                # Verify Dec 1 recorded bar 182's realized loss, and CB day rolled cleanly to Dec 2 without locking false DD
+                cb_dec1 = db_check.conn.execute(
+                    "SELECT date_utc, realized_pnl, locked FROM daily_risk_state WHERE account_key = ? AND date_utc = '2026-12-01'",
+                    (profile.name,),
+                ).fetchone()
+                self.assertIsNotNone(cb_dec1)
+                self.assertAlmostEqual(float(cb_dec1["realized_pnl"]), float(tr["net_pnl"]), places=2)
                 cb_row = db_check.conn.execute(
-                    "SELECT date_utc, locked FROM daily_risk_state WHERE account_key = ? ORDER BY date_utc DESC LIMIT 1",
+                    "SELECT date_utc, realized_pnl, locked FROM daily_risk_state WHERE account_key = ? ORDER BY date_utc DESC LIMIT 1",
                     (profile.name,),
                 ).fetchone()
                 self.assertEqual(cb_row["date_utc"], "2026-12-02")
+                self.assertEqual(float(cb_row["realized_pnl"]), 0.0)
                 self.assertEqual(int(cb_row["locked"]), 0)
             finally:
                 db_check.close()
@@ -1224,6 +1231,11 @@ class TestSlice2B3MultibarCatchupAndFailClosedRunner(unittest.TestCase):
                     "SELECT payload_json FROM paper_events WHERE aggregate_id LIKE 'v3.5-cta-core-h1:%' ORDER BY sequence DESC LIMIT 1"
                 ).fetchone()
                 self.assertFalse(json.loads(ev_row["payload_json"])["rollback_confirmed"])
+                # Read-only CB peek must insert 0 daily_risk_state rows for GAP_EXCEEDS_WARMUP account
+                cb_cnt = db_check.conn.execute(
+                    "SELECT COUNT(*) FROM daily_risk_state WHERE account_key = 'v3.5-cta-core-h1'"
+                ).fetchone()[0]
+                self.assertEqual(int(cb_cnt), 0)
             finally:
                 db_check.close()
 
@@ -2236,12 +2248,183 @@ class TestSlice2B5ReviewRegressionFixes(unittest.TestCase):
             db_check = StateDB(data_dir / "state.sqlite")
             try:
                 aud_rows = db_check.conn.execute(
-                    "SELECT scanned_at_utc, soak_status FROM paper_bar_audits WHERE account_key = 'cta-s2-500' ORDER BY scanned_at_utc ASC"
+                    "SELECT scanned_at_utc, bar_close_ms, soak_status FROM paper_bar_audits WHERE account_key = 'cta-s2-500' ORDER BY scanned_at_utc ASC"
                 ).fetchall()
-                self.assertEqual([(r["soak_status"]) for r in aud_rows], ["PASS", "ERROR"])
+                self.assertEqual([r["soak_status"] for r in aud_rows], ["PASS", "ERROR"])
                 self.assertGreater(aud_rows[1]["scanned_at_utc"], aud_rows[0]["scanned_at_utc"])
+                self.assertEqual(int(aud_rows[1]["bar_close_ms"]), int(perp[-1].close_time_ms))
+                ev_row = db_check.conn.execute(
+                    "SELECT payload_json FROM paper_events WHERE event_type = 'paper.cycle.failed.v1' AND aggregate_id LIKE 'cta-s2-500:%' ORDER BY sequence DESC LIMIT 1"
+                ).fetchone()
+                ev_payload = json.loads(ev_row["payload_json"])
+                self.assertFalse(ev_payload["rollback_confirmed"])
+                self.assertEqual(ev_payload["error_stage"], "post_commit_snapshot")
+                self.assertEqual(int(ev_payload["bar_close_ms"]), int(perp[-1].close_time_ms))
             finally:
                 db_check.close()
+
+    def test_staggered_recovery_5_synced_1_lagging_forces_exit_4_and_catchup_no_live_telemetry(self) -> None:
+        perp, spot, funding = _make_flat_series(total_bars=186, base_price=500.0)
+        # Bar -2 = 04:00, Bar -1 = 08:00.
+        # 5 symbols caught up at 08:00 (perp[-1]); LINKUSDT lagged at 00:00 (perp[-3]) and recovers 04:00 ONLY (perp[:-1]).
+        link_perp = perp[:-1]
+        link_spot = spot[:-1]
+        link_funding = [f for f in funding if f.funding_time_ms <= link_perp[-1].close_time_ms]
+        now_utc = datetime.fromtimestamp((perp[-1].close_time_ms + 60_000) / 1000.0, tz=timezone.utc)
+
+        class FixedDateTime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return now_utc
+
+        def fk(sym: str, interval: str, days: int = 35, market: str = "perp", end_time_ms: int | None = None):
+            if sym == "LINKUSDT":
+                return link_perp if market == "perp" else link_spot
+            return perp if market == "perp" else spot
+
+        def ff(sym: str, days: int = 35, end_time_ms: int | None = None):
+            return link_funding if sym == "LINKUSDT" else funding
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / "data"
+            cache_dir = data_dir / "cache"
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            db = StateDB(data_dir / "state.sqlite")
+            try:
+                wm = {s: perp[-1].close_time_ms for s in ("BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT", "LINKUSDT")}
+                wm["LINKUSDT"] = perp[-3].close_time_ms
+                for ak, eq in (("v3.5-cta-core-h1", 10000.0), ("cta-s2-500", 500.0)):
+                    db.save_paper_state(
+                        {
+                            "strategy_version": ak,
+                            "equity_usdt": eq,
+                            "initial_equity_usdt": eq,
+                            "open_positions": {},
+                            "closed_trades": [],
+                            "last_bar_ms_by_symbol": dict(wm),
+                        },
+                        account_key=ak,
+                    )
+            finally:
+                db.close()
+
+            repo_root = Path(__file__).resolve().parent.parent
+            with (
+                patch.object(paper_loop, "DATA_DIR", data_dir),
+                patch.object(paper_loop, "CACHE_DIR", cache_dir),
+                patch.object(paper_loop, "PAPER_STATE_PATH", data_dir / "paper_state.json"),
+                patch.object(paper_loop, "require_clean_working_tree", return_value={"status": "clean"}),
+                patch.object(paper_loop, "get_git_sha", return_value="testsha"),
+                patch.object(paper_loop, "compute_code_hash", return_value="c" * 64),
+                patch.object(paper_loop, "fetch_perp_24hr_tickers", return_value={s: {"last_price": 500.0} for s in ("BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT")}),
+                patch.object(
+                    paper_loop,
+                    "fetch_perp_book_tickers",
+                    return_value={
+                        s: {"bid_price": 499.9, "ask_price": 500.1, "mid_price": 500.0}
+                        for s in ("BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT")
+                    },
+                ),
+                patch.object(paper_loop, "fetch_exchange_filters", return_value=DEFAULT_EXCHANGE_FILTERS),
+                patch.object(paper_loop, "fetch_klines", side_effect=fk),
+                patch.object(paper_loop, "fetch_funding_history", side_effect=ff),
+                patch.object(paper_loop, "datetime", FixedDateTime),
+            ):
+                summary = paper_loop.run_all_playbooks_cycle(allow_dirty=True, repo_root=repo_root)
+
+            self.assertEqual(summary["exit_code"], 4)
+            db_check = StateDB(data_dir / "state.sqlite")
+            try:
+                for ak in ("v3.5-cta-core-h1", "cta-s2-500"):
+                    self.assertEqual(summary["playbooks"][ak]["exit_code"], 4)
+                    # 04:00 settled cleanly as COMPLETED (catch-up), 08:00 persisted DEGRADED_DATA (bar_close_ms=None in cycles, 08:00 in audit)
+                    cycs = db_check.conn.execute(
+                        "SELECT id, bar_close_ms, status FROM paper_cycles WHERE account_key = ? ORDER BY id ASC",
+                        (ak,),
+                    ).fetchall()
+                    self.assertEqual(len(cycs), 2)
+                    self.assertEqual(cycs[0]["bar_close_ms"], perp[-2].close_time_ms)
+                    self.assertIsNone(cycs[1]["bar_close_ms"])
+                    aud = db_check.load_latest_bar_audit(ak)
+                    self.assertEqual(aud["soak_status"], "DEGRADED_DATA")
+                    self.assertEqual(int(aud["bar_close_ms"]), int(perp[-1].close_time_ms))
+                    # 04:00 catch-up bar MUST NOT write live quote telemetry! Only 08:00 bar writes telemetry for 5 covered symbols.
+                    qt_cycle_0 = db_check.conn.execute(
+                        "SELECT COUNT(*) FROM paper_quote_telemetry WHERE cycle_id = ?", (cycs[0]["id"],)
+                    ).fetchone()[0]
+                    qt_cycle_1 = db_check.conn.execute(
+                        "SELECT COUNT(*) FROM paper_quote_telemetry WHERE cycle_id = ?", (cycs[1]["id"],)
+                    ).fetchone()[0]
+                    self.assertEqual(int(qt_cycle_0), 0)
+                    self.assertEqual(int(qt_cycle_1), 5)
+            finally:
+                db_check.close()
+
+    def test_catchup_allow_entries_suppressed_on_intermediate_bars_with_max_age_none(self) -> None:
+        # Breakout occurs on intermediate bar 181 (out of unseen 181, 182, 183) while max_entry_bar_age_sec=None ->
+        # intermediate bars STILL suppress entries via allow_entries=(k == N - 1)!
+        start_open_ms = 1_760_000_000_000
+        btc_p, btc_s, btc_f = _make_breakout_series(
+            start_open_ms=start_open_ms, total_bars=184, breakout_idx=181, stop_out_idx=None, base_price=100.0
+        )
+        # Flatten bar 182 & 183 on BTC so breakout signal ONLY exists on bar 181!
+        for k_flat in (182, 183):
+            b = btc_p[k_flat]
+            btc_p[k_flat] = Candle(b.open_time_ms, b.close_time_ms, b.close * 0.99, b.close * 0.995, b.close * 0.985, b.close * 0.99, 500.0, 200.0)
+            btc_s[k_flat] = Candle(b.open_time_ms, b.close_time_ms, b.close * 0.99, b.close * 0.995, b.close * 0.985, b.close * 0.99, 500.0, 200.0)
+        flat_p, flat_s, flat_f = _make_flat_series(start_open_ms=start_open_ms, total_bars=184, base_price=500.0)
+        now_utc = datetime.fromtimestamp((btc_p[-1].close_time_ms + 60_000) / 1000.0, tz=timezone.utc)
+
+        class FixedDateTime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return now_utc
+
+        profile = get_strategy_profile("v3.5-cta-core-h1")
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / "data"
+            cache_dir = data_dir / "cache"
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            db = StateDB(data_dir / "state.sqlite")
+            try:
+                db.save_paper_state(
+                    {
+                        "strategy_version": profile.strategy_version,
+                        "equity_usdt": 10000.0,
+                        "open_positions": {},
+                        "closed_trades": [],
+                        "last_bar_ms_by_symbol": {s: btc_p[180].close_time_ms for s in profile.universe},
+                    },
+                    account_key=profile.name,
+                )
+            finally:
+                db.close()
+
+            def fk(sym: str, interval: str, days: int = 35, market: str = "perp", end_time_ms: int | None = None):
+                if sym == "BTCUSDT":
+                    return btc_p if market == "perp" else btc_s
+                return flat_p if market == "perp" else flat_s
+
+            repo_root = Path(__file__).resolve().parent.parent
+            with (
+                patch.object(paper_loop, "DATA_DIR", data_dir),
+                patch.object(paper_loop, "CACHE_DIR", cache_dir),
+                patch.object(paper_loop, "PAPER_STATE_PATH", data_dir / "paper_state.json"),
+                patch.object(paper_loop, "require_clean_working_tree", return_value={"status": "clean"}),
+                patch.object(paper_loop, "get_git_sha", return_value="testsha"),
+                patch.object(paper_loop, "compute_code_hash", return_value="c" * 64),
+                patch.object(paper_loop, "fetch_perp_24hr_tickers", return_value={}),
+                patch.object(paper_loop, "fetch_perp_book_tickers", return_value={}),
+                patch.object(paper_loop, "fetch_exchange_filters", return_value=DEFAULT_EXCHANGE_FILTERS),
+                patch.object(paper_loop, "fetch_klines", side_effect=fk),
+                patch.object(paper_loop, "fetch_funding_history", side_effect=lambda sym, **kw: btc_f if sym == "BTCUSDT" else flat_f),
+                patch.object(paper_loop, "datetime", FixedDateTime),
+            ):
+                summary = paper_loop.run_paper_cycle(allow_dirty=True, repo_root=repo_root, max_entry_bar_age_sec=None)
+
+            self.assertEqual(summary["bars_replayed"], 3)
+            self.assertEqual(summary["new_entries"], [])
+            self.assertEqual(summary["open_positions"], [])
 
 
 if __name__ == "__main__":

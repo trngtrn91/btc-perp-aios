@@ -1570,6 +1570,8 @@ def _record_tier2_failure(
     exc: Exception,
     cb_locked: bool = False,
     cb_reason: str | None = None,
+    error_stage: str = "tier1_cycle",
+    rollback_confirmed: bool = True,
 ) -> None:
     """Persist Tier-2 failure audit after Tier-1 rollback, with redacted structured stderr fallback."""
     fatal_msg = f"{account_key}: {exc}"
@@ -1590,9 +1592,10 @@ def _record_tier2_failure(
             cb_reason=cb_reason,
             open_positions_count=len(state.get("open_positions", {})),
             errors=errors,
-            error_stage="tier1_cycle",
+            error_stage=error_stage,
             error_class=type(exc).__name__,
             error_message=fatal_msg,
+            rollback_confirmed=rollback_confirmed,
         )
     except Exception as tier2_exc:
         print(
@@ -1770,7 +1773,7 @@ def _fetch_shared_market_snapshot(
         )
 
     fetch_days = min(MAX_FETCH_DAYS, int(days_warmup))
-    funding_days = min(MAX_FETCH_DAYS, max(35, fetch_days))
+    funding_days = min(MAX_FETCH_DAYS, max(35, fetch_days + 5))
     symbol_datasets: dict[str, dict[str, Any]] = {}
     for sym in symbols:
         try:
@@ -1886,7 +1889,8 @@ def _run_account_catchup_cycle(
             gap_bar_ms = int(now_ms)
         max_db_ts = db.load_max_audit_or_snapshot_ts(account_key)
         slot_dt = max(now_utc, max_db_ts + timedelta(microseconds=1)) if max_db_ts is not None else now_utc
-        gap_cb_locked, gap_cb_reason = cb.is_locked(int(gap_bar_ms), float(state["equity_usdt"]))
+        gap_date_utc = datetime.fromtimestamp(int(gap_bar_ms) / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d")
+        gap_cb_locked, gap_cb_reason = db.peek_daily_cb_status(account_key, gap_date_utc)
         gap_errors = [*pb_errors, *(_sanitize_error_str(r) for r in gap_exceeded_reasons)]
         db.record_cycle_failure_audit(
             account_key=account_key,
@@ -1945,6 +1949,21 @@ def _run_account_catchup_cycle(
         for sym, v in validated.items()
     }
     timeline = sorted(unseen_ts_set)
+    max_latest_close_ms = max(
+        (int(v.latest_close_ms) for v in validated.values() if v.latest_close_ms is not None),
+        default=0,
+    )
+    if (
+        timeline
+        and max_latest_close_ms > 0
+        and any(
+            v.latest_close_ms is not None and int(v.latest_close_ms) < max_latest_close_ms
+            for v in validated.values()
+        )
+        and max_latest_close_ms not in timeline
+    ):
+        timeline.append(max_latest_close_ms)
+        timeline.sort()
     prev_h1_tier = str(state.get("h1_tier", H1_TIER_NORMAL))
     prev_soak_status = db.load_latest_operational_soak_status(account_key) or "PASS"
 
@@ -2126,6 +2145,9 @@ def _run_account_catchup_cycle(
     any_degraded = False
     single_bar_noop: dict[str, Any] | None = None
     last_noop_info: tuple[str, bool, str | None] | None = None
+    tier1_failed = False
+    snapshot_failure_summary: dict[str, Any] | None = None
+    last_bar_errors: list[str] = list(pb_errors)
 
     try:
         for k, ts_k in enumerate(timeline):
@@ -2157,6 +2179,7 @@ def _run_account_catchup_cycle(
                 stagger_err = _sanitize_error_str(f"stagger_or_missing[{ts_k}]: {','.join(missing_syms)}")
                 if stagger_err not in bar_errors:
                     bar_errors.append(stagger_err)
+            last_bar_errors = list(bar_errors)
 
             bar_datasets = _slice_datasets_at_close_ms(validated_datasets, covered_syms, ts_k)
             bar_digest = (
@@ -2165,7 +2188,7 @@ def _run_account_catchup_cycle(
                 else None
             )
 
-            is_catchup_bar = k < (n_bars - 1)
+            is_catchup_bar = (k < (n_bars - 1)) or (max_latest_close_ms > 0 and int(ts_k) < max_latest_close_ms)
             allow_entries = (not is_catchup_bar) and (not degraded_at_bar)
             blocked_reason = (
                 "DEGRADED_DATA_MISSING_FEED" if degraded_at_bar else "CATCHUP_ENTRIES_SUPPRESSED"
@@ -2363,6 +2386,7 @@ def _run_account_catchup_cycle(
                             catchup_degraded=degraded_at_bar,
                         )
             except Exception as exc:
+                tier1_failed = True
                 cb.restore_config(cb_snap)
                 _restore_paper_state(state, state_backup)
                 err_list = [*bar_errors, _sanitize_error_str(f"{account_key}: {exc}")]
@@ -2488,14 +2512,68 @@ def _run_account_catchup_cycle(
         if committed_bars >= 1 and last_committed_state is not None and last_committed_summary is not None:
             snapshot_payload = dict(last_committed_state)
             snapshot_payload["closed_trades"] = committed_closed_trades
-            _write_account_derived_snapshots(
-                account_key=account_key,
-                state=snapshot_payload,
-                summary=last_committed_summary,
-                write_legacy_state_json=write_legacy_state_json,
-                write_multi_playbook_files=write_multi_playbook_files,
-                is_primary_account=is_primary_account,
-            )
+            try:
+                _write_account_derived_snapshots(
+                    account_key=account_key,
+                    state=snapshot_payload,
+                    summary=last_committed_summary,
+                    write_legacy_state_json=write_legacy_state_json,
+                    write_multi_playbook_files=write_multi_playbook_files,
+                    is_primary_account=is_primary_account,
+                )
+            except Exception as snap_exc:
+                snap_bar_ms = int(timeline[-1])
+                if tier1_failed:
+                    print(
+                        json.dumps(
+                            {
+                                "event": "derived_snapshot_write_failed",
+                                "account_key": account_key,
+                                "bar_close_ms": snap_bar_ms,
+                                "error": _sanitize_error_str(f"{type(snap_exc).__name__}: {snap_exc}"),
+                            }
+                        ),
+                        file=sys.stderr,
+                    )
+                else:
+                    snap_max_ts = db.load_max_audit_or_snapshot_ts(account_key)
+                    snap_slot_iso = (
+                        max(now_utc, snap_max_ts + timedelta(microseconds=1))
+                        if snap_max_ts is not None
+                        else now_utc
+                    ).isoformat()
+                    snap_errs = [*last_bar_errors, _sanitize_error_str(f"{account_key}: {snap_exc}")]
+                    _record_tier2_failure(
+                        db,
+                        account_key=account_key,
+                        scanned_at_utc=snap_slot_iso,
+                        bar_close_ms=snap_bar_ms,
+                        strategy_version=strategy_version,
+                        git_sha=git_sha,
+                        working_tree_status=str(tree_info["status"]),
+                        allow_dirty=allow_dirty,
+                        config_hash=config_hash,
+                        code_hash=code_hash,
+                        state=snapshot_payload,
+                        macro_regime=macro["regime"],
+                        errors=snap_errs,
+                        exc=snap_exc,
+                        cb_locked=bool(last_committed_summary.get("circuit_breaker_locked", False)),
+                        cb_reason=last_committed_summary.get("circuit_breaker_reason"),
+                        error_stage="post_commit_snapshot",
+                        rollback_confirmed=False,
+                    )
+                    if raise_on_tier1_error:
+                        raise
+                    snapshot_failure_summary = {
+                        "account_key": account_key,
+                        "failed": True,
+                        "exit_code": 1,
+                        "errors": snap_errs,
+                    }
+
+    if snapshot_failure_summary is not None:
+        return snapshot_failure_summary
 
     if single_bar_noop is not None:
         return single_bar_noop
@@ -2843,11 +2921,28 @@ def run_all_playbooks_cycle(
                         if err_max_ts is not None
                         else now_utc
                     ).isoformat()
+                    raw_bar_close = max(
+                        (
+                            int((market_bundle["symbol_datasets"].get(s) or {}).get("perp", [])[-1].close_time_ms)
+                            for s in pb.universe
+                            if (market_bundle["symbol_datasets"].get(s) or {}).get("perp")
+                        ),
+                        default=0,
+                    )
+                    if raw_bar_close <= 0:
+                        raw_bar_close = max(
+                            (
+                                int(v)
+                                for v in ((preloaded_states.get(pb.account_key) or {}).get("last_bar_ms_by_symbol") or {}).values()
+                                if int(v or 0) > 0
+                            ),
+                            default=0,
+                        )
                     _record_tier2_failure(
                         db,
                         account_key=pb.account_key,
                         scanned_at_utc=err_slot_iso,
-                        bar_close_ms=None,
+                        bar_close_ms=raw_bar_close if raw_bar_close > 0 else None,
                         strategy_version=pb_strategy_version,
                         git_sha=git_sha,
                         working_tree_status=str(tree_info["status"]),

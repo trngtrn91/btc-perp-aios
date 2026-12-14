@@ -84,12 +84,11 @@ try {
 
     $global:LASTEXITCODE = 0
     python -m engine.execution.paper_loop --all-playbooks
-    $paperOk = $?
     $paperExit = $LASTEXITCODE
-    if ($null -eq $paperExit -or (-not $paperOk -and $paperExit -eq 0)) {
+    if ($null -eq $paperExit) {
       $paperExit = 1
     }
-    if (-not $paperOk -or $paperExit -ne 0) {
+    if ($paperExit -ne 0) {
       $exitLabel = if ($exitLabels.ContainsKey([int]$paperExit)) { $exitLabels[[int]$paperExit] } else { "UNKNOWN" }
       Write-Warning "[$ts] paper_loop failed (exit=$paperExit [$exitLabel]); sending Telegram alert..."
       python -m advisor.cli alert --text "PAPER DAEMON ERROR | paper_loop exited with code $paperExit ($exitLabel) at $ts (check git status / logs)"

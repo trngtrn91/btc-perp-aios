@@ -181,6 +181,12 @@ def validate_symbol_dataset(
             return _fail_validation(sym, "DEGRADED_DATA", "WATERMARK_BRIDGE_MISMATCH")
         effective_prev_ms = prev_ms
         unseen_indices = tuple(range(first_unseen_idx, len(perp_clean)))
+        if len(unseen_indices) > int(max_catchup_bars):
+            return _fail_validation(
+                sym,
+                "GAP_EXCEEDS_WARMUP",
+                f"GAP_EXCEEDS_MAX_CATCHUP_BARS({len(unseen_indices)}>{max_catchup_bars})",
+            )
 
     spot_clean, spot_err = _dedupe_and_sort_candles(spot_4h, now_ms=now_ms, label="SPOT")
     if spot_err is not None:

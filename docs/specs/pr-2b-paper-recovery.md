@@ -266,6 +266,6 @@ All four design decisions are **Approved** and locked into `docs/specs/pr-2b-pap
 
 ## 10. Verification Closeout (Slice 2B-5)
 
-- **Python Test Suite (`python -m unittest discover -s tests -p "test_*.py" -v`):** `Ran 235 tests ... OK (skipped=3)` (the 3 skipped tests are cached-365d-dataset optional tests when `data/historical/*.json` is absent).
-- **Guardrails (`tests/test_advisor_guardrails.py`):** Updated `FROZEN_CODE_HASH` to `c4174c7677870022604d3ea92a4a331c56e4c98a7122cb8eaf257c59004a70ae`; `V35_CORE_FROZEN_HASH` passed bit-for-bit untouched.
+- **Python Test Suite (`python -m unittest discover -s tests -p "test_*.py" -v`):** `Ran 237 tests ... OK (skipped=3)` (the 3 skipped tests are cached-365d-dataset optional tests when `data/historical/*.json` is absent).
+- **Guardrails (`tests/test_advisor_guardrails.py`):** Updated `FROZEN_CODE_HASH` to `2146bd4f706ed1fe13e140f3e94acc77b3b39b7526e44e8e1e71b139f1ac0428`; `V35_CORE_FROZEN_HASH` passed bit-for-bit untouched.
 - **Boundary Integrity:** Zero edits to `advisor/**`, `web/**`, `config/**`, `engine/backtest/basket_4h.py`, `engine/strategy/profiles.py`, `h1_risk.py`, `macro_guard.py`, `playbooks.py`, `deploy/**`, or `docs/roadmap/MASTER_ROADMAP.md`.
