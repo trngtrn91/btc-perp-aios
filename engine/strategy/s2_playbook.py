@@ -366,18 +366,33 @@ def process_s2_bar_cycle(
                 pyramid_fills=pyramid_fills,
             )
 
-    # Evaluate MTM drawdown & Soak Guard
+    # Evaluate MTM drawdown & Soak Guard (fail-closed: never fall back to stale entry price)
     mark_prices = {sym: float(fr["bar"].close) for sym, fr in frames.items()}
+    tickers = live_tickers or {}
+    missing_open_mark = False
     for pos in state.get("open_positions", {}).values():
         s = str(pos["symbol"])
-        if s not in mark_prices:
-            mark_prices[s] = float((live_tickers.get(s) or {}).get("last_price") or pos["entry"])
-    mtm_equity = compute_mtm_equity(float(state["equity_usdt"]), state.get("open_positions", {}), mark_prices, fee_rt)
-    prev_peak = float(state.get("peak_mtm_equity", state["equity_usdt"]))
-    peak_mtm = max(prev_peak, mtm_equity)
-    mtm_dd_pct = max(0.0, ((peak_mtm - mtm_equity) / peak_mtm) * 100.0) if peak_mtm > 0.0 else 0.0
-    state["peak_mtm_equity"] = round(peak_mtm, 2)
-    state["mtm_dd_pct"] = round(mtm_dd_pct, 4)
+        if s in mark_prices:
+            continue
+        fallback_px = float((tickers.get(s) or {}).get("last_price") or 0.0)
+        if fallback_px > 0.0:
+            mark_prices[s] = fallback_px
+        else:
+            missing_open_mark = True
+            break
+    if missing_open_mark:
+        mtm_equity = float(state["equity_usdt"])
+        prev_peak = float(state.get("peak_mtm_equity", mtm_equity))
+        mtm_dd_pct = float(state.get("mtm_dd_pct", 0.0))
+        state["peak_mtm_equity"] = prev_peak
+        state["mtm_dd_pct"] = mtm_dd_pct
+    else:
+        mtm_equity = compute_mtm_equity(float(state["equity_usdt"]), state.get("open_positions", {}), mark_prices, fee_rt)
+        prev_peak = float(state.get("peak_mtm_equity", state["equity_usdt"]))
+        peak_mtm = max(prev_peak, mtm_equity)
+        mtm_dd_pct = max(0.0, ((peak_mtm - mtm_equity) / peak_mtm) * 100.0) if peak_mtm > 0.0 else 0.0
+        state["peak_mtm_equity"] = round(peak_mtm, 2)
+        state["mtm_dd_pct"] = round(mtm_dd_pct, 4)
     state["active_risk_pct"] = playbook.risk_pct
     closed_liqs = sum(
         1
@@ -535,11 +550,29 @@ def process_s2_bar_cycle(
     state["filter_skips_total"] = filter_skips
 
     # Recompute post-entry MTM snapshot & soak status
-    post_mtm = compute_mtm_equity(float(state["equity_usdt"]), state.get("open_positions", {}), mark_prices, fee_rt)
-    post_peak = max(float(state.get("peak_mtm_equity", state["equity_usdt"])), post_mtm)
-    post_dd = max(0.0, ((post_peak - post_mtm) / post_peak) * 100.0) if post_peak > 0.0 else 0.0
-    state["peak_mtm_equity"] = round(post_peak, 2)
-    state["mtm_dd_pct"] = round(post_dd, 4)
+    post_missing_mark = missing_open_mark
+    for pos in state.get("open_positions", {}).values():
+        s = str(pos["symbol"])
+        if s in mark_prices:
+            continue
+        fallback_px = float((tickers.get(s) or {}).get("last_price") or 0.0)
+        if fallback_px > 0.0:
+            mark_prices[s] = fallback_px
+        else:
+            post_missing_mark = True
+            break
+    if post_missing_mark:
+        post_mtm = float(state["equity_usdt"])
+        post_peak = float(state.get("peak_mtm_equity", post_mtm))
+        post_dd = float(state.get("mtm_dd_pct", 0.0))
+        state["peak_mtm_equity"] = post_peak
+        state["mtm_dd_pct"] = post_dd
+    else:
+        post_mtm = compute_mtm_equity(float(state["equity_usdt"]), state.get("open_positions", {}), mark_prices, fee_rt)
+        post_peak = max(float(state.get("peak_mtm_equity", state["equity_usdt"])), post_mtm)
+        post_dd = max(0.0, ((post_peak - post_mtm) / post_peak) * 100.0) if post_peak > 0.0 else 0.0
+        state["peak_mtm_equity"] = round(post_peak, 2)
+        state["mtm_dd_pct"] = round(post_dd, 4)
     soak_status, soak_reason = evaluate_soak_guard(
         post_dd,
         int(state.get("liquidations_count", 0) or 0),
