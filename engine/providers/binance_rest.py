@@ -46,6 +46,7 @@ class DatasetValidationResult:
     first_unseen_idx: int
     unseen_close_times: tuple[int, ...]
     unseen_count: int
+    spot_4h: tuple[Candle, ...] = ()
 
 
 def _fail_validation(symbol: str, status: str, reason: str) -> DatasetValidationResult:
@@ -63,6 +64,7 @@ def _fail_validation(symbol: str, status: str, reason: str) -> DatasetValidation
         first_unseen_idx=0,
         unseen_close_times=(),
         unseen_count=0,
+        spot_4h=(),
     )
 
 
@@ -70,12 +72,12 @@ def _candles_match(a: Candle, b: Candle) -> bool:
     if a.open_time_ms != b.open_time_ms or a.close_time_ms != b.close_time_ms:
         return False
     return (
-        math.isclose(a.open, b.open, rel_tol=0.0, abs_tol=1e-9)
-        and math.isclose(a.high, b.high, rel_tol=0.0, abs_tol=1e-9)
-        and math.isclose(a.low, b.low, rel_tol=0.0, abs_tol=1e-9)
-        and math.isclose(a.close, b.close, rel_tol=0.0, abs_tol=1e-9)
-        and math.isclose(a.volume, b.volume, rel_tol=0.0, abs_tol=1e-9)
-        and math.isclose(a.taker_buy_volume, b.taker_buy_volume, rel_tol=0.0, abs_tol=1e-9)
+        math.isclose(a.open, b.open, rel_tol=0.0, abs_tol=1e-12)
+        and math.isclose(a.high, b.high, rel_tol=0.0, abs_tol=1e-12)
+        and math.isclose(a.low, b.low, rel_tol=0.0, abs_tol=1e-12)
+        and math.isclose(a.close, b.close, rel_tol=0.0, abs_tol=1e-12)
+        and math.isclose(a.volume, b.volume, rel_tol=0.0, abs_tol=1e-12)
+        and math.isclose(a.taker_buy_volume, b.taker_buy_volume, rel_tol=0.0, abs_tol=1e-12)
     )
 
 
@@ -100,7 +102,10 @@ def _dedupe_and_sort_candles(
             and math.isfinite(c.volume)
             and math.isfinite(c.taker_buy_volume)
             and c.open > 0.0
+            and c.low > 0.0
             and c.close > 0.0
+            and c.high >= c.low
+            and c.volume >= 0.0
         ):
             return (), f"INVALID_{label}_VALUES"
         key = int(c.open_time_ms)
@@ -223,6 +228,7 @@ def validate_symbol_dataset(
         first_unseen_idx=first_unseen_idx,
         unseen_close_times=unseen_close_times,
         unseen_count=len(unseen_close_times),
+        spot_4h=spot_clean,
     )
 
 DEFAULT_EXCHANGE_FILTERS: dict[str, dict[str, Any]] = {
@@ -463,10 +469,12 @@ def fetch_exchange_filters(
     }
     try:
         info = _http_get_json(f"{FAPI_BASE}/fapi/v1/exchangeInfo", timeout=15, retries=2)
+        matched: set[str] = set()
         for sym_row in info.get("symbols") or []:
             sym = str(sym_row.get("symbol", "")).upper()
             if sym not in wanted:
                 continue
+            matched.add(sym)
             cur = dict(parsed[sym])
             for flt in sym_row.get("filters") or []:
                 ftype = str(flt.get("filterType", ""))
@@ -477,6 +485,9 @@ def fetch_exchange_filters(
                     ex_notional = float(flt.get("notional") or 0.0)
                     cur["minNotional"] = max(float(cur["minNotional"]), ex_notional)
             parsed[sym] = cur
+        missing_syms = sorted(wanted - matched)
+        if missing_syms:
+            raise ValueError(f"exchangeInfo missing symbols: {missing_syms}")
         if cache_path is not None:
             atomic_write_json(cache_path, {"fetched_at_epoch_sec": now_s, "filters": parsed}, indent=2)
         if meta_out is not None:

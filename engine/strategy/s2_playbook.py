@@ -278,6 +278,7 @@ def process_s2_bar_cycle(
     max_entry_bar_age_sec: float | None = DEFAULT_MAX_ENTRY_BAR_AGE_SEC,
     max_adverse_drift_bps: float | None = DEFAULT_MAX_ADVERSE_DRIFT_BPS,
     allow_entries: bool = True,
+    entries_blocked_reason: str = "CATCHUP_ENTRIES_SUPPRESSED",
     target_close_ms: int | None = None,
 ) -> dict[str, Any]:
     """Two-phase 4H bar cycle for `cta-s2-500` ($500 small-equity S2 playbook)."""
@@ -321,7 +322,16 @@ def process_s2_bar_cycle(
             continue
         idx = len(perp) - 1
         b = perp[idx]
-        prev_seen_ms = int(state.get("last_bar_ms_by_symbol", {}).get(sym, 0))
+        stored_wm = int((state.get("last_bar_ms_by_symbol") or {}).get(sym, 0) or 0)
+        if stored_wm > 0:
+            prev_seen_ms = stored_wm
+        else:
+            open_ms = [
+                int(p.get("opened_at_ms", 0) or 0)
+                for p in (state.get("open_positions") or {}).values()
+                if str(p.get("symbol", "")) == sym and int(p.get("opened_at_ms", 0) or 0) > 0
+            ]
+            prev_seen_ms = min(open_ms) if open_ms else 0
 
         closes = [c.close for c in perp]
         ema50_d = compute_ema_series(closes, 50)[idx]
@@ -374,10 +384,11 @@ def process_s2_bar_cycle(
         fr = frames.get(sym)
         if fr is None or fr["bar"].close_time_ms <= fr["prev_seen_ms"]:
             continue
-        if sym in state.get("open_positions", {}):
+        pos = state.get("open_positions", {}).get(sym)
+        if pos is not None and int(fr["bar"].close_time_ms) > max(fr["prev_seen_ms"], int(pos.get("opened_at_ms", 0) or 0)):
             _manage_s2_position(
                 sym,
-                state["open_positions"][sym],
+                pos,
                 fr["perp"],
                 fr["idx"],
                 fr["funding"],
@@ -640,7 +651,7 @@ def process_s2_bar_cycle(
         elif bar_stale:
             block_msg = f"STALE_BAR_MISSED_CLOSE ({int(bar_age_sec // 60)}m old)"
         elif not allow_entries:
-            block_msg = "CATCHUP_ENTRIES_SUPPRESSED"
+            block_msg = entries_blocked_reason
         elif cycle_filter_skips.get(sym, 0) > 0:
             block_msg = "EXCHANGE_FILTER_SKIP"
         elif max_adverse_drift_bps is not None and drift_bps is None:

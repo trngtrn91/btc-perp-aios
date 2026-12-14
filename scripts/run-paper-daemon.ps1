@@ -52,7 +52,7 @@ try {
 }
 
 try {
-  $gitSha = "unknown"
+  $gitSha = "untracked"
   $shaCandidate = (git -C $root rev-parse --short HEAD 2>$null)
   if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($shaCandidate)) {
     $gitSha = ($shaCandidate | Select-Object -First 1).ToString().Trim()
@@ -61,6 +61,13 @@ try {
   $playbooksPath = Join-Path (Join-Path $root "config") "playbooks.yaml"
   $activeAccounts = Get-ActivePlaybookAccounts -PlaybooksPath $playbooksPath
   $accountsStr = if ($activeAccounts.Count -gt 0) { $activeAccounts -join "," } else { "none" }
+  $exitLabels = @{
+    1 = "ERROR"
+    2 = "DIRTY_TREE"
+    3 = "LOCKED"
+    4 = "DEGRADED_DATA"
+    5 = "GAP_EXCEEDS_WARMUP"
+  }
 
   Write-Host "[BTCPERP.OS] Startup Identity | root=$root | git_sha=$gitSha | db=$dbPath | playbooks=$playbooksPath | accounts=$accountsStr"
   Write-Host "[BTCPERP.OS] Starting hands-off 4H PAPER daemon (--all-playbooks)..."
@@ -75,12 +82,17 @@ try {
       Write-Warning "[$ts] engine.cli positioning exited with code $posExit"
     }
 
+    $global:LASTEXITCODE = 0
     python -m engine.execution.paper_loop --all-playbooks
     $paperOk = $?
     $paperExit = $LASTEXITCODE
+    if ($null -eq $paperExit -or (-not $paperOk -and $paperExit -eq 0)) {
+      $paperExit = 1
+    }
     if (-not $paperOk -or $paperExit -ne 0) {
-      Write-Warning "[$ts] paper_loop failed (exit=$paperExit); sending Telegram alert..."
-      python -m advisor.cli alert --text "PAPER DAEMON ERROR | paper_loop exited with code $paperExit at $ts (check git status / logs)"
+      $exitLabel = if ($exitLabels.ContainsKey([int]$paperExit)) { $exitLabels[[int]$paperExit] } else { "UNKNOWN" }
+      Write-Warning "[$ts] paper_loop failed (exit=$paperExit [$exitLabel]); sending Telegram alert..."
+      python -m advisor.cli alert --text "PAPER DAEMON ERROR | paper_loop exited with code $paperExit ($exitLabel) at $ts (check git status / logs)"
     }
 
     if ($Once) {

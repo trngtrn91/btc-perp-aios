@@ -141,8 +141,9 @@ def compute_closed_bar_digest(
             ]
             for c in perp_rows
         ]
+        spot_candidates = ds.get("spot") or list((ds.get("spot_map") or {}).values())
         spot_rows = sorted(
-            (c for c in (ds.get("spot") or []) if int(c.close_time_ms) <= target_ms),
+            (c for c in spot_candidates if int(c.close_time_ms) <= target_ms),
             key=lambda x: int(x.close_time_ms),
         )[-25:]
         spot_norm = [
@@ -585,6 +586,7 @@ def process_paper_bar_cycle(
     book_tickers: dict[str, dict[str, float]] | None = None,
     max_entry_bar_age_sec: float | None = None,
     allow_entries: bool = True,
+    entries_blocked_reason: str = "CATCHUP_ENTRIES_SUPPRESSED",
     target_close_ms: int | None = None,
 ) -> dict[str, Any]:
     """
@@ -630,7 +632,7 @@ def process_paper_bar_cycle(
 
         idx = len(perp) - 1
         b = perp[idx]
-        prev_seen_ms = int(state.get("last_bar_ms_by_symbol", {}).get(sym, 0))
+        prev_seen_ms = _effective_prev_seen_ms(state, sym)
 
         closes = [c.close for c in perp]
         ema50_d = compute_ema_series(closes, 50)[idx]
@@ -720,7 +722,7 @@ def process_paper_bar_cycle(
         if fr is None:
             continue
         b = fr["bar"]
-        if b.close_time_ms > fr["prev_seen_ms"]:
+        if b.close_time_ms > max(fr["prev_seen_ms"], int(pos.get("opened_at_ms", 0) or 0)):
             _manage_position_on_bar(
                 pkey,
                 pos,
@@ -1026,6 +1028,7 @@ def process_paper_bar_cycle(
         out_active_risk = h1_post.active_risk_pct
         out_max_heat: float | None = h1_post.max_same_dir_heat_pct
         out_daily_cb = h1_post.daily_dd_limit_pct
+        out_mtm_equity = round(h1_post.mtm_equity, 2)
     else:
         out_peak_mtm = float(state.get("peak_mtm_equity", state["equity_usdt"]))
         out_mtm_dd = float(state.get("mtm_dd_pct", 0.0))
@@ -1033,6 +1036,32 @@ def process_paper_bar_cycle(
         out_active_risk = float(profile.risk_pct)
         out_max_heat = profile.max_same_dir_heat_pct
         out_daily_cb = profile.daily_dd_limit_pct
+        non_h1_marks = {sym: float(fr["bar"].close) for sym, fr in frames.items()}
+        non_h1_tickers = live_tickers or {}
+        non_h1_missing = False
+        for pos in state.get("open_positions", {}).values():
+            s = str(pos["symbol"])
+            if s in non_h1_marks:
+                continue
+            fallback_px = float((non_h1_tickers.get(s) or {}).get("last_price") or 0.0)
+            if fallback_px > 0.0:
+                non_h1_marks[s] = fallback_px
+            else:
+                non_h1_missing = True
+                break
+        out_mtm_equity = (
+            float(state["equity_usdt"])
+            if non_h1_missing
+            else round(
+                compute_mtm_equity(
+                    float(state["equity_usdt"]),
+                    state.get("open_positions", {}),
+                    non_h1_marks,
+                    profile.fee_rt,
+                ),
+                2,
+            )
+        )
 
     cb_locked, cb_reason = cb.is_locked(cycle_eval_ms, state["equity_usdt"])
     for sym in profile.universe:
@@ -1071,7 +1100,7 @@ def process_paper_bar_cycle(
         elif bar_stale:
             block_msg = f"STALE_BAR_MISSED_CLOSE ({int(bar_age_sec // 60)}m old)"
         elif not allow_entries:
-            block_msg = "CATCHUP_ENTRIES_SUPPRESSED"
+            block_msg = entries_blocked_reason
         elif stoch_pinned:
             block_msg = f"StochRSI pinned ({stoch_k_now:.0f})"
         elif macro_bias_d == "BULL" and b.close <= hi_d:
@@ -1187,6 +1216,7 @@ def process_paper_bar_cycle(
         "cb_locked": cb_locked,
         "cb_reason": cb_reason,
         "peak_mtm_equity": out_peak_mtm,
+        "mtm_equity_usdt": out_mtm_equity,
         "mtm_dd_pct": out_mtm_dd,
         "h1_tier": out_h1_tier,
         "active_risk_pct": out_active_risk,
@@ -1621,6 +1651,27 @@ def _compute_required_lookback_days(
     return min(MAX_FETCH_DAYS, max(int(base_days_warmup), math.ceil(required_bars / 6) + 2))
 
 
+def _snapshot_paper_state(state: dict[str, Any]) -> dict[str, Any]:
+    """Snapshot mutable active fields without O(total_trades) deepcopying closed_trades on every bar."""
+    snap: dict[str, Any] = {}
+    for k, v in state.items():
+        if k == "closed_trades" and isinstance(v, list):
+            snap[k] = len(v)
+        else:
+            snap[k] = copy.deepcopy(v)
+    return snap
+
+
+def _restore_paper_state(state: dict[str, Any], snap: dict[str, Any]) -> None:
+    prev_closed = list((state.get("closed_trades") or [])[: int(snap.get("closed_trades", 0))])
+    state.clear()
+    for k, v in snap.items():
+        if k == "closed_trades":
+            state[k] = prev_closed
+        else:
+            state[k] = v
+
+
 def _slice_datasets_at_close_ms(
     datasets: dict[str, dict[str, Any]],
     universe: Sequence[str],
@@ -1633,9 +1684,11 @@ def _slice_datasets_at_close_ms(
         if not ds:
             continue
         perp = [c for c in (ds.get("perp") or []) if int(c.close_time_ms) <= cap]
+        spot = [c for c in (ds.get("spot") or []) if int(c.close_time_ms) <= cap]
         funding = [f for f in (ds.get("funding") or []) if int(f.funding_time_ms) <= cap]
         sliced[sym] = {
             "perp": perp,
+            "spot": spot,
             "spot_map": ds.get("spot_map") or {},
             "funding": funding,
         }
@@ -1881,9 +1934,14 @@ def _run_account_catchup_cycle(
     validated_datasets = {
         sym: {
             "perp": list(v.perp_4h),
+            "spot": list(v.spot_4h),
             "spot_map": v.spot_map,
             "funding": list(v.funding),
         }
+        for sym, v in validated.items()
+    }
+    close_times_by_sym = {
+        sym: frozenset(int(c.close_time_ms) for c in v.perp_4h)
         for sym, v in validated.items()
     }
     timeline = sorted(unseen_ts_set)
@@ -2061,17 +2119,19 @@ def _run_account_catchup_cycle(
 
     committed_bars = 0
     last_committed_state: dict[str, Any] | None = None
+    committed_closed_trades: list[dict[str, Any]] = list(state.get("closed_trades") or [])
     last_committed_summary: dict[str, Any] | None = None
     all_new_entries: list[dict[str, Any]] = []
     all_closed_now: list[dict[str, Any]] = []
     any_degraded = False
     single_bar_noop: dict[str, Any] | None = None
+    last_noop_info: tuple[str, bool, str | None] | None = None
 
     try:
         for k, ts_k in enumerate(timeline):
             bar_dt = base_ts + timedelta(microseconds=k)
             bar_iso = bar_dt.isoformat()
-            state_backup = copy.deepcopy(state)
+            state_backup = _snapshot_paper_state(state)
             cb_snap = cb.snapshot_config()
             last_cb_locked = False
             last_cb_reason: str | None = None
@@ -2084,7 +2144,7 @@ def _run_account_catchup_cycle(
                     v_res is not None
                     and v_res.latest_close_ms is not None
                     and int(v_res.latest_close_ms) >= ts_k
-                    and any(int(c.close_time_ms) == ts_k for c in v_res.perp_4h)
+                    and ts_k in close_times_by_sym[sym]
                 ):
                     covered_syms.append(sym)
                 else:
@@ -2098,7 +2158,7 @@ def _run_account_catchup_cycle(
                 if stagger_err not in bar_errors:
                     bar_errors.append(stagger_err)
 
-            bar_datasets = _slice_datasets_at_close_ms(validated_datasets, universe, ts_k)
+            bar_datasets = _slice_datasets_at_close_ms(validated_datasets, covered_syms, ts_k)
             bar_digest = (
                 compute_closed_bar_digest(bar_datasets, universe, ts_k)
                 if (not degraded_at_bar)
@@ -2107,9 +2167,13 @@ def _run_account_catchup_cycle(
 
             is_catchup_bar = k < (n_bars - 1)
             allow_entries = (not is_catchup_bar) and (not degraded_at_bar)
+            blocked_reason = (
+                "DEGRADED_DATA_MISSING_FEED" if degraded_at_bar else "CATCHUP_ENTRIES_SUPPRESSED"
+            )
             bar_live_tickers = {} if is_catchup_bar else market_bundle["live_tickers"]
             bar_book_tickers = {} if is_catchup_bar else market_bundle["book_tickers"]
             already_settled = False
+            recorded_noop_in_tx = False
             cycle_res: dict[str, Any] | None = None
 
             try:
@@ -2126,7 +2190,7 @@ def _run_account_catchup_cycle(
                         )
                     )
                     if already_settled:
-                        if n_bars == 1:
+                        if n_bars == 1 or (k == n_bars - 1 and committed_bars == 0):
                             assert bar_digest is not None
                             _record_noop_cycle(
                                 db,
@@ -2145,6 +2209,7 @@ def _run_account_catchup_cycle(
                                 cb_locked=prev_cb_locked,
                                 errors=bar_errors,
                             )
+                            recorded_noop_in_tx = True
                     else:
                         if is_s2:
                             assert playbook is not None
@@ -2162,7 +2227,8 @@ def _run_account_catchup_cycle(
                                 book_tickers=bar_book_tickers,
                                 max_entry_bar_age_sec=max_entry_bar_age_sec,
                                 allow_entries=allow_entries,
-                                target_close_ms=ts_k,
+                                entries_blocked_reason=blocked_reason,
+                                target_close_ms=None,
                             )
                         else:
                             assert profile is not None
@@ -2179,7 +2245,8 @@ def _run_account_catchup_cycle(
                                 book_tickers=bar_book_tickers,
                                 max_entry_bar_age_sec=max_entry_bar_age_sec,
                                 allow_entries=allow_entries,
-                                target_close_ms=ts_k,
+                                entries_blocked_reason=blocked_reason,
+                                target_close_ms=None,
                             )
 
                         diags = cycle_res["diagnostics"]
@@ -2195,17 +2262,7 @@ def _run_account_catchup_cycle(
                             mtm_eq = float(cycle_res["mtm_equity_usdt"])
                             fl_skips = cycle_res["filter_skips"]
                         else:
-                            marks = {
-                                sym: float(d.get("close") or d.get("live_price") or 0.0)
-                                for sym, d in diags.items()
-                                if float(d.get("close") or d.get("live_price") or 0.0) > 0.0
-                            }
-                            mtm_eq = compute_mtm_equity(
-                                float(state["equity_usdt"]),
-                                state.get("open_positions", {}),
-                                marks,
-                                profile.fee_rt if profile is not None else FEE_RT,
-                            )
+                            mtm_eq = float(cycle_res["mtm_equity_usdt"])
                             liq_count = 0
                             fl_skips = {}
                             if playbook is not None:
@@ -2253,11 +2310,12 @@ def _run_account_catchup_cycle(
                             },
                             account_key=account_key,
                         )
-                        db.record_quote_telemetry(
-                            cycle_res["telemetry_rows"],
-                            cycle_id=cycle_id,
-                            account_key=account_key,
-                        )
+                        if not is_catchup_bar:
+                            db.record_quote_telemetry(
+                                cycle_res["telemetry_rows"],
+                                cycle_id=cycle_id,
+                                account_key=account_key,
+                            )
                         if write_equity_snapshot:
                             db.record_equity_snapshot(
                                 account_key=account_key,
@@ -2306,8 +2364,7 @@ def _run_account_catchup_cycle(
                         )
             except Exception as exc:
                 cb.restore_config(cb_snap)
-                state.clear()
-                state.update(state_backup)
+                _restore_paper_state(state, state_backup)
                 err_list = [*bar_errors, _sanitize_error_str(f"{account_key}: {exc}")]
                 _record_tier2_failure(
                     db,
@@ -2337,14 +2394,16 @@ def _run_account_catchup_cycle(
                 }
 
             if already_settled:
-                if n_bars == 1:
+                last_noop_info = (bar_iso, last_cb_locked, last_cb_reason)
+                if recorded_noop_in_tx:
                     single_bar_noop = _build_noop_summary(bar_iso, last_cb_locked, last_cb_reason)
                     break
                 continue
 
             assert cycle_res is not None
             committed_bars += 1
-            last_committed_state = copy.deepcopy(state)
+            committed_closed_trades.extend(cycle_res["closed_now"])
+            last_committed_state = _snapshot_paper_state(state)
             all_new_entries.extend(cycle_res["new_entries"])
             all_closed_now.extend(cycle_res["closed_now"])
             if soak_st not in ("ERROR", "DEGRADED_DATA", "GAP_EXCEEDS_WARMUP"):
@@ -2427,9 +2486,11 @@ def _run_account_catchup_cycle(
                 }
     finally:
         if committed_bars >= 1 and last_committed_state is not None and last_committed_summary is not None:
+            snapshot_payload = dict(last_committed_state)
+            snapshot_payload["closed_trades"] = committed_closed_trades
             _write_account_derived_snapshots(
                 account_key=account_key,
-                state=last_committed_state,
+                state=snapshot_payload,
                 summary=last_committed_summary,
                 write_legacy_state_json=write_legacy_state_json,
                 write_multi_playbook_files=write_multi_playbook_files,
@@ -2438,6 +2499,9 @@ def _run_account_catchup_cycle(
 
     if single_bar_noop is not None:
         return single_bar_noop
+
+    if last_committed_summary is None and last_noop_info is not None:
+        return _build_noop_summary(*last_noop_info)
 
     assert last_committed_summary is not None
     if flush_outbox:
@@ -2773,10 +2837,16 @@ def run_all_playbooks_cycle(
                         "exit_code": 1,
                         "errors": pb_err,
                     }
+                    err_max_ts = db.load_max_audit_or_snapshot_ts(pb.account_key)
+                    err_slot_iso = (
+                        max(now_utc, err_max_ts + timedelta(microseconds=1))
+                        if err_max_ts is not None
+                        else now_utc
+                    ).isoformat()
                     _record_tier2_failure(
                         db,
                         account_key=pb.account_key,
-                        scanned_at_utc=now_iso,
+                        scanned_at_utc=err_slot_iso,
                         bar_close_ms=None,
                         strategy_version=pb_strategy_version,
                         git_sha=git_sha,

@@ -119,7 +119,7 @@ All production and parity entry points MUST share the same bar-iteration/validat
 - **Ambiguous OHLC Diagnostics (`diagnostics_json`, Zero New SQLite Columns):**
   - Compute non-invasive characterization flags during each bar's Phase 1 open-position management and attach to `paper_bar_audits.diagnostics_json[sym]` (plus aggregate counter into `paper.bar.catchup_replayed.v1.ambiguous_count`):
     - `ambiguous_same_bar_add_stop: bool` — `True` when a pending unfilled pyramid leg trigger AND `trail_stop` were both touched on the same closed candle `b`.
-    - `gap_through_stop: bool` & `open_vs_stop_delta_bps: float | None` — `True` when exit triggered and `b.open` opened strictly past `trail_stop` (`b.open < trail_stop` Long; `b.open > trail_stop` Short), recording `((trail_stop - b.open) / trail_stop) * 10000` (Long) / `((b.open - trail_stop) / trail_stop) * 10000` (Short).
+    - `gap_through_stop: bool` & `open_vs_stop_delta_bps: float | None` — `True` when `TRAIL_STOP` exit triggers and `b.open` opened strictly past `trail_stop` (`b.open < trail_stop` Long; `b.open > trail_stop` Short), recording signed `round(((b.open - trail_stop) / trail_stop) * 10000, 2)` (negative on Long gap-down, positive on Short gap-up).
     - *(No `db.py` schema migration required for these flags.)*
 
 ---
@@ -266,6 +266,6 @@ All four design decisions are **Approved** and locked into `docs/specs/pr-2b-pap
 
 ## 10. Verification Closeout (Slice 2B-5)
 
-- **Python Test Suite (`python -m unittest discover -s tests -p "test_*.py" -v`):** `Ran 230 tests ... OK (skipped=3)` (the 3 skipped tests are cached-365d-dataset optional tests when `data/historical/*.json` is absent).
-- **Guardrails (`tests/test_advisor_guardrails.py`):** Updated `FROZEN_CODE_HASH` to `4be2e9844f47f9aeca35155577c4853cfa9d233c6781bb0a639cf3d4b9f6bf7c`; `V35_CORE_FROZEN_HASH` passed bit-for-bit untouched.
+- **Python Test Suite (`python -m unittest discover -s tests -p "test_*.py" -v`):** `Ran 235 tests ... OK (skipped=3)` (the 3 skipped tests are cached-365d-dataset optional tests when `data/historical/*.json` is absent).
+- **Guardrails (`tests/test_advisor_guardrails.py`):** Updated `FROZEN_CODE_HASH` to `c4174c7677870022604d3ea92a4a331c56e4c98a7122cb8eaf257c59004a70ae`; `V35_CORE_FROZEN_HASH` passed bit-for-bit untouched.
 - **Boundary Integrity:** Zero edits to `advisor/**`, `web/**`, `config/**`, `engine/backtest/basket_4h.py`, `engine/strategy/profiles.py`, `h1_risk.py`, `macro_guard.py`, `playbooks.py`, `deploy/**`, or `docs/roadmap/MASTER_ROADMAP.md`.
