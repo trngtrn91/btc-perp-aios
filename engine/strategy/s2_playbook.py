@@ -616,7 +616,8 @@ def process_s2_bar_cycle(
         if fr is None:
             continue
         b = fr["bar"]
-        state.setdefault("last_bar_ms_by_symbol", {})[sym] = b.close_time_ms
+        prev_wm = int(state.setdefault("last_bar_ms_by_symbol", {}).get(sym, 0) or 0)
+        state["last_bar_ms_by_symbol"][sym] = max(prev_wm, int(b.close_time_ms))
         macro_bias_d = "BULL" if fr["ema50_d"] > fr["ema150_d"] else "BEAR"
         va_pos_d = "ABOVE_VAH" if b.close > fr["vah_d"] else ("BELOW_VAL" if b.close < fr["val_d"] else "INSIDE_VA")
         dist_hi_pct = ((fr["hi_d"] - b.close) / b.close) * 100.0 if b.close > 0 else 0.0
