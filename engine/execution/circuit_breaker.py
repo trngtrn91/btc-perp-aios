@@ -23,6 +23,17 @@ class CircuitBreaker:
         self.max_consecutive_losses = max_consecutive_losses
         self.account_key = account_key
 
+    def snapshot_config(self) -> tuple[float, int, str]:
+        """Capture mutable configuration before a Tier-1 transaction so rollback can restore it."""
+        return (self.daily_dd_limit_pct, self.max_consecutive_losses, self.account_key)
+
+    def restore_config(self, snapshot: tuple[float, int, str]) -> None:
+        """Restore configuration after an enclosing Tier-1 transaction rolls back."""
+        dd_limit, max_losses, account_key = snapshot
+        self.daily_dd_limit_pct = dd_limit
+        self.max_consecutive_losses = max_losses
+        self.account_key = account_key
+
     @staticmethod
     def utc_date(timestamp_ms: int) -> str:
         return datetime.fromtimestamp(timestamp_ms / 1000, tz=timezone.utc).strftime("%Y-%m-%d")

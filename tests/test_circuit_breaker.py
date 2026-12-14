@@ -35,6 +35,35 @@ class TestCircuitBreaker(unittest.TestCase):
             self.assertFalse(locked_day2)
             db2.close()
 
+    def test_circuit_breaker_rolls_back_with_transaction_and_restores_config(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = StateDB(Path(tmp) / "state.sqlite")
+            try:
+                day_ms = 1_764_201_600_000
+                cb = CircuitBreaker(
+                    db,
+                    daily_dd_limit_pct=7.5,
+                    max_consecutive_losses=3,
+                    account_key="v3.5-cta-core-h1",
+                )
+                snap = cb.snapshot_config()
+                try:
+                    with db.transaction():
+                        cb.daily_dd_limit_pct = 3.75
+                        cb.record_trade_result(day_ms, 10000.0, -450.0)
+                        raise RuntimeError("abort transaction")
+                except RuntimeError:
+                    cb.restore_config(snap)
+
+                self.assertEqual(cb.daily_dd_limit_pct, 7.5)
+                locked, _ = cb.is_locked(day_ms + 1000, 10000.0)
+                self.assertFalse(locked)
+                dr = db.get_or_init_daily_state("2025-11-27", 10000.0, account_key="v3.5-cta-core-h1")
+                self.assertEqual(dr["realized_pnl"], 0.0)
+                self.assertEqual(dr["consecutive_losses"], 0)
+            finally:
+                db.close()
+
 
 if __name__ == "__main__":
     unittest.main()

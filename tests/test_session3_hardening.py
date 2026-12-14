@@ -742,6 +742,57 @@ class TestSession3Hardening(unittest.TestCase):
                 )
                 self.assertEqual(len(fresh_res["new_entries"]), 1)
                 self.assertEqual(fresh_res["new_entries"][0]["symbol"], "BTCUSDT")
+
+                # 3) Duplicate invocation on the SAME bar after BTCUSDT stopped out/exited or already seen
+                #    MUST skip Phase 2A entry evaluation even within max_entry_bar_age_sec!
+                del fresh_state["open_positions"]["BTCUSDT"]
+                fresh_state["week_counts"] = {}
+                dup_res = paper_loop.process_paper_bar_cycle(
+                    state=fresh_state,
+                    cb=cb,
+                    reporter=rep,
+                    profile=profile,
+                    symbol_datasets=datasets,
+                    macro=macro,
+                    version_identity=ver,
+                    now_utc=datetime.fromtimestamp(bar_close_sec + 360.0, tz=timezone.utc),
+                    max_entry_bar_age_sec=900.0,
+                )
+                self.assertEqual(dup_res["new_entries"], [])
+                self.assertEqual(fresh_state["open_positions"], {})
+                self.assertEqual(fresh_state["week_counts"], {})
+
+                # 4) Phase 2B (WICK) duplicate invocation on the SAME bar MUST also skip entry evaluation
+                wick_state = paper_loop._default_paper_state(profile.strategy_version, active_risk_pct=profile.risk_pct)
+                wick_state["last_bar_ms_by_symbol"] = {"BTCUSDT": btc_perp[-1].close_time_ms}
+                wick_perp, wick_spot, wick_fr = _make_flat_series(total_bars=180, base_price=90000.0)
+                w_last = wick_perp[-1]
+                # Construct qualifying bullish WICK candle (lower wick >= 0.50, close in upper 35%, range >= 0.9*ATR)
+                wick_perp[-1] = Candle(
+                    open_time_ms=w_last.open_time_ms,
+                    close_time_ms=btc_perp[-1].close_time_ms,
+                    open=90800.0,
+                    high=91000.0,
+                    low=86000.0,
+                    close=90900.0,
+                    volume=3000.0,
+                    taker_buy_volume=2400.0,
+                )
+                wick_datasets = dict(datasets)
+                wick_datasets["BTCUSDT"] = {"perp": wick_perp, "spot": wick_spot, "funding": wick_fr}
+                wick_dup_res = paper_loop.process_paper_bar_cycle(
+                    state=wick_state,
+                    cb=cb,
+                    reporter=rep,
+                    profile=profile,
+                    symbol_datasets=wick_datasets,
+                    macro=macro,
+                    version_identity=ver,
+                    now_utc=datetime.fromtimestamp(bar_close_sec + 360.0, tz=timezone.utc),
+                    max_entry_bar_age_sec=900.0,
+                )
+                self.assertEqual(wick_dup_res["new_entries"], [])
+                self.assertEqual(wick_state["open_positions"], {})
             finally:
                 db.close()
 
