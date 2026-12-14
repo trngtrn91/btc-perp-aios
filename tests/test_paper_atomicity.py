@@ -812,6 +812,38 @@ class TestCycleIdempotencyAndBarConflict(unittest.TestCase):
                 st = db.load_paper_state(account_key)
                 assert st is not None
                 self.assertEqual(st["equity_usdt"], 10000.0)
+
+                # COMPLETED row with closed_bar_digest IS NULL MUST fail closed with CycleIdempotencyConflictError
+                null_digest_bar = bar_ms + 14_400_000
+                db.record_paper_cycle(
+                    {
+                        "account_key": account_key,
+                        "scanned_at_utc": "2025-11-27T08:02:00+00:00",
+                        "bar_close_ms": null_digest_bar,
+                        "status": "COMPLETED",
+                        "closed_bar_digest": None,
+                        "strategy_version": account_key,
+                        "git_sha": "abc",
+                        "working_tree_status": "clean",
+                        "allow_dirty": False,
+                        "config_hash": "cfg",
+                        "code_hash": "code",
+                        "equity_usdt": 10000.0,
+                        "macro_regime": "ALLOW",
+                        "cb_locked": False,
+                        "open_positions_count": 0,
+                        "new_entries_count": 0,
+                        "closed_count": 0,
+                        "errors": [],
+                    },
+                    account_key=account_key,
+                )
+                with self.assertRaises(CycleIdempotencyConflictError):
+                    db.verify_or_skip_settled_bar(
+                        account_key=account_key,
+                        bar_close_ms=null_digest_bar,
+                        closed_bar_digest=digest1,
+                    )
             finally:
                 db.close()
 
@@ -1153,7 +1185,10 @@ class TestAtomicCycleWiringAndTier2(unittest.TestCase):
                     outbox_rows = db_check.conn.execute(
                         "SELECT idempotency_key FROM sheets_outbox ORDER BY id ASC"
                     ).fetchall()
-                    self.assertEqual(len(outbox_rows), 2)
+                    keys = [str(r["idempotency_key"]) for r in outbox_rows]
+                    self.assertEqual(len(keys), 2)
+                    self.assertTrue(any(k.startswith("trade:v3.5-cta-core-h1:") for k in keys))
+                    self.assertTrue(any(k.startswith("trade:cta-s2-500:") for k in keys))
                 finally:
                     db_check.close()
 
@@ -1425,6 +1460,25 @@ class TestAtomicCycleWiringAndTier2(unittest.TestCase):
                 self.assertTrue(res3.get("idempotent_noop"))
                 self.assertEqual(res3["closed_now"], [])
 
+                # Run 4: post-NOOP flush_pending failure must NOT record bogus tier1_cycle ERROR
+                with patch.object(paper_loop.SheetsReporter, "flush_pending", side_effect=OSError("sheets flush down")):
+                    with self.assertRaises(OSError):
+                        paper_loop.run_paper_cycle(
+                            allow_dirty=True,
+                            repo_root=repo_root,
+                            profile_name="v3.5-cta-core-h1",
+                            max_entry_bar_age_sec=None,
+                        )
+                db_noop_err = StateDB(db_path)
+                try:
+                    err_cnt = db_noop_err.conn.execute(
+                        "SELECT COUNT(*) FROM paper_cycles WHERE account_key = ? AND status = 'ERROR'",
+                        ("v3.5-cta-core-h1",),
+                    ).fetchone()[0]
+                    self.assertEqual(int(err_cnt), 0)
+                finally:
+                    db_noop_err.close()
+
     def test_tier2_failure_selects_fatal_error_redacts_secrets_and_preserves_cb_lock(self) -> None:
         datasets, bar_ms = self._build_stopout_datasets()
         with tempfile.TemporaryDirectory() as tmp:
@@ -1475,6 +1529,19 @@ class TestAtomicCycleWiringAndTier2(unittest.TestCase):
                 self.assertEqual(audit["soak_status"], "ERROR")
                 self.assertEqual(audit["cb_locked"], 1)
                 self.assertEqual(audit["cb_reason"], "DAILY_DD_LIMIT")
+                cyc_err_row = db.conn.execute(
+                    "SELECT errors_json FROM paper_cycles WHERE account_key = ? AND status = 'ERROR' ORDER BY id DESC LIMIT 1",
+                    (account_key,),
+                ).fetchone()
+                aud_err_row = db.conn.execute(
+                    "SELECT errors_json FROM paper_bar_audits WHERE account_key = ? AND soak_status = 'ERROR' ORDER BY scanned_at_utc DESC LIMIT 1",
+                    (account_key,),
+                ).fetchone()
+                assert cyc_err_row is not None and aud_err_row is not None
+                for raw_json in (str(cyc_err_row["errors_json"]), str(aud_err_row["errors_json"])):
+                    self.assertIn("[REDACTED]", raw_json)
+                    self.assertNotIn("supersecret99", raw_json)
+                    self.assertNotIn("abcd1234efgh5678", raw_json)
 
                 # Verify stderr fallback also redacts sensitive tokens when DB write raises
                 stderr_buf = io.StringIO()

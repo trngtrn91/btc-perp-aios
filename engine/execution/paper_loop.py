@@ -1199,21 +1199,6 @@ def _synchronized_settled_bar_ms(
     return first
 
 
-def _safe_cb_status(
-    cb: CircuitBreaker | None,
-    ts_ms: int,
-    equity_usdt: float,
-    *,
-    fallback: tuple[bool, str | None] = (False, None),
-) -> tuple[bool, str | None]:
-    if cb is None:
-        return fallback
-    try:
-        return cb.is_locked(int(ts_ms), float(equity_usdt))
-    except Exception:
-        return fallback
-
-
 def _record_noop_cycle(
     db: StateDB,
     *,
@@ -1753,60 +1738,10 @@ def run_paper_cycle(
                             prev_soak_status=prev_soak_status,
                             event_bar_ms=event_bar_ms,
                         )
-
-                if already_settled:
-                    noop_risk = float(state.get("active_risk_pct", profile.risk_pct))
-                    if profile.dynamic_risk_mode == "h1":
-                        noop_heat, _, noop_daily_cb = compute_h1_derived_limits(
-                            noop_risk, profile.h1_config or DEFAULT_H1_CONFIG
-                        )
-                    else:
-                        noop_heat = profile.max_same_dir_heat_pct
-                        noop_daily_cb = profile.daily_dd_limit_pct
-                    outbox = reporter.get_outbox_stats()
-                    flush = reporter.flush_pending(dry_run=not outbox["configured"])
-                    return {
-                        "strategy_version": profile.strategy_version,
-                        "profile": profile.name,
-                        "state_authority": "sqlite",
-                        "git_sha": git_sha,
-                        "code_hash": code_hash,
-                        "config_hash": config_hash,
-                        "working_tree_status": str(tree_info["status"]),
-                        "allow_dirty": allow_dirty,
-                        "mode": "PAPER",
-                        "idempotent_noop": True,
-                        "scanned_at_utc": now_iso,
-                        "equity_usdt": state["equity_usdt"],
-                        "peak_mtm_equity": float(state.get("peak_mtm_equity", state["equity_usdt"])),
-                        "mtm_dd_pct": float(state.get("mtm_dd_pct", 0.0)),
-                        "h1_tier": prev_h1_tier,
-                        "active_risk_pct": noop_risk,
-                        "max_same_dir_heat_pct": noop_heat,
-                        "daily_dd_limit_pct": noop_daily_cb,
-                        "macro_regime": macro["regime"],
-                        "circuit_breaker_locked": prev_cb_locked,
-                        "circuit_breaker_reason": prev_cb_reason,
-                        "open_positions_count": len(state["open_positions"]),
-                        "open_positions": list(state["open_positions"].keys()),
-                        "new_entries": [],
-                        "closed_now": [],
-                        "diagnostics": {},
-                        "quote_drift_telemetry": {"samples": 0, "mean_shortfall_bps": None, "records": []},
-                        "sheets_outbox": outbox,
-                        "sheets_flush": flush,
-                        "errors": errors,
-                    }
             except Exception as exc:
                 cb.restore_config(cb_snap)
                 state.clear()
                 state.update(state_backup)
-                fail_cb_locked, fail_cb_reason = _safe_cb_status(
-                    cb,
-                    int(event_bar_ms or now_ms),
-                    float(state.get("equity_usdt", 0.0)),
-                    fallback=(last_cb_locked, last_cb_reason),
-                )
                 _record_tier2_failure(
                     db,
                     account_key=account_key,
@@ -1820,12 +1755,56 @@ def run_paper_cycle(
                     code_hash=code_hash,
                     state=state,
                     macro_regime=macro["regime"],
-                    errors=[*errors, f"{account_key}: {exc}"],
+                    errors=[*errors, _sanitize_error_str(f"{account_key}: {exc}")],
                     exc=exc,
-                    cb_locked=fail_cb_locked,
-                    cb_reason=fail_cb_reason,
+                    cb_locked=last_cb_locked,
+                    cb_reason=last_cb_reason,
                 )
                 raise
+
+            if already_settled:
+                noop_risk = float(state.get("active_risk_pct", profile.risk_pct))
+                if profile.dynamic_risk_mode == "h1":
+                    noop_heat, _, noop_daily_cb = compute_h1_derived_limits(
+                        noop_risk, profile.h1_config or DEFAULT_H1_CONFIG
+                    )
+                else:
+                    noop_heat = profile.max_same_dir_heat_pct
+                    noop_daily_cb = profile.daily_dd_limit_pct
+                outbox = reporter.get_outbox_stats()
+                flush = reporter.flush_pending(dry_run=not outbox["configured"])
+                return {
+                    "strategy_version": profile.strategy_version,
+                    "profile": profile.name,
+                    "state_authority": "sqlite",
+                    "git_sha": git_sha,
+                    "code_hash": code_hash,
+                    "config_hash": config_hash,
+                    "working_tree_status": str(tree_info["status"]),
+                    "allow_dirty": allow_dirty,
+                    "mode": "PAPER",
+                    "idempotent_noop": True,
+                    "scanned_at_utc": now_iso,
+                    "equity_usdt": state["equity_usdt"],
+                    "peak_mtm_equity": float(state.get("peak_mtm_equity", state["equity_usdt"])),
+                    "mtm_dd_pct": float(state.get("mtm_dd_pct", 0.0)),
+                    "h1_tier": prev_h1_tier,
+                    "active_risk_pct": noop_risk,
+                    "max_same_dir_heat_pct": noop_heat,
+                    "daily_dd_limit_pct": noop_daily_cb,
+                    "macro_regime": macro["regime"],
+                    "circuit_breaker_locked": prev_cb_locked,
+                    "circuit_breaker_reason": prev_cb_reason,
+                    "open_positions_count": len(state["open_positions"]),
+                    "open_positions": list(state["open_positions"].keys()),
+                    "new_entries": [],
+                    "closed_now": [],
+                    "diagnostics": {},
+                    "quote_drift_telemetry": {"samples": 0, "mean_shortfall_bps": None, "records": []},
+                    "sheets_outbox": outbox,
+                    "sheets_flush": flush,
+                    "errors": errors,
+                }
 
             if profile.name == ACTIVE_PAPER_PROFILE or account_key == "default":
                 _save_paper_state(state)
@@ -2504,13 +2483,7 @@ def run_all_playbooks_cycle(
                         pb_cb.restore_config(pb_cb_snap)
                     if pb_state_backup is None:
                         pb_state_backup = {"equity_usdt": pb.initial_equity, "open_positions": {}}
-                    fail_cb_locked, fail_cb_reason = _safe_cb_status(
-                        pb_cb,
-                        int(pb_bar_close_ms or now_ms),
-                        float(pb_state_backup.get("equity_usdt", pb.initial_equity)),
-                        fallback=(pb_last_cb_locked, pb_last_cb_reason),
-                    )
-                    pb_err = [*pb_errors, f"{pb.account_key}: {exc}"]
+                    pb_err = [*pb_errors, _sanitize_error_str(f"{pb.account_key}: {exc}")]
                     failed_playbooks.append(pb.account_key)
                     playbook_summaries[pb.account_key] = {
                         "account_key": pb.account_key,
@@ -2532,8 +2505,8 @@ def run_all_playbooks_cycle(
                         macro_regime=macro["regime"],
                         errors=pb_err,
                         exc=exc,
-                        cb_locked=fail_cb_locked,
-                        cb_reason=fail_cb_reason,
+                        cb_locked=pb_last_cb_locked,
+                        cb_reason=pb_last_cb_reason,
                     )
 
             outbox_stats = reporter.get_outbox_stats()
@@ -2595,7 +2568,7 @@ def main() -> None:
         print(f"ERROR: {exc}", file=sys.stderr)
         raise SystemExit(3) from exc
     except Exception as exc:
-        print(f"ERROR: {type(exc).__name__}: {exc}", file=sys.stderr)
+        print(f"ERROR: {_sanitize_error_str(f'{type(exc).__name__}: {exc}')}", file=sys.stderr)
         raise SystemExit(1) from exc
 
     print(json.dumps(summary, indent=2))

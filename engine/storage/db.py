@@ -959,7 +959,7 @@ class StateDB:
         if existing is None:
             return False
         prior_digest = existing.get("closed_bar_digest")
-        if prior_digest is not None and str(prior_digest) != str(closed_bar_digest):
+        if prior_digest is None or str(prior_digest) != str(closed_bar_digest):
             raise CycleIdempotencyConflictError(
                 f"Cycle conflict on ({account_key}, {bar_close_ms}): prior digest {prior_digest} != {closed_bar_digest}"
             )
@@ -1383,6 +1383,7 @@ class StateDB:
             )
         audit_bar_ms = int(bar_close_ms or 0)
         occurred_dt = datetime.fromisoformat(str(scanned_at_utc).replace("Z", "+00:00"))
+        sanitized_errors = [_sanitize_error_str(e) for e in errors]
         raw_err = error_message if error_message is not None else (errors[-1] if errors else "cycle failed")
         err_msg = _sanitize_error_str(raw_err) or "cycle failed"
         with self.transaction():
@@ -1405,7 +1406,7 @@ class StateDB:
                     "open_positions_count": open_positions_count,
                     "new_entries_count": 0,
                     "closed_count": 0,
-                    "errors": errors,
+                    "errors": sanitized_errors,
                 },
                 account_key=account_key,
             )
@@ -1421,7 +1422,7 @@ class StateDB:
                 liquidations_count=liquidations_count,
                 diagnostics=diagnostics,
                 filter_skips=filter_skips,
-                errors=errors,
+                errors=sanitized_errors,
             )
             self.append_paper_event(
                 PaperEvent(
