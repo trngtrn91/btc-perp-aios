@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 import sqlite3
 import tempfile
 import unittest
@@ -7,7 +8,11 @@ from pathlib import Path
 
 from engine.execution.circuit_breaker import CircuitBreaker
 from engine.reporting.sheets_reporter import SheetsReporter
-from engine.storage.db import StateDB
+from engine.storage.db import (
+    PaperEvent,
+    PaperEventIdempotencyConflictError,
+    StateDB,
+)
 
 
 def _sample_pos(symbol: str = "BTCUSDT") -> dict[str, object]:
@@ -348,6 +353,294 @@ class TestStateDBTransactionsAndHygiene(unittest.TestCase):
                 rep.enqueue_trade(t1, account_key="v3.5-cta-core-h1")
                 rep.enqueue_trade(t1, account_key="v3.2-cta-core")
                 self.assertEqual(rep.get_outbox_stats()["pending"], 2)
+            finally:
+                db.close()
+
+
+class TestMinimalPaperEventsLedger(unittest.TestCase):
+    def _cycle_event(
+        self,
+        *,
+        bar_close_ms: int = 1_764_216_000_000,
+        correlation_id: str | None = "corr-run-1",
+        occurred_at_utc: datetime | None = None,
+        equity_usdt: float = 10000.0,
+        event_type: str = "paper.cycle.completed.v1",
+        aggregate_id: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> PaperEvent:
+        occ = occurred_at_utc or datetime(2025, 11, 27, 4, 0, tzinfo=timezone.utc)
+        agg = aggregate_id or f"v3.5-cta-core-h1:{bar_close_ms}"
+        idem = idempotency_key or f"cycle:v3.5-cta-core-h1:{bar_close_ms}"
+        payload = {
+            "account_key": "v3.5-cta-core-h1",
+            "strategy_version": "v3.5-cta-core-h1",
+            "bar_close_ms": bar_close_ms,
+            "closed_bar_digest": "a" * 64,
+            "equity_usdt": equity_usdt,
+            "open_positions_count": 0,
+            "new_entries_count": 0,
+            "closed_count": 0,
+            "macro_regime": "ALLOW",
+            "cb_locked": False,
+        }
+        return PaperEvent(
+            event_type=event_type,
+            aggregate_type="paper_cycle",
+            aggregate_id=agg,
+            occurred_at_utc=occ,
+            source="engine.paper_loop",
+            actor="system",
+            correlation_id=correlation_id,
+            idempotency_key=idem,
+            payload=payload,
+        )
+
+    def test_append_only_triggers_block_update_and_delete(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = StateDB(Path(tmp) / "state.sqlite")
+            try:
+                stored = db.append_paper_event(self._cycle_event())
+                self.assertEqual(stored["sequence"], 1)
+                with self.assertRaises(sqlite3.DatabaseError):
+                    db.conn.execute(
+                        "UPDATE paper_events SET actor = 'tamper' WHERE event_id = ?",
+                        (stored["event_id"],),
+                    )
+                with self.assertRaises(sqlite3.DatabaseError):
+                    db.conn.execute(
+                        "DELETE FROM paper_events WHERE event_id = ?",
+                        (stored["event_id"],),
+                    )
+            finally:
+                db.close()
+
+    def test_validates_all_seven_event_types_and_rejects_secrets_or_unexpected_fields(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = StateDB(Path(tmp) / "state.sqlite")
+            try:
+                now = datetime(2025, 11, 27, 4, 0, tzinfo=timezone.utc)
+                valid_events = [
+                    self._cycle_event(),
+                    PaperEvent(
+                        event_type="paper.cycle.failed.v1",
+                        aggregate_type="paper_cycle",
+                        aggregate_id="v3.5-cta-core-h1:1764216000000",
+                        occurred_at_utc=now,
+                        source="engine.paper_loop",
+                        actor="system",
+                        idempotency_key="fail:1",
+                        payload={
+                            "account_key": "v3.5-cta-core-h1",
+                            "bar_close_ms": 1_764_216_000_000,
+                            "error_stage": "tier1_commit",
+                            "error_class": "RuntimeError",
+                            "error_message": "db write failure",
+                            "rollback_confirmed": True,
+                        },
+                    ),
+                    PaperEvent(
+                        event_type="paper.bar.catchup_replayed.v1",
+                        aggregate_type="paper_account",
+                        aggregate_id="v3.5-cta-core-h1",
+                        occurred_at_utc=now,
+                        source="engine.paper_loop",
+                        actor="system",
+                        idempotency_key="catchup:1",
+                        payload={
+                            "account_key": "v3.5-cta-core-h1",
+                            "from_ms": 1_764_201_600_000,
+                            "to_ms": 1_764_216_000_000,
+                            "bars_replayed": 1,
+                            "closes_count": 0,
+                            "ambiguous_count": 0,
+                        },
+                    ),
+                    PaperEvent(
+                        event_type="paper.position.opened.v1",
+                        aggregate_type="paper_position",
+                        aggregate_id="v3.5-cta-core-h1:BTCUSDT:1764216000000",
+                        occurred_at_utc=now,
+                        source="engine.paper_loop",
+                        actor="system",
+                        idempotency_key="open:1",
+                        payload={
+                            "account_key": "v3.5-cta-core-h1",
+                            "pos_key": "BTCUSDT",
+                            "symbol": "BTCUSDT",
+                            "sleeve": "CTA",
+                            "direction": "LONG",
+                            "entry": 90000.0,
+                            "qty": 0.05,
+                            "trail_stop": 85000.0,
+                            "risk_usdt": 500.0,
+                            "opened_at_ms": 1_764_216_000_000,
+                        },
+                    ),
+                    PaperEvent(
+                        event_type="paper.position.pyramid_filled.v1",
+                        aggregate_type="paper_position",
+                        aggregate_id="v3.5-cta-core-h1:BTCUSDT:1764216000000",
+                        occurred_at_utc=now,
+                        source="engine.paper_loop",
+                        actor="system",
+                        idempotency_key="leg:1:2",
+                        payload={
+                            "account_key": "v3.5-cta-core-h1",
+                            "pos_key": "BTCUSDT",
+                            "symbol": "BTCUSDT",
+                            "leg_num": 2,
+                            "fill_px": 94000.0,
+                            "new_qty": 0.08,
+                            "legs_filled": 2,
+                        },
+                    ),
+                    PaperEvent(
+                        event_type="paper.position.closed.v1",
+                        aggregate_type="paper_position",
+                        aggregate_id="v3.5-cta-core-h1:BTCUSDT:1764216000000",
+                        occurred_at_utc=now,
+                        source="engine.paper_loop",
+                        actor="system",
+                        idempotency_key="close:1",
+                        payload={
+                            "account_key": "v3.5-cta-core-h1",
+                            "trade_id": "paper_0001",
+                            "symbol": "BTCUSDT",
+                            "direction": "LONG",
+                            "exit_reason": "TRAIL_STOP",
+                            "net_pnl": 420.0,
+                            "net_r": 0.84,
+                            "equity_after": 10420.0,
+                            "closed_at_ms": 1_764_230_400_000,
+                        },
+                    ),
+                    PaperEvent(
+                        event_type="paper.risk.guard_triggered.v1",
+                        aggregate_type="risk_state",
+                        aggregate_id="v3.5-cta-core-h1:2025-11-27",
+                        occurred_at_utc=now,
+                        source="engine.paper_loop",
+                        actor="system",
+                        idempotency_key="guard:1",
+                        payload={
+                            "account_key": "v3.5-cta-core-h1",
+                            "guard_type": "H1_TIER_CHANGED",
+                            "reason": "MTM_DD_15.20%>=15.0%",
+                            "active_risk_pct": 2.5,
+                        },
+                    ),
+                ]
+                saved = db.append_paper_events(valid_events)
+                self.assertEqual(len(saved), 7)
+
+                # Reject unknown event type
+                with self.assertRaises(ValueError):
+                    db.append_paper_event(self._cycle_event(event_type="paper.entry.blocked.v1", idempotency_key="bad:1"))
+
+                # Reject unexpected field
+                bad_extra = self._cycle_event(idempotency_key="bad:2")
+                bad_extra.payload["raw_candle_blob"] = "bad"
+                with self.assertRaises(ValueError):
+                    db.append_paper_event(bad_extra)
+
+                # Reject secret value / multi-line injection inside valid field
+                bad_multiline = PaperEvent(
+                    event_type="paper.cycle.failed.v1",
+                    aggregate_type="paper_cycle",
+                    aggregate_id="v3.5-cta-core-h1:1",
+                    occurred_at_utc=now,
+                    source="engine.paper_loop",
+                    actor="system",
+                    idempotency_key="bad:3",
+                    payload={
+                        "account_key": "v3.5-cta-core-h1",
+                        "bar_close_ms": 1,
+                        "error_stage": "fetch",
+                        "error_class": "RuntimeError",
+                        "error_message": "line1\nline2",
+                        "rollback_confirmed": True,
+                    },
+                )
+                with self.assertRaises(ValueError):
+                    db.append_paper_event(bad_multiline)
+            finally:
+                db.close()
+
+    def test_idempotency_excludes_correlation_id_and_rolls_back_on_conflict(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = StateDB(Path(tmp) / "state.sqlite")
+            try:
+                ev1 = self._cycle_event(correlation_id="corr-uuid-1111")
+                stored = db.append_paper_event(ev1)
+
+                # Retry with DIFFERENT correlation_id and equivalent UTC offset -> must return existing cleanly
+                plus7 = timezone(timedelta(hours=7))
+                ev_retry = self._cycle_event(
+                    correlation_id="corr-uuid-2222",
+                    occurred_at_utc=datetime(2025, 11, 27, 11, 0, tzinfo=plus7),
+                )
+                retried = db.append_paper_event(ev_retry)
+                self.assertEqual(retried["event_id"], stored["event_id"])
+                self.assertEqual(retried["correlation_id"], "corr-uuid-1111")
+                self.assertEqual(len(db.list_paper_events(limit=20)), 1)
+
+                # Reuse same idempotency key with altered payload inside tx -> raises & rolls back enclosing mutation
+                initial = {
+                    "strategy_version": "v3.5-cta-core-h1",
+                    "mode": "PAPER",
+                    "initial_equity_usdt": 10000.0,
+                    "equity_usdt": 10000.0,
+                    "open_positions": {},
+                    "closed_count": 0,
+                    "closed_trades": [],
+                }
+                db.save_paper_state(initial, account_key="v3.5-cta-core-h1")
+
+                with self.assertRaises(PaperEventIdempotencyConflictError):
+                    with db.transaction():
+                        mutated = dict(initial)
+                        mutated["equity_usdt"] = 10999.0
+                        db.save_paper_state(mutated, account_key="v3.5-cta-core-h1")
+                        db.append_paper_event(self._cycle_event(equity_usdt=10999.0, correlation_id="corr-uuid-3333"))
+
+                reloaded = db.load_paper_state("v3.5-cta-core-h1")
+                assert reloaded is not None
+                self.assertEqual(reloaded["equity_usdt"], 10000.0)
+
+                # Query helpers
+                self.assertIsNotNone(db.get_paper_event(stored["event_id"]))
+                agg_rows = db.list_paper_aggregate_events("paper_cycle", "v3.5-cta-core-h1:1764216000000")
+                self.assertEqual(len(agg_rows), 1)
+            finally:
+                db.close()
+
+    def test_record_cycle_failure_audit_writes_failed_event_atomically(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = StateDB(Path(tmp) / "state.sqlite")
+            try:
+                db.record_cycle_failure_audit(
+                    account_key="v3.5-cta-core-h1",
+                    scanned_at_utc="2025-11-27T04:05:00+00:00",
+                    bar_close_ms=1_764_216_000_000,
+                    strategy_version="v3.5-cta-core-h1",
+                    git_sha="abc123",
+                    working_tree_status="clean",
+                    allow_dirty=False,
+                    config_hash="cfg",
+                    code_hash="code",
+                    equity_usdt=10000.0,
+                    macro_regime="ALLOW",
+                    cb_locked=False,
+                    cb_reason=None,
+                    open_positions_count=0,
+                    errors=["simulated crash"],
+                    error_stage="tier1_commit",
+                    error_class="RuntimeError",
+                )
+                failed_events = db.list_paper_events(event_type="paper.cycle.failed.v1")
+                self.assertEqual(len(failed_events), 1)
+                self.assertTrue(failed_events[0]["payload"]["rollback_confirmed"])
             finally:
                 db.close()
 

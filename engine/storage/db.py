@@ -1,14 +1,209 @@
 from __future__ import annotations
 
-import json
-import sqlite3
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import json
+import math
 from pathlib import Path
+import re
+import sqlite3
 from typing import Any
+import uuid
 
-STATEDB_SCHEMA_VERSION = 2
+STATEDB_SCHEMA_VERSION = 3
+
+VALID_PAPER_AGGREGATE_TYPES = frozenset(
+    {"paper_cycle", "paper_account", "paper_position", "risk_state"}
+)
+
+PAPER_EVENT_PAYLOAD_SCHEMAS: dict[str, dict[str, str]] = {
+    "paper.cycle.completed.v1": {
+        "account_key": "str",
+        "strategy_version": "str",
+        "bar_close_ms": "int",
+        "closed_bar_digest": "str",
+        "equity_usdt": "number",
+        "open_positions_count": "int",
+        "new_entries_count": "int",
+        "closed_count": "int",
+        "macro_regime": "str",
+        "cb_locked": "bool",
+    },
+    "paper.cycle.failed.v1": {
+        "account_key": "str",
+        "bar_close_ms": "int|None",
+        "error_stage": "str",
+        "error_class": "str",
+        "error_message": "str",
+        "rollback_confirmed": "bool",
+    },
+    "paper.bar.catchup_replayed.v1": {
+        "account_key": "str",
+        "from_ms": "int",
+        "to_ms": "int",
+        "bars_replayed": "int",
+        "closes_count": "int",
+        "ambiguous_count": "int",
+    },
+    "paper.position.opened.v1": {
+        "account_key": "str",
+        "pos_key": "str",
+        "symbol": "str",
+        "sleeve": "str",
+        "direction": "str",
+        "entry": "number",
+        "qty": "number",
+        "trail_stop": "number",
+        "risk_usdt": "number",
+        "opened_at_ms": "int",
+    },
+    "paper.position.pyramid_filled.v1": {
+        "account_key": "str",
+        "pos_key": "str",
+        "symbol": "str",
+        "leg_num": "int",
+        "fill_px": "number",
+        "new_qty": "number",
+        "legs_filled": "int",
+    },
+    "paper.position.closed.v1": {
+        "account_key": "str",
+        "trade_id": "str",
+        "symbol": "str",
+        "direction": "str",
+        "exit_reason": "str",
+        "net_pnl": "number",
+        "net_r": "number",
+        "equity_after": "number",
+        "closed_at_ms": "int",
+    },
+    "paper.risk.guard_triggered.v1": {
+        "account_key": "str",
+        "guard_type": "str",
+        "reason": "str",
+        "active_risk_pct": "number",
+    },
+}
+
+_PAPER_SECRET_KEY_TOKENS = frozenset(
+    {
+        "secret",
+        "token",
+        "password",
+        "passwd",
+        "apikey",
+        "api_key",
+        "private",
+        "session",
+        "cookie",
+        "credential",
+        "auth",
+    }
+)
+_PAPER_SENSITIVE_VALUE_PATTERNS = (
+    re.compile(r"(?i)\b(?:bearer|bot)\s+[a-z0-9._:-]{12,}"),
+    re.compile(r"\bsk-[a-zA-Z0-9_-]{12,}"),
+    re.compile(r"https?://\S*(?:token|secret|key|auth)="),
+)
+
+
+class PaperEventIdempotencyConflictError(ValueError):
+    """Raised when a paper_events idempotency key is reused with different identity or payload."""
+
+
+@dataclass(frozen=True)
+class PaperEvent:
+    """Immutable validated envelope for a minimal PAPER operational fact in state.sqlite."""
+
+    event_type: str
+    aggregate_type: str
+    aggregate_id: str
+    occurred_at_utc: datetime
+    source: str
+    actor: str
+    payload: dict[str, Any]
+    schema_version: int = 1
+    event_id: str = field(default_factory=lambda: str(uuid.uuid4()))
+    correlation_id: str | None = None
+    causation_id: str | None = None
+    idempotency_key: str | None = None
+
+
+def _normalize_utc(dt: datetime) -> str:
+    if not isinstance(dt, datetime) or dt.tzinfo is None or dt.utcoffset() is None:
+        raise ValueError("occurred_at_utc must be a timezone-aware datetime")
+    return dt.astimezone(timezone.utc).isoformat()
+
+
+def _parse_iso_utc(raw: str) -> str:
+    dt = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+    if dt.tzinfo is None or dt.utcoffset() is None:
+        raise ValueError(f"Timestamp must be timezone-aware: {raw!r}")
+    return dt.astimezone(timezone.utc).isoformat()
+
+
+def _sanitize_error_str(raw: str, max_len: int = 240) -> str:
+    cleaned = re.sub(r"[\r\n\t]+", " ", str(raw)).strip()
+    return cleaned[:max_len] if len(cleaned) > max_len else cleaned
+
+
+def _validate_paper_event_payload(event_type: str, payload: Any) -> str:
+    schema = PAPER_EVENT_PAYLOAD_SCHEMAS.get(event_type)
+    if schema is None:
+        raise ValueError(f"Unknown paper event_type: {event_type!r}")
+    if not isinstance(payload, Mapping):
+        raise ValueError("PaperEvent payload must be a mapping")
+
+    for k in payload:
+        if not isinstance(k, str):
+            raise ValueError("PaperEvent payload keys must be strings")
+        norm_k = re.sub(r"[^a-zA-Z0-9]+", "_", k.strip()).strip("_").lower()
+        if norm_k in _PAPER_SECRET_KEY_TOKENS or any(tok in _PAPER_SECRET_KEY_TOKENS for tok in norm_k.split("_")):
+            raise ValueError(f"Secret-bearing key not allowed in paper event payload: {k!r}")
+
+    unexpected = sorted(set(payload.keys()) - set(schema.keys()))
+    if unexpected:
+        raise ValueError(f"Unexpected fields in {event_type} payload: {', '.join(unexpected)}")
+    missing = sorted(set(schema.keys()) - set(payload.keys()))
+    if missing:
+        raise ValueError(f"Missing required fields in {event_type} payload: {', '.join(missing)}")
+
+    for fname, fspec in schema.items():
+        val = payload[fname]
+        nullable = fspec.endswith("|None")
+        base = fspec[:-5] if nullable else fspec
+        if val is None:
+            if not nullable:
+                raise ValueError(f"Payload field {fname!r} cannot be null")
+            continue
+        if base == "bool":
+            if not isinstance(val, bool):
+                raise ValueError(f"Payload field {fname!r} must be bool")
+        elif base == "int":
+            if isinstance(val, bool) or not isinstance(val, int):
+                raise ValueError(f"Payload field {fname!r} must be int")
+        elif base == "number":
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+                raise ValueError(f"Payload field {fname!r} must be a finite number")
+        elif base == "str":
+            if not isinstance(val, str):
+                raise ValueError(f"Payload field {fname!r} must be str")
+            if len(val) > 256:
+                raise ValueError(f"Payload string {fname!r} exceeds 256 chars")
+            if "\n" in val or "\r" in val:
+                raise ValueError(f"Multi-line raw text disallowed in payload field {fname!r}")
+            for pat in _PAPER_SENSITIVE_VALUE_PATTERNS:
+                if pat.search(val):
+                    raise ValueError(f"Sensitive content disallowed in payload field {fname!r}")
+        else:
+            raise ValueError(f"Unsupported schema field type: {fspec!r}")
+
+    canonical = json.dumps(dict(payload), sort_keys=True, separators=(",", ":"), allow_nan=False)
+    if len(canonical.encode("utf-8")) > 16_384:
+        raise ValueError("PaperEvent payload exceeds 16KB size limit")
+    return canonical
 
 SCHEMA_STATEMENTS: tuple[str, ...] = (
     """
@@ -222,6 +417,54 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
         implementation_shortfall_bps REAL,
         strategy_version TEXT NOT NULL
     )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS paper_events (
+        sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+        event_id TEXT NOT NULL UNIQUE,
+        event_type TEXT NOT NULL,
+        schema_version INTEGER NOT NULL DEFAULT 1 CHECK (schema_version >= 1),
+        aggregate_type TEXT NOT NULL,
+        aggregate_id TEXT NOT NULL,
+        occurred_at_utc TEXT NOT NULL,
+        recorded_at_utc TEXT NOT NULL,
+        source TEXT NOT NULL,
+        actor TEXT NOT NULL,
+        correlation_id TEXT,
+        causation_id TEXT,
+        idempotency_key TEXT,
+        payload_json TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_paper_events_occurred
+        ON paper_events (occurred_at_utc DESC, sequence DESC)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_paper_events_type
+        ON paper_events (event_type, sequence DESC)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_paper_events_aggregate
+        ON paper_events (aggregate_type, aggregate_id, sequence ASC)
+    """,
+    """
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_paper_events_idempotency
+        ON paper_events (source, idempotency_key)
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS paper_events_no_update
+    BEFORE UPDATE ON paper_events
+    BEGIN
+        SELECT RAISE(ABORT, 'paper_events are append-only');
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS paper_events_no_delete
+    BEFORE DELETE ON paper_events
+    BEGIN
+        SELECT RAISE(ABORT, 'paper_events are append-only');
+    END
     """,
 )
 
@@ -1034,6 +1277,8 @@ class StateDB:
         liquidations_count: int = 0,
         diagnostics: dict[str, Any] | None = None,
         filter_skips: dict[str, Any] | None = None,
+        error_stage: str = "tier1_cycle",
+        error_class: str = "CycleError",
     ) -> int:
         """Persist Tier-2 failure observability after Tier-1 rollback (never inside active Tier-1 tx)."""
         if self._tx_depth > 0 or self.conn.in_transaction:
@@ -1041,6 +1286,8 @@ class StateDB:
                 "record_cycle_failure_audit must execute outside an active Tier-1 transaction"
             )
         audit_bar_ms = int(bar_close_ms or 0)
+        occurred_dt = datetime.fromisoformat(str(scanned_at_utc).replace("Z", "+00:00"))
+        err_msg = _sanitize_error_str(errors[0] if errors else "cycle failed") or "cycle failed"
         with self.transaction():
             cycle_id = self.record_paper_cycle(
                 {
@@ -1079,7 +1326,186 @@ class StateDB:
                 filter_skips=filter_skips,
                 errors=errors,
             )
+            self.append_paper_event(
+                PaperEvent(
+                    event_type="paper.cycle.failed.v1",
+                    aggregate_type="paper_cycle",
+                    aggregate_id=f"{account_key}:{audit_bar_ms}",
+                    occurred_at_utc=occurred_dt,
+                    source="engine.paper_loop",
+                    actor="system",
+                    idempotency_key=f"fail:{account_key}:{audit_bar_ms}:{cycle_id}",
+                    payload={
+                        "account_key": account_key,
+                        "bar_close_ms": int(bar_close_ms) if bar_close_ms is not None else None,
+                        "error_stage": _sanitize_error_str(error_stage, 64) or "tier1_cycle",
+                        "error_class": _sanitize_error_str(error_class, 64) or "CycleError",
+                        "error_message": err_msg,
+                        "rollback_confirmed": True,
+                    },
+                )
+            )
             return cycle_id
+
+    @staticmethod
+    def _row_to_paper_event(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "sequence": int(row["sequence"]),
+            "event_id": str(row["event_id"]),
+            "event_type": str(row["event_type"]),
+            "schema_version": int(row["schema_version"]),
+            "aggregate_type": str(row["aggregate_type"]),
+            "aggregate_id": str(row["aggregate_id"]),
+            "occurred_at_utc": str(row["occurred_at_utc"]),
+            "recorded_at_utc": str(row["recorded_at_utc"]),
+            "source": str(row["source"]),
+            "actor": str(row["actor"]),
+            "correlation_id": row["correlation_id"],
+            "causation_id": row["causation_id"],
+            "idempotency_key": row["idempotency_key"],
+            "payload": json.loads(row["payload_json"]),
+        }
+
+    @staticmethod
+    def _prepare_paper_event(event: PaperEvent) -> tuple[str, str, str]:
+        if event.aggregate_type not in VALID_PAPER_AGGREGATE_TYPES:
+            raise ValueError(f"Invalid aggregate_type: {event.aggregate_type!r}")
+        if not event.aggregate_id or not str(event.aggregate_id).strip():
+            raise ValueError("aggregate_id must be non-empty")
+        if int(event.schema_version) < 1:
+            raise ValueError("schema_version must be >= 1")
+        if not event.source or not str(event.source).strip():
+            raise ValueError("source must be non-empty")
+        if not event.actor or not str(event.actor).strip():
+            raise ValueError("actor must be non-empty")
+        uuid.UUID(str(event.event_id))
+        occ_iso = _normalize_utc(event.occurred_at_utc)
+        rec_iso = datetime.now(tz=timezone.utc).isoformat()
+        canonical_payload = _validate_paper_event_payload(event.event_type, event.payload)
+        return occ_iso, rec_iso, canonical_payload
+
+    def append_paper_event(self, event: PaperEvent) -> dict[str, Any]:
+        """Append one validated paper event; idempotency excludes correlation_id/event_id/recorded_at_utc."""
+        return self.append_paper_events([event])[0]
+
+    def append_paper_events(self, events: Sequence[PaperEvent]) -> list[dict[str, Any]]:
+        """Atomically append a batch of validated paper events."""
+        if not events:
+            return []
+        prepared = [(ev, *self._prepare_paper_event(ev)) for ev in events]
+        out: list[dict[str, Any]] = []
+        with self.transaction():
+            for ev, occ_iso, rec_iso, canonical_payload in prepared:
+                if ev.idempotency_key is not None:
+                    existing = self.conn.execute(
+                        "SELECT * FROM paper_events WHERE source = ? AND idempotency_key = ?",
+                        (ev.source, ev.idempotency_key),
+                    ).fetchone()
+                    if existing is not None:
+                        existing_canonical = json.dumps(
+                            json.loads(existing["payload_json"]),
+                            sort_keys=True,
+                            separators=(",", ":"),
+                        )
+                        existing_occ = _parse_iso_utc(existing["occurred_at_utc"])
+                        same_fact = (
+                            str(existing["event_type"]) == ev.event_type
+                            and int(existing["schema_version"]) == int(ev.schema_version)
+                            and str(existing["aggregate_type"]) == ev.aggregate_type
+                            and str(existing["aggregate_id"]) == ev.aggregate_id
+                            and existing_occ == occ_iso
+                            and str(existing["actor"]) == ev.actor
+                            and existing["causation_id"] == ev.causation_id
+                            and existing_canonical == canonical_payload
+                        )
+                        if not same_fact:
+                            raise PaperEventIdempotencyConflictError(
+                                f"Idempotency conflict on ({ev.source}, {ev.idempotency_key})"
+                            )
+                        out.append(self._row_to_paper_event(existing))
+                        continue
+
+                self.conn.execute(
+                    """
+                    INSERT INTO paper_events (
+                        event_id, event_type, schema_version, aggregate_type, aggregate_id,
+                        occurred_at_utc, recorded_at_utc, source, actor,
+                        correlation_id, causation_id, idempotency_key, payload_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        str(ev.event_id),
+                        ev.event_type,
+                        int(ev.schema_version),
+                        ev.aggregate_type,
+                        str(ev.aggregate_id),
+                        occ_iso,
+                        rec_iso,
+                        ev.source,
+                        ev.actor,
+                        ev.correlation_id,
+                        ev.causation_id,
+                        ev.idempotency_key,
+                        canonical_payload,
+                    ),
+                )
+                row = self.conn.execute(
+                    "SELECT * FROM paper_events WHERE event_id = ?",
+                    (str(ev.event_id),),
+                ).fetchone()
+                assert row is not None
+                out.append(self._row_to_paper_event(row))
+        return out
+
+    def get_paper_event(self, event_id: str) -> dict[str, Any] | None:
+        row = self.conn.execute(
+            "SELECT * FROM paper_events WHERE event_id = ?",
+            (str(event_id),),
+        ).fetchone()
+        return self._row_to_paper_event(row) if row is not None else None
+
+    def list_paper_events(
+        self,
+        *,
+        event_type: str | None = None,
+        limit: int = 100,
+        before_sequence: int | None = None,
+    ) -> list[dict[str, Any]]:
+        capped = max(1, min(int(limit), 500))
+        clauses: list[str] = []
+        params: list[Any] = []
+        if event_type is not None:
+            clauses.append("event_type = ?")
+            params.append(event_type)
+        if before_sequence is not None:
+            clauses.append("sequence < ?")
+            params.append(int(before_sequence))
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(capped)
+        rows = self.conn.execute(
+            f"SELECT * FROM paper_events {where_sql} ORDER BY sequence DESC LIMIT ?",
+            params,
+        ).fetchall()
+        return [self._row_to_paper_event(r) for r in rows]
+
+    def list_paper_aggregate_events(
+        self,
+        aggregate_type: str,
+        aggregate_id: str,
+        *,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        capped = max(1, min(int(limit), 500))
+        rows = self.conn.execute(
+            """
+            SELECT * FROM paper_events
+            WHERE aggregate_type = ? AND aggregate_id = ?
+            ORDER BY sequence ASC
+            LIMIT ?
+            """,
+            (aggregate_type, aggregate_id, capped),
+        ).fetchall()
+        return [self._row_to_paper_event(r) for r in rows]
 
     def load_latest_bar_audit(self, account_key: str) -> dict[str, Any] | None:
         row = self.conn.execute(
