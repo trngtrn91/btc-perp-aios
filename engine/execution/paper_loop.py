@@ -377,17 +377,20 @@ def _manage_position_on_bar(
     strategy_version: str = FROZEN_STRATEGY_VERSION,
     account_key: str | None = None,
     pyramid_fills: list[dict[str, Any]] | None = None,
+    bar_flags_out: dict[str, Any] | None = None,
 ) -> None:
     b = perp[idx]
     sym = pos["symbol"]
     is_long = pos["direction"] == "LONG"
 
     # Keep Chandelier 3.0x ATR trail intact — do NOT move trail_stop to breakeven on pyramid fills.
+    filled_leg_on_bar = False
     for leg in pos.get("pending_legs", []):
         if not leg["filled"]:
             triggered = (is_long and b.high >= leg["px"]) or ((not is_long) and b.low <= leg["px"])
             if triggered:
                 leg["filled"] = True
+                filled_leg_on_bar = True
                 new_qty = pos["qty"] + leg["qty"]
                 pos["entry"] = (pos["entry"] * pos["qty"] + leg["px"] * leg["qty"]) / new_qty
                 pos["qty"] = new_qty
@@ -415,6 +418,7 @@ def _manage_position_on_bar(
 
     hit = False
     exit_px = b.close
+    stop_px = float(pos["trail_stop"])
     if is_long:
         if b.low <= pos["trail_stop"]:
             hit = True
@@ -431,6 +435,23 @@ def _manage_position_on_bar(
             pos["extreme"] = min(pos["extreme"], b.low)
             cur_atr = b.close * (compute_causal_atr_pct(perp, idx, 14) / 100.0)
             pos["trail_stop"] = min(pos["trail_stop"], pos["extreme"] + max(b.close * 0.015, cur_atr * 3.0))
+
+    if bar_flags_out is not None:
+        ambiguous = bool(filled_leg_on_bar and hit)
+        gap = bool(hit and ((is_long and b.open < stop_px) or ((not is_long) and b.open > stop_px)))
+        open_delta_bps = round(((b.open - stop_px) / stop_px) * 10000.0, 2) if (hit and stop_px > 0.0) else None
+        if ambiguous:
+            bar_flags_out["ambiguous_count"] = int(bar_flags_out.get("ambiguous_count", 0)) + 1
+        sym_flags = bar_flags_out.setdefault("by_symbol", {}).setdefault(
+            sym,
+            {"ambiguous_same_bar_add_stop": False, "gap_through_stop": False, "open_vs_stop_delta_bps": None},
+        )
+        if ambiguous:
+            sym_flags["ambiguous_same_bar_add_stop"] = True
+        if gap:
+            sym_flags["gap_through_stop"] = True
+        if open_delta_bps is not None:
+            sym_flags["open_vs_stop_delta_bps"] = open_delta_bps
 
     if hit:
         gross = (exit_px - pos["entry"]) * pos["qty"] if is_long else (pos["entry"] - exit_px) * pos["qty"]
@@ -556,6 +577,8 @@ def process_paper_bar_cycle(
     live_tickers: dict[str, dict[str, float]] | None = None,
     book_tickers: dict[str, dict[str, float]] | None = None,
     max_entry_bar_age_sec: float | None = None,
+    allow_entries: bool = True,
+    target_close_ms: int | None = None,
 ) -> dict[str, Any]:
     """
     Pure two-phase bar cycle shared by live `run_paper_cycle` and `parity_replay.py`:
@@ -591,6 +614,10 @@ def process_paper_bar_cycle(
         perp = ds.get("perp", [])
         spot = ds.get("spot", [])
         funding = ds.get("funding", [])
+        if target_close_ms is not None:
+            t_cap = int(target_close_ms)
+            perp = [c for c in perp if int(c.close_time_ms) <= t_cap]
+            funding = [f for f in funding if int(f.funding_time_ms) <= t_cap]
         if len(perp) < 161:
             continue
 
@@ -676,6 +703,7 @@ def process_paper_bar_cycle(
         ),
     )
 
+    bar_flags: dict[str, Any] = {"ambiguous_count": 0, "by_symbol": {}}
     for pkey in ordered_pos_keys:
         if pkey not in state["open_positions"]:
             continue
@@ -702,6 +730,7 @@ def process_paper_bar_cycle(
                 strategy_version=strategy_version,
                 account_key=cb.account_key,
                 pyramid_fills=pyramid_fills,
+                bar_flags_out=bar_flags,
             )
             cb_locked, cb_reason = cb.is_locked(b.close_time_ms, state["equity_usdt"])
 
@@ -715,7 +744,7 @@ def process_paper_bar_cycle(
         entry_max_heat_pct = profile.max_same_dir_heat_pct
 
     # Phase 2A: Scan Sleeve A (CTA) across universe AFTER all exits are settled
-    for sym in profile.universe:
+    for sym in (profile.universe if allow_entries else ()):
         fr = frames.get(sym)
         if fr is None:
             continue
@@ -853,7 +882,7 @@ def process_paper_bar_cycle(
         )
 
     # Phase 2B: Scan Independent Sleeve B (WICK) if enabled in active profile
-    if profile.enable_wick_sleeve:
+    if allow_entries and profile.enable_wick_sleeve:
         for sym in profile.universe:
             fr = frames.get(sym)
             if fr is None:
@@ -1033,6 +1062,8 @@ def process_paper_bar_cycle(
             block_msg = "KILL-SWITCH LOCKED"
         elif bar_stale:
             block_msg = f"STALE_BAR_MISSED_CLOSE ({int(bar_age_sec // 60)}m old)"
+        elif not allow_entries:
+            block_msg = "CATCHUP_ENTRIES_SUPPRESSED"
         elif stoch_pinned:
             block_msg = f"StochRSI pinned ({stoch_k_now:.0f})"
         elif macro_bias_d == "BULL" and b.close <= hi_d:
@@ -1110,6 +1141,7 @@ def process_paper_bar_cycle(
         }
         telemetry_rows.append(qt_record)
 
+        sym_flags = bar_flags["by_symbol"].get(sym, {})
         diagnostics[sym] = {
             "live_price": round(live_px, 6),
             "change_24h_pct": round(change_24h, 2),
@@ -1133,6 +1165,9 @@ def process_paper_bar_cycle(
             "bar_close_ms": b.close_time_ms,
             "price_updated_utc": now_utc.isoformat(),
             "quote_telemetry": qt,
+            "ambiguous_same_bar_add_stop": bool(sym_flags.get("ambiguous_same_bar_add_stop", False)),
+            "gap_through_stop": bool(sym_flags.get("gap_through_stop", False)),
+            "open_vs_stop_delta_bps": sym_flags.get("open_vs_stop_delta_bps"),
         }
 
     return {
@@ -1150,6 +1185,7 @@ def process_paper_bar_cycle(
         "max_same_dir_heat_pct": out_max_heat,
         "daily_dd_limit_pct": out_daily_cb,
         "cycle_eval_ms": cycle_eval_ms,
+        "ambiguous_count": int(bar_flags["ambiguous_count"]),
     }
 
 

@@ -128,12 +128,14 @@ def _manage_s2_position(
     filter_skips: dict[str, int],
     strategy_version: str,
     pyramid_fills: list[dict[str, Any]] | None = None,
+    bar_flags_out: dict[str, Any] | None = None,
 ) -> None:
     b = perp[idx]
     sym = str(pos["symbol"])
     is_long = pos["direction"] == "LONG"
 
     # 1. Pyramid Leg-2 check at +1.0R (floored cleanly to exchange stepSize / minNotional)
+    filled_leg_on_bar = False
     for leg in pos.get("pending_legs", []):
         if not leg["filled"]:
             triggered = (is_long and b.high >= leg["px"]) or ((not is_long) and b.low <= leg["px"])
@@ -147,6 +149,7 @@ def _manage_s2_position(
                         continue
                 else:
                     leg_qty = raw_leg_qty
+                filled_leg_on_bar = True
                 new_qty = pos["qty"] + leg_qty
                 pos["entry"] = (pos["entry"] * pos["qty"] + leg["px"] * leg_qty) / new_qty
                 pos["qty"] = new_qty
@@ -176,6 +179,7 @@ def _manage_s2_position(
     # 3. Isolated liquidation check (before trailing stop) then 3.0x ATR Chandelier trail
     hit_reason: str | None = None
     exit_px = b.close
+    stop_px = float(pos["trail_stop"])
     est_liq = float(pos.get("est_liq_price", 0.0) or 0.0)
     if est_liq > 0.0 and ((is_long and b.low <= est_liq) or ((not is_long) and b.high >= est_liq)):
         hit_reason = "LIQUIDATION"
@@ -197,6 +201,24 @@ def _manage_s2_position(
             pos["extreme"] = min(pos["extreme"], b.low)
             cur_atr = b.close * (compute_causal_atr_pct(perp, idx, 14) / 100.0)
             pos["trail_stop"] = min(pos["trail_stop"], pos["extreme"] + max(b.close * 0.015, cur_atr * 3.0))
+
+    if bar_flags_out is not None:
+        ambiguous = bool(filled_leg_on_bar and hit_reason is not None)
+        is_trail = hit_reason == "TRAIL_STOP"
+        gap = bool(is_trail and ((is_long and b.open < stop_px) or ((not is_long) and b.open > stop_px)))
+        open_delta_bps = round(((b.open - stop_px) / stop_px) * 10000.0, 2) if (is_trail and stop_px > 0.0) else None
+        if ambiguous:
+            bar_flags_out["ambiguous_count"] = int(bar_flags_out.get("ambiguous_count", 0)) + 1
+        sym_flags = bar_flags_out.setdefault("by_symbol", {}).setdefault(
+            sym,
+            {"ambiguous_same_bar_add_stop": False, "gap_through_stop": False, "open_vs_stop_delta_bps": None},
+        )
+        if ambiguous:
+            sym_flags["ambiguous_same_bar_add_stop"] = True
+        if gap:
+            sym_flags["gap_through_stop"] = True
+        if open_delta_bps is not None:
+            sym_flags["open_vs_stop_delta_bps"] = open_delta_bps
 
     if hit_reason is not None:
         gross = (exit_px - pos["entry"]) * pos["qty"] if is_long else (pos["entry"] - exit_px) * pos["qty"]
@@ -255,6 +277,8 @@ def process_s2_bar_cycle(
     book_tickers: dict[str, dict[str, float]] | None = None,
     max_entry_bar_age_sec: float | None = DEFAULT_MAX_ENTRY_BAR_AGE_SEC,
     max_adverse_drift_bps: float | None = DEFAULT_MAX_ADVERSE_DRIFT_BPS,
+    allow_entries: bool = True,
+    target_close_ms: int | None = None,
 ) -> dict[str, Any]:
     """Two-phase 4H bar cycle for `cta-s2-500` ($500 small-equity S2 playbook)."""
     live_tickers = live_tickers or {}
@@ -289,6 +313,10 @@ def process_s2_bar_cycle(
         perp = ds.get("perp", [])
         spot = ds.get("spot", [])
         funding = ds.get("funding", [])
+        if target_close_ms is not None:
+            t_cap = int(target_close_ms)
+            perp = [c for c in perp if int(c.close_time_ms) <= t_cap]
+            funding = [f for f in funding if int(f.funding_time_ms) <= t_cap]
         if len(perp) < 161:
             continue
         idx = len(perp) - 1
@@ -341,6 +369,7 @@ def process_s2_bar_cycle(
     )
 
     # Phase 1: Settle open positions on new closed bars before scanning entries
+    bar_flags: dict[str, Any] = {"ambiguous_count": 0, "by_symbol": {}}
     for sym in playbook.universe:
         fr = frames.get(sym)
         if fr is None or fr["bar"].close_time_ms <= fr["prev_seen_ms"]:
@@ -364,6 +393,7 @@ def process_s2_bar_cycle(
                 filter_skips=cycle_filter_skips,
                 strategy_version=strategy_version,
                 pyramid_fills=pyramid_fills,
+                bar_flags_out=bar_flags,
             )
 
     # Evaluate MTM drawdown & Soak Guard (fail-closed: never fall back to stale entry price)
@@ -409,7 +439,7 @@ def process_s2_bar_cycle(
     )
 
     # Phase 2: Entry scans (gated by CB, Macro Halt, Soak Kill, Stale Bar, Adverse Drift, & Exchange Filters)
-    for sym in playbook.universe:
+    for sym in (playbook.universe if allow_entries else ()):
         fr = frames.get(sym)
         if fr is None or sym in state.get("open_positions", {}):
             continue
@@ -608,6 +638,8 @@ def process_s2_bar_cycle(
             block_msg = "KILL-SWITCH LOCKED"
         elif bar_stale:
             block_msg = f"STALE_BAR_MISSED_CLOSE ({int(bar_age_sec // 60)}m old)"
+        elif not allow_entries:
+            block_msg = "CATCHUP_ENTRIES_SUPPRESSED"
         elif cycle_filter_skips.get(sym, 0) > 0:
             block_msg = "EXCHANGE_FILTER_SKIP"
         elif max_adverse_drift_bps is not None and drift_bps is None:
@@ -633,6 +665,7 @@ def process_s2_bar_cycle(
                 2,
             )
 
+        sym_flags = bar_flags["by_symbol"].get(sym, {})
         diagnostics[sym] = {
             "live_price": round(live_px, 6),
             "close": round(b.close, 6),
@@ -644,6 +677,9 @@ def process_s2_bar_cycle(
             "unrealized_pnl_usdt": upnl,
             "blocking_reason": block_msg,
             "bar_close_ms": b.close_time_ms,
+            "ambiguous_same_bar_add_stop": bool(sym_flags.get("ambiguous_same_bar_add_stop", False)),
+            "gap_through_stop": bool(sym_flags.get("gap_through_stop", False)),
+            "open_vs_stop_delta_bps": sym_flags.get("open_vs_stop_delta_bps"),
         }
 
         bt = book_tickers.get(sym)
@@ -687,4 +723,5 @@ def process_s2_bar_cycle(
         "liquidations_count": int(state.get("liquidations_count", 0) or 0),
         "filter_skips": cycle_filter_skips,
         "cycle_eval_ms": cycle_eval_ms,
+        "ambiguous_count": int(bar_flags["ambiguous_count"]),
     }

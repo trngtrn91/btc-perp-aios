@@ -8,6 +8,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from engine.execution import paper_loop
 from engine.execution.circuit_breaker import CircuitBreaker
 from engine.models import Candle, FundingPoint
 from engine.providers import binance_rest
@@ -22,6 +23,7 @@ from engine.providers.binance_rest import (
 from engine.reporting.sheets_reporter import SheetsReporter
 from engine.storage.db import StateDB
 from engine.strategy.playbooks import PlaybookConfig
+from engine.strategy.profiles import get_strategy_profile
 from engine.strategy.s2_playbook import process_s2_bar_cycle
 from tests.test_session3_hardening import _make_flat_series
 
@@ -487,6 +489,366 @@ class TestSlice2B1DatasetValidationAndProvenance(unittest.TestCase):
                 self.assertEqual(res["mtm_dd_pct"], 3.8462)
                 self.assertEqual(state["peak_mtm_equity"], 520.0)
                 self.assertEqual(state["mtm_dd_pct"], 3.8462)
+            finally:
+                db.close()
+
+
+class TestSlice2B2CharacterizationAndFlags(unittest.TestCase):
+    @staticmethod
+    def _build_custom_last_bar_dataset(
+        *,
+        open_px: float,
+        high_px: float,
+        low_px: float,
+        close_px: float,
+        include_future_bar_and_funding: bool = False,
+    ) -> tuple[dict[str, dict[str, object]], int]:
+        perp, spot, funding = _make_flat_series(total_bars=185, base_price=500.0)
+        b_last = perp[-1]
+        custom_last = Candle(
+            open_time_ms=b_last.open_time_ms,
+            close_time_ms=b_last.close_time_ms,
+            open=open_px,
+            high=high_px,
+            low=low_px,
+            close=close_px,
+            volume=b_last.volume,
+            taker_buy_volume=b_last.taker_buy_volume,
+        )
+        perp[-1] = custom_last
+        target_ms = custom_last.close_time_ms
+        # Clear any funding at or after bar[-2].close_time_ms except an optional future point beyond target_ms
+        funding = [f for f in funding if f.funding_time_ms <= perp[-2].close_time_ms]
+        if include_future_bar_and_funding:
+            next_open = custom_last.open_time_ms + BAR_MS
+            next_close = custom_last.close_time_ms + BAR_MS
+            perp.append(Candle(next_open, next_close, 999.0, 1005.0, 995.0, 1000.0, 800.0, 400.0))
+            spot.append(Candle(next_open, next_close, 999.0, 1005.0, 995.0, 1000.0, 800.0, 400.0))
+            funding.append(FundingPoint(funding_time_ms=next_close, funding_rate=0.05))
+        ds = {
+            "BTCUSDT": {
+                "perp": perp,
+                "spot": spot,
+                "spot_map": {c.open_time_ms: c for c in spot},
+                "funding": funding,
+            }
+        }
+        return ds, target_ms
+
+    @staticmethod
+    def _sample_long_pos(opened_at_ms: int, *, trail_stop: float = 490.0, est_liq_price: float = 400.0, pending_legs: list[dict[str, object]] | None = None) -> dict[str, object]:
+        return {
+            "symbol": "BTCUSDT",
+            "sleeve": "CTA",
+            "tier": "CORE",
+            "direction": "LONG",
+            "leverage": 5.0,
+            "margin_allocated_usdt": 100.0,
+            "est_liq_price": est_liq_price,
+            "opened_at_ms": opened_at_ms,
+            "entry": 500.0,
+            "qty": 1.0,
+            "notional": 500.0,
+            "risk_usdt": 10.0,
+            "initial_stop": trail_stop,
+            "trail_stop": trail_stop,
+            "extreme": 500.0,
+            "funding_pnl": 0.0,
+            "legs_filled": 1,
+            "pending_legs": list(pending_legs or []),
+        }
+
+    def test_characterize_same_bar_add_and_stop_cta_and_s2(self) -> None:
+        ds, target_ms = self._build_custom_last_bar_dataset(
+            open_px=500.0,
+            high_px=525.0,
+            low_px=480.0,
+            close_px=495.0,
+            include_future_bar_and_funding=True,
+        )
+        opened_at_ms = target_ms - (2 * BAR_MS)
+        prev_seen = target_ms - BAR_MS
+        pending = [{"px": 510.0, "qty": 0.6, "filled": False}]
+        now_utc = datetime.fromtimestamp((target_ms + 60_000) / 1000.0, tz=timezone.utc)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = StateDB(Path(tmp) / "state.sqlite")
+            try:
+                # 1. CTA / H1 characterization
+                cta_profile = get_strategy_profile("v3.5-cta-core-h1")
+                cta_state: dict[str, object] = {
+                    "equity_usdt": 10000.0,
+                    "peak_mtm_equity": 10000.0,
+                    "mtm_dd_pct": 0.0,
+                    "h1_tier": "NORMAL",
+                    "active_risk_pct": 1.0,
+                    "closed_count": 0,
+                    "open_positions": {"BTCUSDT": self._sample_long_pos(opened_at_ms, pending_legs=pending)},
+                    "closed_trades": [],
+                    "week_counts": {},
+                    "last_bar_ms_by_symbol": {"BTCUSDT": prev_seen},
+                }
+                cb_cta = CircuitBreaker(db=db, account_key="v3.5-cta-core-h1", daily_dd_limit_pct=6.0)
+                rep = SheetsReporter(db=db, env_path=Path(tmp) / "empty.env")
+                res_cta = paper_loop.process_paper_bar_cycle(
+                    state=cta_state,
+                    cb=cb_cta,
+                    reporter=rep,
+                    profile=cta_profile,
+                    symbol_datasets=ds,
+                    macro={"regime": "ALLOW", "size_multiplier": 1.0},
+                    version_identity={"git_sha": "testsha", "code_hash": "c", "config_hash": "k"},
+                    now_utc=now_utc,
+                    allow_entries=False,
+                    target_close_ms=target_ms,
+                )
+                self.assertEqual(len(res_cta["closed_now"]), 1)
+                cta_exit = res_cta["closed_now"][0]
+                self.assertEqual(cta_exit["exit_reason"], "TRAIL_STOP")
+                self.assertEqual(cta_exit["legs_filled"], 2)
+                self.assertAlmostEqual(cta_exit["qty"], 1.6, places=6)
+                self.assertEqual(cta_exit["funding"], 0.0)
+                self.assertEqual(cta_exit["closed_at_ms"], target_ms)
+                self.assertTrue(res_cta["diagnostics"]["BTCUSDT"]["ambiguous_same_bar_add_stop"])
+                self.assertFalse(res_cta["diagnostics"]["BTCUSDT"]["gap_through_stop"])
+                self.assertEqual(res_cta["ambiguous_count"], 1)
+                self.assertEqual(res_cta["new_entries"], [])
+
+                # 2. S2 characterization
+                s2_pb = _make_s2_playbook()
+                s2_state: dict[str, object] = {
+                    "equity_usdt": 500.0,
+                    "initial_equity_usdt": 500.0,
+                    "peak_mtm_equity": 500.0,
+                    "mtm_dd_pct": 0.0,
+                    "liquidations_count": 0,
+                    "closed_count": 0,
+                    "open_positions": {
+                        "BTCUSDT": self._sample_long_pos(
+                            opened_at_ms,
+                            pending_legs=[{"px": 510.0, "qty": 0.6, "filled": False}],
+                        )
+                    },
+                    "closed_trades": [],
+                    "week_counts": {},
+                    "filter_skips_total": {},
+                    "last_bar_ms_by_symbol": {"BTCUSDT": prev_seen},
+                }
+                cb_s2 = CircuitBreaker(db=db, account_key=s2_pb.account_key, daily_dd_limit_pct=6.0)
+                res_s2 = process_s2_bar_cycle(
+                    state=s2_state,
+                    cb=cb_s2,
+                    reporter=rep,
+                    playbook=s2_pb,
+                    symbol_datasets=ds,
+                    exchange_filters={"BTCUSDT": {"stepSize": "0.001", "minQty": "0.001", "minNotional": 5.0}},
+                    macro={"regime": "ALLOW", "size_multiplier": 1.0},
+                    version_identity={"git_sha": "testsha", "code_hash": "c", "config_hash": "k"},
+                    now_utc=now_utc,
+                    allow_entries=False,
+                    target_close_ms=target_ms,
+                )
+                self.assertEqual(len(res_s2["closed_now"]), 1)
+                s2_exit = res_s2["closed_now"][0]
+                self.assertEqual(s2_exit["exit_reason"], "TRAIL_STOP")
+                self.assertEqual(s2_exit["legs_filled"], 2)
+                self.assertAlmostEqual(s2_exit["qty"], 1.6, places=6)
+                self.assertEqual(s2_exit["funding"], 0.0)
+                self.assertTrue(res_s2["diagnostics"]["BTCUSDT"]["ambiguous_same_bar_add_stop"])
+                self.assertFalse(res_s2["diagnostics"]["BTCUSDT"]["gap_through_stop"])
+                self.assertEqual(res_s2["ambiguous_count"], 1)
+                self.assertEqual(res_s2["new_entries"], [])
+            finally:
+                db.close()
+
+    def test_characterize_gap_through_stop_long_short_and_s2_liq_non_flag(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = StateDB(Path(tmp) / "state.sqlite")
+            try:
+                cta_profile = get_strategy_profile("v3.5-cta-core-h1")
+                s2_pb = _make_s2_playbook()
+                rep = SheetsReporter(db=db, env_path=Path(tmp) / "empty.env")
+
+                # A. LONG gap down: open 480 < trail_stop 490
+                ds_long, t_ms = self._build_custom_last_bar_dataset(
+                    open_px=480.0, high_px=485.0, low_px=475.0, close_px=482.0
+                )
+                prev_seen = ds_long["BTCUSDT"]["perp"][-2].close_time_ms
+                opened_at = ds_long["BTCUSDT"]["perp"][-3].close_time_ms
+                now_utc = datetime.fromtimestamp((t_ms + 60_000) / 1000.0, tz=timezone.utc)
+
+                for is_s2 in (False, True):
+                    pos = self._sample_long_pos(opened_at, trail_stop=490.0, est_liq_price=400.0)
+                    st = {
+                        "equity_usdt": 500.0 if is_s2 else 10000.0,
+                        "peak_mtm_equity": 500.0 if is_s2 else 10000.0,
+                        "mtm_dd_pct": 0.0,
+                        "closed_count": 0,
+                        "liquidations_count": 0,
+                        "open_positions": {"BTCUSDT": pos},
+                        "closed_trades": [],
+                        "week_counts": {},
+                        "filter_skips_total": {},
+                        "last_bar_ms_by_symbol": {"BTCUSDT": prev_seen},
+                    }
+                    cb = CircuitBreaker(db=db, account_key=("s2_long" if is_s2 else "cta_long"), daily_dd_limit_pct=6.0)
+                    res = (
+                        process_s2_bar_cycle(
+                            state=st, cb=cb, reporter=rep, playbook=s2_pb, symbol_datasets=ds_long,
+                            exchange_filters=None, macro={"regime": "ALLOW"}, version_identity={},
+                            now_utc=now_utc, allow_entries=False, target_close_ms=t_ms,
+                        )
+                        if is_s2
+                        else paper_loop.process_paper_bar_cycle(
+                            state=st, cb=cb, reporter=rep, profile=cta_profile, symbol_datasets=ds_long,
+                            macro={"regime": "ALLOW"}, version_identity={}, now_utc=now_utc,
+                            allow_entries=False, target_close_ms=t_ms,
+                        )
+                    )
+                    self.assertEqual(res["closed_now"][0]["exit"], round(490.0 * (1.0 - cta_profile.slip_one_way), 6))
+                    self.assertTrue(res["diagnostics"]["BTCUSDT"]["gap_through_stop"])
+                    self.assertLess(res["diagnostics"]["BTCUSDT"]["open_vs_stop_delta_bps"], 0.0)
+                    self.assertAlmostEqual(
+                        res["diagnostics"]["BTCUSDT"]["open_vs_stop_delta_bps"],
+                        round(((480.0 - 490.0) / 490.0) * 10000.0, 2),
+                    )
+
+                # B. SHORT gap up: open 520 > trail_stop 510
+                ds_short, t_short = self._build_custom_last_bar_dataset(
+                    open_px=520.0, high_px=525.0, low_px=515.0, close_px=518.0
+                )
+                short_pos = self._sample_long_pos(opened_at, trail_stop=510.0, est_liq_price=600.0)
+                short_pos["direction"] = "SHORT"
+                st_short = {
+                    "equity_usdt": 10000.0,
+                    "peak_mtm_equity": 10000.0,
+                    "mtm_dd_pct": 0.0,
+                    "closed_count": 0,
+                    "open_positions": {"BTCUSDT": short_pos},
+                    "closed_trades": [],
+                    "week_counts": {},
+                    "last_bar_ms_by_symbol": {"BTCUSDT": prev_seen},
+                }
+                res_short = paper_loop.process_paper_bar_cycle(
+                    state=st_short,
+                    cb=CircuitBreaker(db=db, account_key="cta_short", daily_dd_limit_pct=6.0),
+                    reporter=rep,
+                    profile=cta_profile,
+                    symbol_datasets=ds_short,
+                    macro={"regime": "ALLOW"},
+                    version_identity={},
+                    now_utc=now_utc,
+                    allow_entries=False,
+                    target_close_ms=t_short,
+                )
+                self.assertEqual(res_short["closed_now"][0]["exit"], round(510.0 * (1.0 + cta_profile.slip_one_way), 6))
+                self.assertTrue(res_short["diagnostics"]["BTCUSDT"]["gap_through_stop"])
+                self.assertGreater(res_short["diagnostics"]["BTCUSDT"]["open_vs_stop_delta_bps"], 0.0)
+
+                # C. S2 LIQUIDATION gap bar -> gap_through_stop=False & open_vs_stop_delta_bps=None
+                ds_liq, t_liq = self._build_custom_last_bar_dataset(
+                    open_px=440.0, high_px=445.0, low_px=435.0, close_px=442.0
+                )
+                st_liq = {
+                    "equity_usdt": 500.0,
+                    "peak_mtm_equity": 500.0,
+                    "mtm_dd_pct": 0.0,
+                    "closed_count": 0,
+                    "liquidations_count": 0,
+                    "open_positions": {"BTCUSDT": self._sample_long_pos(opened_at, trail_stop=490.0, est_liq_price=450.0)},
+                    "closed_trades": [],
+                    "week_counts": {},
+                    "filter_skips_total": {},
+                    "last_bar_ms_by_symbol": {"BTCUSDT": prev_seen},
+                }
+                res_liq = process_s2_bar_cycle(
+                    state=st_liq,
+                    cb=CircuitBreaker(db=db, account_key="s2_liq_gap", daily_dd_limit_pct=6.0),
+                    reporter=rep,
+                    playbook=s2_pb,
+                    symbol_datasets=ds_liq,
+                    exchange_filters=None,
+                    macro={"regime": "ALLOW"},
+                    version_identity={},
+                    now_utc=now_utc,
+                    allow_entries=False,
+                    target_close_ms=t_liq,
+                )
+                self.assertEqual(res_liq["closed_now"][0]["exit_reason"], "LIQUIDATION")
+                self.assertFalse(res_liq["diagnostics"]["BTCUSDT"]["gap_through_stop"])
+                self.assertIsNone(res_liq["diagnostics"]["BTCUSDT"]["open_vs_stop_delta_bps"])
+            finally:
+                db.close()
+
+    def test_characterize_liquidation_vs_stop_touch_s2_vs_cta(self) -> None:
+        ds, target_ms = self._build_custom_last_bar_dataset(
+            open_px=495.0, high_px=496.0, low_px=445.0, close_px=492.0
+        )
+        prev_seen = ds["BTCUSDT"]["perp"][-2].close_time_ms
+        opened_at = ds["BTCUSDT"]["perp"][-3].close_time_ms
+        now_utc = datetime.fromtimestamp((target_ms + 60_000) / 1000.0, tz=timezone.utc)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = StateDB(Path(tmp) / "state.sqlite")
+            try:
+                cta_profile = get_strategy_profile("v3.5-cta-core-h1")
+                s2_pb = _make_s2_playbook()
+                rep = SheetsReporter(db=db, env_path=Path(tmp) / "empty.env")
+
+                st_s2 = {
+                    "equity_usdt": 500.0,
+                    "peak_mtm_equity": 500.0,
+                    "mtm_dd_pct": 0.0,
+                    "closed_count": 0,
+                    "liquidations_count": 0,
+                    "open_positions": {"BTCUSDT": self._sample_long_pos(opened_at, trail_stop=490.0, est_liq_price=450.0)},
+                    "closed_trades": [],
+                    "week_counts": {},
+                    "filter_skips_total": {},
+                    "last_bar_ms_by_symbol": {"BTCUSDT": prev_seen},
+                }
+                res_s2 = process_s2_bar_cycle(
+                    state=st_s2,
+                    cb=CircuitBreaker(db=db, account_key="s2_wick", daily_dd_limit_pct=6.0),
+                    reporter=rep,
+                    playbook=s2_pb,
+                    symbol_datasets=ds,
+                    exchange_filters=None,
+                    macro={"regime": "ALLOW"},
+                    version_identity={},
+                    now_utc=now_utc,
+                    allow_entries=False,
+                    target_close_ms=target_ms,
+                )
+                self.assertEqual(res_s2["closed_now"][0]["exit_reason"], "LIQUIDATION")
+                self.assertEqual(res_s2["closed_now"][0]["exit"], 450.0)
+                self.assertEqual(res_s2["liquidations_count"], 1)
+
+                st_cta = {
+                    "equity_usdt": 10000.0,
+                    "peak_mtm_equity": 10000.0,
+                    "mtm_dd_pct": 0.0,
+                    "closed_count": 0,
+                    "open_positions": {"BTCUSDT": self._sample_long_pos(opened_at, trail_stop=490.0, est_liq_price=450.0)},
+                    "closed_trades": [],
+                    "week_counts": {},
+                    "last_bar_ms_by_symbol": {"BTCUSDT": prev_seen},
+                }
+                res_cta = paper_loop.process_paper_bar_cycle(
+                    state=st_cta,
+                    cb=CircuitBreaker(db=db, account_key="cta_wick", daily_dd_limit_pct=6.0),
+                    reporter=rep,
+                    profile=cta_profile,
+                    symbol_datasets=ds,
+                    macro={"regime": "ALLOW"},
+                    version_identity={},
+                    now_utc=now_utc,
+                    allow_entries=False,
+                    target_close_ms=target_ms,
+                )
+                self.assertEqual(res_cta["closed_now"][0]["exit_reason"], "TRAIL_STOP")
+                self.assertEqual(res_cta["closed_now"][0]["exit"], round(490.0 * (1.0 - cta_profile.slip_one_way), 6))
+                self.assertFalse(res_cta["diagnostics"]["BTCUSDT"]["gap_through_stop"])
             finally:
                 db.close()
 
