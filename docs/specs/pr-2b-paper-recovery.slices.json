@@ -1,0 +1,166 @@
+{
+  "feature": "pr-2b-paper-recovery",
+  "milestone": "PR #2B — Downtime Catch-Up, Fail-Closed Market Data & Daemon Hygiene",
+  "spec": "docs/specs/pr-2b-paper-recovery.md",
+  "roadmap": "docs/roadmap/MASTER_ROADMAP.md",
+  "branch": "feat/paper-recovery-pr2b",
+  "worktree": "../btc-perp-aios-paper-recovery",
+  "status": "ready-for-review",
+  "verified_preconditions": {
+    "diagnostics_json_non_symbol_keys": "advisor/storage.py:3241-3267 safely ignores non-dict keys, and web/src/app/api/playbooks/route.ts:308-310 passes diagnostics_json through; HOWEVER web/src/components/PlaybookDetailView.tsx:27,354-379 iterates Object.entries(diagnostics) and calls .toLocaleString() unconditionally on every top-level key's live_price/close — therefore non-symbol top-level keys (like '_meta') inside diagnostics_json ARE UNSAFE and banned. Provenance/ambiguity metadata goes only inside valid diagnostics[sym] entries, paper_bar_audits.errors_json, and paper_scan_*.json top-level fields.",
+    "binance_rest_pagination": "Verified fetch_klines() (L49-100, limit=1000, next_cursor=last_open+step_ms) and fetch_funding_history() (L103-134, limit=1000, cursor=last_t+1) loop monotonically across multiple pages when rows exceed 1,000 (e.g., 72d * 1h funding = 1,728 rows -> 2 pages).",
+    "make_flat_series_185_baseline": "perp_len=185 (open 1760000000000..1762649600000, close 1760014399999..1762663999999, span_days=30.8333), spot_len=185, funding_len=93 (1760014399999..1762663999999, 0.0h lag vs perp[-1].close_time_ms)."
+  },
+  "todo_before_pr2c": {
+    "s2_liquidation_vs_stop_ordering": "Verified engine/strategy/s2_playbook.py:176-199 currently evaluates est_liq_price before trail_stop (while paper_loop.py:405-421 does not check est_liq_price). Must be reconciled against the March 5, 2024 1m forensic audit before PR #2C approval; PR #2B preserves both behaviors unchanged and locks them via characterization tests."
+  },
+  "approved_decisions": {
+    "max_catchup_bars": 180,
+    "max_fetch_days": 72,
+    "missed_bars_rounding": "math.floor",
+    "per_account_gap_isolation": true,
+    "catchup_event_cadence": "one event per committed historical catch-up bar (k < N - 1), from_ms = ts - 14_400_000, processed-symbol hash suffix on unsynchronized/degraded bars",
+    "cli_exit_precedence": "1 > 5 (GAP_EXCEEDS_WARMUP) > 4 (DEGRADED_DATA) > 0 (2=dirty, 3=lock pre-cycle unchanged)",
+    "flat_symbol_outage_policy": "block all Phase 2 entries for account when any universe symbol fails fetch/validation while keeping Phase 1 exits active for healthy open symbols"
+  },
+  "constraints": {
+    "single_operator": true,
+    "live_execution": false,
+    "ui_changes": false,
+    "strategy_behavior_frozen": true,
+    "frozen": [
+      "advisor/**",
+      "web/**",
+      "config/**",
+      "data/**",
+      ".env",
+      "*.sqlite*",
+      "*.session",
+      "*.patch",
+      "engine/backtest/basket_4h.py",
+      "engine/strategy/profiles.py",
+      "engine/strategy/h1_risk.py",
+      "engine/strategy/macro_guard.py",
+      "engine/strategy/playbooks.py",
+      "deploy/**",
+      "docs/roadmap/MASTER_ROADMAP.md",
+      "docs/specs/paper-trading-integrity.md"
+    ]
+  },
+  "slices": [
+    {
+      "id": "slice-2b-1-dataset-validation-and-filter-provenance",
+      "title": "Add pure dataset validator in binance_rest.py, fetch_exchange_filters provenance (with stale_cache), S2 stale-MTM removal, and DB operational soak lookup",
+      "findings": [
+        "PTI-02",
+        "PTI-07",
+        "PTI-15"
+      ],
+      "requirements": [
+        "Verify and preserve limit=1000 cursor pagination in binance_rest.py fetch_klines() and fetch_funding_history().",
+        "Add pure dataset validator validate_symbol_dataset() inside engine/providers/binance_rest.py enforcing: unclosed bar exclusion (close_time_ms > now_ms), perp & spot dedupe/sort/conflict rejection, len >= 161, open_time_ms step == 14_400_000 (with 0 < close_time_ms - open_time_ms <= 14_400_000), every unseen perp bar's open_time_ms present in spot_map, non-cold-start bridge check (first_unseen_idx >= 161 and abs(perp[first_unseen_idx - 1].close_time_ms - prev_seen_ms[sym]) <= 1), and funding non-empty + latest settlement within 16h of perp[-1].close_time_ms + gross-truncation check (compatible with _make_flat_series 93 >= 61).",
+        "Add optional meta_out dict to fetch_exchange_filters() populating source ('live' | 'cache' | 'stale_cache' | 'default_fallback'), fetched_at_epoch_sec, and sanitized error while preserving exact dict return type and writing cache via atomic_write_json; default_fallback logs provenance + sanitized error without flipping soak_status to DEGRADED_DATA.",
+        "Add StateDB.load_latest_operational_soak_status(account_key) skipping ERROR / DEGRADED_DATA / GAP_EXCEEDS_WARMUP rows, and reuse StateDB.record_cycle_failure_audit() by adding optional soak_status: str = 'ERROR' and rollback_confirmed: bool = True instead of a duplicate helper.",
+        "Remove stale pos['entry'] MTM fallback in s2_playbook.py (mirroring paper_loop.py missing_open_mark freeze)."
+      ],
+      "allowed_files": [
+        "engine/providers/binance_rest.py",
+        "engine/storage/db.py",
+        "engine/strategy/s2_playbook.py",
+        "tests/test_paper_recovery.py",
+        "tests/test_multi_playbook.py"
+      ],
+      "verify_cmd": "python -m unittest tests.test_paper_recovery tests.test_multi_playbook -v",
+      "status": "complete"
+    },
+    {
+      "id": "slice-2b-2-single-bar-characterization-and-ambiguity-flags",
+      "title": "Add allow_entries/target_close_ms and non-invasive ambiguity/gap diagnostics, and lock the 3 single-bar OHLC characterization tests",
+      "findings": [
+        "PTI-02"
+      ],
+      "requirements": [
+        "Add explicit allow_entries: bool = True and target_close_ms: int | None = None parameters to process_paper_bar_cycle() and process_s2_bar_cycle(), keeping parity_replay.py 1-for-1 compatible.",
+        "Record non-invasive per-symbol diagnostic flags (ambiguous_same_bar_add_stop, gap_through_stop, open_vs_stop_delta_bps) inside _manage_position_on_bar (paper_loop.py) and _manage_s2_position (s2_playbook.py) without altering any frozen fill/stop/liquidation rule or rounding.",
+        "Write ONLY the 3 single-bar characterization tests in tests/test_paper_recovery.py locking current frozen main behavior: (1) same-bar add+stop touch + ambiguity flag, (2) gap-through-stop Long/Short + signed bps delta flag, (3) liquidation vs stop touch in S2 (LIQUIDATION) and CTA/H1 (TRAIL_STOP)."
+      ],
+      "allowed_files": [
+        "engine/execution/paper_loop.py",
+        "engine/strategy/s2_playbook.py",
+        "tests/test_paper_recovery.py",
+        "tests/test_session3_hardening.py",
+        "tests/test_h1_paper_parity.py"
+      ],
+      "verify_cmd": "python -m unittest tests.test_paper_recovery tests.test_session3_hardening tests.test_h1_paper_parity tests.test_multi_playbook -v",
+      "status": "complete"
+    },
+    {
+      "id": "slice-2b-3-multibar-catchup-and-fail-closed-runner",
+      "title": "Implement chronological per-bar BEGIN IMMEDIATE catch-up, fail-closed DEGRADED_DATA/GAP_EXCEEDS_WARMUP, and multi-bar characterization/recovery tests",
+      "findings": [
+        "PTI-02",
+        "PTI-07",
+        "PTI-15"
+      ],
+      "requirements": [
+        "Pin cold-start bootstrap to effective_start_ms[sym] = perp[-2].close_time_ms while leaving stored last_bar_ms_by_symbol[sym] = 0; anchor open positions without watermark to opened_at_ms.",
+        "Use now_ms pre-fetch ONLY to exclude >180-bar stale accounts from expanding shared required_days (capped at MAX_FETCH_DAYS=72); trigger the actual GAP_EXCEEDS_WARMUP (exit 5) abort post-fetch per account when math.floor((perp[-1].close_time_ms - prev_seen_ms[sym]) / 14_400_000) > 180 or bridge check fails.",
+        "Replay closed 4H timeline chronologically with one Tier-1 BEGIN IMMEDIATE tx per bar ts_k, refreshing state_backup = copy.deepcopy(state) and cb_snap = cb.snapshot_config() at the top of every bar ts_k, and writing derived atomic JSON snapshots once in finally: from the last committed snapshot whenever >= 1 bar committed.",
+        "Pass live_tickers={}, book_tickers={}, and allow_entries=(k == N - 1) on every intermediate catch-up bar k < N - 1 (plus allow_entries=False whenever degraded_data=True); mark H1 MTM at bar close matching basket_4h.py; pass historical ts_k to CircuitBreaker.",
+        "Evaluate synchronization / degraded_data (including candle-close stagger perp[-1].close_time_ms < max_latest_close_ms) per bar ts_k so earlier synced bars settle COMPLETED (bar_close_ms=ts_k) and unsynchronized/staggered bars set bar_close_ms=None and soak_status='DEGRADED_DATA' (never false record_cycle_failure_audit / rollback_confirmed=True).",
+        "Anchor bar_scanned_at_utc at max(now_utc - timedelta(microseconds=N - 1), max_db_ts + timedelta(microseconds=1)) across both paper_bar_audits and paper_equity_snapshots (using that slot timestamp for Tier-2 ERROR / GAP_EXCEEDS_WARMUP audits too); emit per-bar paper.bar.catchup_replayed.v1 (k < N - 1, from_ms=ts-14_400_000, processed-symbol hash suffix on unsync/degraded bars); read filter_meta.get('source', 'unknown') safely without adding any top-level '_meta' key inside diagnostics_json.",
+        "Enforce deterministic CLI exit precedence 1 > 5 > 4 > 0 in paper_loop.py:main() (keeping 2=dirty tree and 3=lock pre-cycle); add the 2 moved multi-bar characterization tests (4-bar funding + 00:00 UTC CB rollover; 3-bar ambiguous stale-entry suppression) plus cold-start, continuity/hole, empty HTTP 200, partial fetch (CTA & S2), filter provenance, and GAP_EXCEEDS_WARMUP tests against run_paper_cycle()/run_all_playbooks_cycle()."
+      ],
+      "allowed_files": [
+        "engine/execution/paper_loop.py",
+        "engine/strategy/s2_playbook.py",
+        "engine/storage/db.py",
+        "tests/test_paper_recovery.py",
+        "tests/test_paper_atomicity.py",
+        "tests/test_multi_playbook.py"
+      ],
+      "verify_cmd": "python -m unittest tests.test_paper_recovery tests.test_paper_atomicity tests.test_multi_playbook -v",
+      "status": "complete"
+    },
+    {
+      "id": "slice-2b-4-daemon-hardening-and-seam-tests",
+      "title": "Harden scripts/run-paper-daemon.ps1 with exclusive FileStream lock, identity banner, -Once switch, and add daemon/chaos/seam tests",
+      "findings": [
+        "PTI-02",
+        "PTI-15"
+      ],
+      "requirements": [
+        "Harden scripts/run-paper-daemon.ps1 with an exclusive file lock on data/paper_daemon.lock using [System.IO.FileStream] (OpenOrCreate, ReadWrite, FileShare::None) released cleanly in try { ... } finally { ... }, startup identity banner (root, git_sha, DB path, playbooks.yaml path, active accounts), optional -Once switch, escaped `$0`, positioning non-zero warning, and Telegram alert on any non-zero paper_loop exit (1/2/3/4/5).",
+        "Add PowerShell smoke tests invoked via powershell.exe -NoProfile -ExecutionPolicy Bypass -File (testing -Once, startup identity banner, exclusive lock contention), mid-catch-up crash/resume chaos test, divergent watermark test, and unmocked ReadOnlyCoreReader seam check after both catch-up replay and DEGRADED_DATA audit."
+      ],
+      "allowed_files": [
+        "scripts/run-paper-daemon.ps1",
+        "tests/test_paper_recovery.py",
+        "tests/test_paper_atomicity.py"
+      ],
+      "verify_cmd": "python -m unittest tests.test_paper_recovery tests.test_paper_atomicity -v",
+      "status": "complete"
+    },
+    {
+      "id": "slice-2b-5-full-regression-and-guardrail-closeout",
+      "title": "Update FROZEN_CODE_HASH guardrail (keeping V35_CORE_FROZEN_HASH locked), run full regression + web tsc + boundary diff, and record closeout notes",
+      "findings": [
+        "PTI-02",
+        "PTI-07",
+        "PTI-15"
+      ],
+      "requirements": [
+        "Recompute and update FROZEN_CODE_HASH at tests/test_advisor_guardrails.py:16 while confirming V35_CORE_FROZEN_HASH passes bit-for-bit untouched.",
+        "Run full python -m unittest discover -s tests -p 'test_*.py' -v, parity_replay verification, Push-Location web; npx.cmd tsc --noEmit; Pop-Location (read-only), and git diff --name-only origin/main..HEAD + git status --short frozen boundary checks.",
+        "Update docs/specs/pr-2b-paper-recovery.slices.json and docs/specs/pr-2b-paper-recovery.md with observed test results."
+      ],
+      "allowed_files": [
+        "tests/test_advisor_guardrails.py",
+        "docs/specs/pr-2b-paper-recovery.md",
+        "docs/specs/pr-2b-paper-recovery.slices.json"
+      ],
+      "verify_cmd": "python -m unittest discover -s tests -p \"test_*.py\" -v",
+      "status": "complete"
+    }
+  ]
+}

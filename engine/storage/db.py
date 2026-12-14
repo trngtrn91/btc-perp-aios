@@ -1375,6 +1375,8 @@ class StateDB:
         error_stage: str = "tier1_cycle",
         error_class: str = "CycleError",
         error_message: str | None = None,
+        soak_status: str = "ERROR",
+        rollback_confirmed: bool = True,
     ) -> int:
         """Persist Tier-2 failure observability after Tier-1 rollback (never inside active Tier-1 tx)."""
         if self._tx_depth > 0 or self.conn.in_transaction:
@@ -1418,7 +1420,7 @@ class StateDB:
                 macro_regime=macro_regime,
                 cb_locked=cb_locked,
                 cb_reason=cb_reason,
-                soak_status="ERROR",
+                soak_status=str(soak_status or "ERROR"),
                 liquidations_count=liquidations_count,
                 diagnostics=diagnostics,
                 filter_skips=filter_skips,
@@ -1439,7 +1441,7 @@ class StateDB:
                         "error_stage": _sanitize_error_str(error_stage, 64) or "tier1_cycle",
                         "error_class": _sanitize_error_str(error_class, 64) or "CycleError",
                         "error_message": err_msg,
-                        "rollback_confirmed": True,
+                        "rollback_confirmed": bool(rollback_confirmed),
                     },
                 )
             )
@@ -1625,6 +1627,56 @@ class StateDB:
         out["errors"] = json.loads(out.pop("errors_json", "[]") or "[]")
         out["cb_locked"] = bool(out.get("cb_locked", 0))
         return out
+
+    def load_latest_operational_soak_status(self, account_key: str) -> str | None:
+        """Return most recent operational soak status (PASS/WARN/KILL_TRIGGERED), skipping failure rows."""
+        row = self.conn.execute(
+            """
+            SELECT soak_status FROM paper_bar_audits
+            WHERE account_key = ?
+              AND soak_status NOT IN ('ERROR', 'DEGRADED_DATA', 'GAP_EXCEEDS_WARMUP')
+            ORDER BY scanned_at_utc DESC
+            LIMIT 1
+            """,
+            (account_key,),
+        ).fetchone()
+        if row is None:
+            return None
+        return str(row["soak_status"])
+
+    def load_max_audit_or_snapshot_ts(self, account_key: str) -> datetime | None:
+        """Return max scanned_at_utc across bar audits and equity snapshots for monotonic ordering."""
+        rows = self.conn.execute(
+            """
+            SELECT scanned_at_utc FROM (
+                SELECT MAX(scanned_at_utc) AS scanned_at_utc FROM paper_bar_audits WHERE account_key = ?
+                UNION ALL
+                SELECT MAX(scanned_at_utc) AS scanned_at_utc FROM paper_equity_snapshots WHERE account_key = ?
+            )
+            WHERE scanned_at_utc IS NOT NULL
+            """,
+            (account_key, account_key),
+        ).fetchall()
+        parsed: list[datetime] = []
+        for row in rows:
+            raw = row["scanned_at_utc"]
+            if not raw:
+                continue
+            dt = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            parsed.append(dt.astimezone(timezone.utc))
+        return max(parsed) if parsed else None
+
+    def peek_daily_cb_status(self, account_key: str, date_utc: str) -> tuple[bool, str | None]:
+        """Read daily circuit breaker lock status without inserting a new daily_risk_state row."""
+        row = self.conn.execute(
+            "SELECT locked, lock_reason FROM daily_risk_state WHERE account_key = ? AND date_utc = ?",
+            (account_key, str(date_utc)),
+        ).fetchone()
+        if row is None:
+            return False, None
+        return bool(row["locked"]), row["lock_reason"]
 
     def get_quote_telemetry(
         self,

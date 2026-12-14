@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
 import json
+import math
+import re
 import time
 import urllib.parse
 import urllib.request
@@ -8,10 +11,231 @@ from pathlib import Path
 from typing import Any
 
 from engine.models import Candle, FundingPoint, OpenInterestPoint
+from engine.storage.atomic import atomic_write_json
 
 FAPI_BASE = "https://fapi.binance.com"
 SPOT_BASE = "https://api.binance.com"
 USER_AGENT = "btc-perp-aios/0.1"
+FOUR_HOUR_MS = 14_400_000
+MAX_CATCHUP_BARS = 180
+MAX_FETCH_DAYS = 72
+
+_ERR_SECRET_RE = re.compile(
+    r"(?i)(token|secret|apikey|api_key|password|authorization|bearer)[=:\s]+\S+"
+)
+
+
+def _scrub_error(exc: Exception, max_len: int = 240) -> str:
+    raw = f"{type(exc).__name__}: {exc}".strip().replace("\r", " ").replace("\n", " ")
+    cleaned = _ERR_SECRET_RE.sub(lambda m: f"{m.group(1)}=[REDACTED]", raw)
+    return cleaned[:max_len]
+
+
+@dataclass(frozen=True)
+class DatasetValidationResult:
+    symbol: str
+    ok: bool
+    status: str  # "OK" | "DEGRADED_DATA" | "GAP_EXCEEDS_WARMUP"
+    reason: str | None
+    perp_4h: tuple[Candle, ...]
+    spot_map: dict[int, Candle]
+    funding: tuple[FundingPoint, ...]
+    cold_start: bool
+    latest_close_ms: int | None
+    effective_prev_ms: int | None
+    first_unseen_idx: int
+    unseen_close_times: tuple[int, ...]
+    unseen_count: int
+    spot_4h: tuple[Candle, ...] = ()
+
+
+def _fail_validation(symbol: str, status: str, reason: str) -> DatasetValidationResult:
+    return DatasetValidationResult(
+        symbol=symbol,
+        ok=False,
+        status=status,
+        reason=reason,
+        perp_4h=(),
+        spot_map={},
+        funding=(),
+        cold_start=False,
+        latest_close_ms=None,
+        effective_prev_ms=None,
+        first_unseen_idx=0,
+        unseen_close_times=(),
+        unseen_count=0,
+        spot_4h=(),
+    )
+
+
+def _candles_match(a: Candle, b: Candle) -> bool:
+    if a.open_time_ms != b.open_time_ms or a.close_time_ms != b.close_time_ms:
+        return False
+    return (
+        math.isclose(a.open, b.open, rel_tol=0.0, abs_tol=1e-12)
+        and math.isclose(a.high, b.high, rel_tol=0.0, abs_tol=1e-12)
+        and math.isclose(a.low, b.low, rel_tol=0.0, abs_tol=1e-12)
+        and math.isclose(a.close, b.close, rel_tol=0.0, abs_tol=1e-12)
+        and math.isclose(a.volume, b.volume, rel_tol=0.0, abs_tol=1e-12)
+        and math.isclose(a.taker_buy_volume, b.taker_buy_volume, rel_tol=0.0, abs_tol=1e-12)
+    )
+
+
+def _dedupe_and_sort_candles(
+    candles: list[Candle] | tuple[Candle, ...],
+    *,
+    now_ms: int,
+    label: str,
+) -> tuple[tuple[Candle, ...], str | None]:
+    by_open: dict[int, Candle] = {}
+    for c in candles:
+        if int(c.close_time_ms) > int(now_ms):
+            continue
+        dur = int(c.close_time_ms) - int(c.open_time_ms)
+        if dur <= 0 or dur > FOUR_HOUR_MS:
+            return (), f"INVALID_{label}_DURATION"
+        if not (
+            math.isfinite(c.open)
+            and math.isfinite(c.high)
+            and math.isfinite(c.low)
+            and math.isfinite(c.close)
+            and math.isfinite(c.volume)
+            and math.isfinite(c.taker_buy_volume)
+            and c.open > 0.0
+            and c.low > 0.0
+            and c.close > 0.0
+            and c.high >= c.low
+            and c.volume >= 0.0
+        ):
+            return (), f"INVALID_{label}_VALUES"
+        key = int(c.open_time_ms)
+        prev = by_open.get(key)
+        if prev is not None and not _candles_match(prev, c):
+            return (), f"CONFLICTING_DUPLICATE_{label}"
+        by_open[key] = c
+    ordered = tuple(by_open[k] for k in sorted(by_open))
+    return ordered, None
+
+
+def validate_symbol_dataset(
+    symbol: str,
+    perp_4h: list[Candle] | tuple[Candle, ...],
+    spot_4h: list[Candle] | tuple[Candle, ...],
+    funding: list[FundingPoint] | tuple[FundingPoint, ...],
+    *,
+    prev_seen_ms: int | None,
+    now_ms: int,
+    max_catchup_bars: int = MAX_CATCHUP_BARS,
+    min_warmup_bars: int = 160,
+) -> DatasetValidationResult:
+    """Validate 4H perp, spot, and funding series for continuity, warmup bridge, and completeness."""
+    sym = str(symbol).upper()
+    perp_clean, perp_err = _dedupe_and_sort_candles(perp_4h, now_ms=now_ms, label="PERP")
+    if perp_err is not None:
+        return _fail_validation(sym, "DEGRADED_DATA", perp_err)
+    if not perp_clean:
+        return _fail_validation(sym, "DEGRADED_DATA", "EMPTY_PERP_4H")
+
+    prev_ms = int(prev_seen_ms) if prev_seen_ms is not None and int(prev_seen_ms) > 0 else None
+    latest_close_ms = int(perp_clean[-1].close_time_ms)
+
+    if prev_ms is not None:
+        if latest_close_ms < prev_ms - 1:
+            return _fail_validation(sym, "DEGRADED_DATA", "REGRESSED_PERP_FEED")
+        if latest_close_ms > prev_ms + 1:
+            missed_bars = math.floor((latest_close_ms - prev_ms) / FOUR_HOUR_MS)
+            if missed_bars > int(max_catchup_bars):
+                return _fail_validation(
+                    sym,
+                    "GAP_EXCEEDS_WARMUP",
+                    f"GAP_EXCEEDS_MAX_CATCHUP_BARS({missed_bars}>{max_catchup_bars})",
+                )
+
+    for idx in range(1, len(perp_clean)):
+        if int(perp_clean[idx].open_time_ms) - int(perp_clean[idx - 1].open_time_ms) != FOUR_HOUR_MS:
+            return _fail_validation(sym, "DEGRADED_DATA", "PERP_INTERIOR_BAR_HOLE")
+
+    cold_start = prev_ms is None
+    if prev_ms is None:
+        if len(perp_clean) < int(min_warmup_bars) + 1:
+            return _fail_validation(sym, "DEGRADED_DATA", "INSUFFICIENT_PERP_WARMUP")
+        first_unseen_idx = len(perp_clean) - 1
+        effective_prev_ms = int(perp_clean[-2].close_time_ms)
+        unseen_indices = (first_unseen_idx,)
+    elif abs(latest_close_ms - prev_ms) <= 1:
+        if len(perp_clean) < int(min_warmup_bars) + 1:
+            return _fail_validation(sym, "DEGRADED_DATA", "INSUFFICIENT_PERP_WARMUP")
+        first_unseen_idx = len(perp_clean)
+        effective_prev_ms = prev_ms
+        unseen_indices = ()
+    else:
+        if len(perp_clean) < int(min_warmup_bars) + 1:
+            return _fail_validation(sym, "DEGRADED_DATA", "INSUFFICIENT_PERP_WARMUP")
+        first_unseen_idx = next(
+            (i for i, c in enumerate(perp_clean) if int(c.close_time_ms) > prev_ms + 1),
+            len(perp_clean),
+        )
+        if first_unseen_idx < int(min_warmup_bars):
+            return _fail_validation(sym, "GAP_EXCEEDS_WARMUP", "INSUFFICIENT_WARMUP_BEFORE_UNSEEN")
+        if abs(int(perp_clean[first_unseen_idx - 1].close_time_ms) - prev_ms) > 1:
+            return _fail_validation(sym, "DEGRADED_DATA", "WATERMARK_BRIDGE_MISMATCH")
+        effective_prev_ms = prev_ms
+        unseen_indices = tuple(range(first_unseen_idx, len(perp_clean)))
+        if len(unseen_indices) > int(max_catchup_bars):
+            return _fail_validation(
+                sym,
+                "GAP_EXCEEDS_WARMUP",
+                f"GAP_EXCEEDS_MAX_CATCHUP_BARS({len(unseen_indices)}>{max_catchup_bars})",
+            )
+
+    spot_clean, spot_err = _dedupe_and_sort_candles(spot_4h, now_ms=now_ms, label="SPOT")
+    if spot_err is not None:
+        return _fail_validation(sym, "DEGRADED_DATA", spot_err)
+    if len(spot_clean) < int(min_warmup_bars) + 1:
+        return _fail_validation(sym, "DEGRADED_DATA", "INSUFFICIENT_SPOT_WARMUP")
+    spot_map = {int(c.open_time_ms): c for c in spot_clean}
+    for idx in unseen_indices:
+        if int(perp_clean[idx].open_time_ms) not in spot_map:
+            return _fail_validation(sym, "DEGRADED_DATA", "MISSING_SPOT_UNSEEN_BAR")
+
+    funding_by_ts: dict[int, FundingPoint] = {}
+    for fp in funding:
+        t_ms = int(fp.funding_time_ms)
+        if t_ms > int(now_ms):
+            continue
+        if not math.isfinite(fp.funding_rate):
+            return _fail_validation(sym, "DEGRADED_DATA", "INVALID_FUNDING_RATE")
+        prev_fp = funding_by_ts.get(t_ms)
+        if prev_fp is not None and not math.isclose(prev_fp.funding_rate, fp.funding_rate, rel_tol=0.0, abs_tol=1e-12):
+            return _fail_validation(sym, "DEGRADED_DATA", "CONFLICTING_DUPLICATE_FUNDING")
+        funding_by_ts[t_ms] = fp
+    if not funding_by_ts:
+        return _fail_validation(sym, "DEGRADED_DATA", "EMPTY_FUNDING")
+    funding_clean = tuple(funding_by_ts[k] for k in sorted(funding_by_ts))
+    if (latest_close_ms - int(funding_clean[-1].funding_time_ms)) > 16 * 3_600_000:
+        return _fail_validation(sym, "DEGRADED_DATA", "STALE_FUNDING")
+    span_hours = max(0.0, (latest_close_ms - int(perp_clean[0].open_time_ms)) / 3_600_000.0)
+    min_funding = max(1, int(span_hours / 8.0 * 0.65))
+    if len(funding_clean) < min_funding:
+        return _fail_validation(sym, "DEGRADED_DATA", "TRUNCATED_FUNDING")
+
+    unseen_close_times = tuple(int(perp_clean[idx].close_time_ms) for idx in unseen_indices)
+    return DatasetValidationResult(
+        symbol=sym,
+        ok=True,
+        status="OK",
+        reason=None,
+        perp_4h=perp_clean,
+        spot_map=spot_map,
+        funding=funding_clean,
+        cold_start=cold_start,
+        latest_close_ms=latest_close_ms,
+        effective_prev_ms=effective_prev_ms,
+        first_unseen_idx=first_unseen_idx,
+        unseen_close_times=unseen_close_times,
+        unseen_count=len(unseen_close_times),
+        spot_4h=spot_clean,
+    )
 
 DEFAULT_EXCHANGE_FILTERS: dict[str, dict[str, Any]] = {
     "BTCUSDT": {"stepSize": "0.001", "minQty": "0.001", "minNotional": 50.0},
@@ -213,20 +437,35 @@ def fetch_exchange_filters(
     *,
     cache_path: Path | None = None,
     ttl_sec: float = 86_400.0,
+    meta_out: dict[str, Any] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """
     Fetch Binance USDⓈ-M Futures `/fapi/v1/exchangeInfo` LOT_SIZE & MIN_NOTIONAL filters
-    with local 24h cache and Binance 2026 conservative floors.
+    with local 24h cache, stale-cache fallback, and Binance 2026 conservative floors.
     """
     wanted = {str(s).upper() for s in symbols} if symbols else set(DEFAULT_EXCHANGE_FILTERS.keys())
     now_s = time.time()
+    stale_filters: dict[str, dict[str, Any]] | None = None
+    stale_fetched_at: float | None = None
     if cache_path is not None and cache_path.is_file():
         try:
             cached = json.loads(cache_path.read_text(encoding="utf-8"))
             fetched_at = float(cached.get("fetched_at_epoch_sec", 0.0) or 0.0)
             filters_map = cached.get("filters") or {}
-            if (now_s - fetched_at) < ttl_sec and all(sym in filters_map for sym in wanted):
-                return {sym: dict(filters_map[sym]) for sym in wanted}
+            if all(sym in filters_map for sym in wanted):
+                candidate = {sym: dict(filters_map[sym]) for sym in wanted}
+                if (now_s - fetched_at) < ttl_sec:
+                    if meta_out is not None:
+                        meta_out.update(
+                            {
+                                "source": "cache",
+                                "fetched_at_epoch_sec": fetched_at,
+                                "error": None,
+                            }
+                        )
+                    return candidate
+                stale_filters = candidate
+                stale_fetched_at = fetched_at
         except Exception:
             pass
 
@@ -236,10 +475,12 @@ def fetch_exchange_filters(
     }
     try:
         info = _http_get_json(f"{FAPI_BASE}/fapi/v1/exchangeInfo", timeout=15, retries=2)
+        matched: set[str] = set()
         for sym_row in info.get("symbols") or []:
             sym = str(sym_row.get("symbol", "")).upper()
             if sym not in wanted:
                 continue
+            matched.add(sym)
             cur = dict(parsed[sym])
             for flt in sym_row.get("filters") or []:
                 ftype = str(flt.get("filterType", ""))
@@ -250,15 +491,41 @@ def fetch_exchange_filters(
                     ex_notional = float(flt.get("notional") or 0.0)
                     cur["minNotional"] = max(float(cur["minNotional"]), ex_notional)
             parsed[sym] = cur
+        missing_syms = sorted(wanted - matched)
+        if missing_syms:
+            raise ValueError(f"exchangeInfo missing symbols: {missing_syms}")
         if cache_path is not None:
-            cache_path.parent.mkdir(parents=True, exist_ok=True)
-            cache_path.write_text(
-                json.dumps({"fetched_at_epoch_sec": now_s, "filters": parsed}, indent=2),
-                encoding="utf-8",
+            atomic_write_json(cache_path, {"fetched_at_epoch_sec": now_s, "filters": parsed}, indent=2)
+        if meta_out is not None:
+            meta_out.update(
+                {
+                    "source": "live",
+                    "fetched_at_epoch_sec": now_s,
+                    "error": None,
+                }
             )
-    except Exception:
-        pass
-    return parsed
+        return parsed
+    except Exception as exc:
+        err_msg = _scrub_error(exc)
+        if stale_filters is not None:
+            if meta_out is not None:
+                meta_out.update(
+                    {
+                        "source": "stale_cache",
+                        "fetched_at_epoch_sec": stale_fetched_at,
+                        "error": err_msg,
+                    }
+                )
+            return stale_filters
+        if meta_out is not None:
+            meta_out.update(
+                {
+                    "source": "default_fallback",
+                    "fetched_at_epoch_sec": None,
+                    "error": err_msg,
+                }
+            )
+        return parsed
 
 
 def load_or_download_dataset(
