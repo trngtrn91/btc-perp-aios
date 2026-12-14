@@ -964,7 +964,8 @@ class TestAtomicCycleWiringAndTier2(unittest.TestCase):
                 finally:
                     db.close()
 
-                # Clean retry on the same bar MUST succeed cleanly with exact 1 close and post-commit JSON
+                # Clean retry on the same bar MUST succeed cleanly with exact 1 close, post-commit JSON,
+                # and recovery paper_bar_audits soak_status == 'PASS'
                 summary = paper_loop.run_paper_cycle(
                     allow_dirty=True,
                     repo_root=repo_root,
@@ -973,6 +974,15 @@ class TestAtomicCycleWiringAndTier2(unittest.TestCase):
                 )
                 self.assertEqual(len(summary["closed_now"]), 1)
                 self.assertTrue((data_dir / "paper_state.json").is_file())
+                db_recovered = StateDB(db_path)
+                try:
+                    rec_audit = db_recovered.load_latest_bar_audit("v3.5-cta-core-h1")
+                    assert rec_audit is not None
+                    self.assertEqual(rec_audit["soak_status"], "PASS")
+                finally:
+                    db_recovered.close()
+                rec_reader = ReadOnlyCoreReader(db_path, core_data_dir=data_dir)
+                self.assertEqual(rec_reader.load_playbook_telemetry("v3.5-cta-core-h1")["soak_status"], "PASS")
 
                 # Repeat run with altered live quotes MUST be a clean idempotent no-op
                 alt_tickers = {s: {"last_price": float(v["last_price"]) + 50.0, "price_change_pct_24h": 5.0} for s, v in tickers.items()}
@@ -1189,6 +1199,447 @@ class TestAtomicCycleWiringAndTier2(unittest.TestCase):
                         paper_loop.main()
                     self.assertNotEqual(both_fail_exit.exception.code, 0)
                 self.assertIn("tier2_audit_write_failed", stderr_buf.getvalue())
+
+    def test_transaction_commit_failure_clears_tx_and_caught_inner_abort_raises(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = StateDB(Path(tmp) / "tx_hardening.sqlite")
+            try:
+                # 1) Caught inner transaction failure inside outer tx must roll back AND raise RuntimeError
+                db.save_paper_state(
+                    {
+                        "strategy_version": "v3.5-cta-core-h1",
+                        "mode": "PAPER",
+                        "initial_equity_usdt": 10000.0,
+                        "equity_usdt": 10000.0,
+                        "open_positions": {},
+                        "closed_count": 0,
+                        "closed_trades": [],
+                    },
+                    account_key="v3.5-cta-core-h1",
+                )
+                with self.assertRaises(RuntimeError) as inner_ctx:
+                    with db.transaction():
+                        db.save_paper_state(
+                            {
+                                "strategy_version": "v3.5-cta-core-h1",
+                                "mode": "PAPER",
+                                "initial_equity_usdt": 10000.0,
+                                "equity_usdt": 15000.0,
+                                "open_positions": {},
+                                "closed_count": 0,
+                                "closed_trades": [],
+                            },
+                            account_key="v3.5-cta-core-h1",
+                        )
+                        try:
+                            with db.transaction():
+                                raise ValueError("inner failure caught silently")
+                        except ValueError:
+                            pass
+                self.assertIn("inner transaction failure", str(inner_ctx.exception))
+                self.assertFalse(db.conn.in_transaction)
+                self.assertEqual(db.load_paper_state("v3.5-cta-core-h1")["equity_usdt"], 10000.0)  # type: ignore[index]
+
+                # 2) Failed COMMIT must roll back and leave conn.in_transaction == False so Tier-2 can execute
+                class _FailCommitConn:
+                    def __init__(self, real_conn: sqlite3.Connection) -> None:
+                        self._real = real_conn
+
+                    def execute(self, sql: str, *args: Any, **kwargs: Any) -> Any:
+                        if sql.strip().upper() == "COMMIT":
+                            raise sqlite3.OperationalError("simulated SQLITE_BUSY on COMMIT")
+                        return self._real.execute(sql, *args, **kwargs)
+
+                    def __getattr__(self, name: str) -> Any:
+                        return getattr(self._real, name)
+
+                real_conn = db.conn
+                db.conn = _FailCommitConn(real_conn)  # type: ignore[assignment]
+                try:
+                    with self.assertRaises(sqlite3.OperationalError):
+                        with db.transaction():
+                            db.save_paper_state(
+                                {
+                                    "strategy_version": "v3.5-cta-core-h1",
+                                    "mode": "PAPER",
+                                    "initial_equity_usdt": 10000.0,
+                                    "equity_usdt": 19999.0,
+                                    "open_positions": {},
+                                    "closed_count": 0,
+                                    "closed_trades": [],
+                                },
+                                account_key="v3.5-cta-core-h1",
+                            )
+                finally:
+                    db.conn = real_conn
+
+                self.assertFalse(db.conn.in_transaction)
+                self.assertEqual(db.load_paper_state("v3.5-cta-core-h1")["equity_usdt"], 10000.0)  # type: ignore[index]
+                # Tier-2 failure audit must succeed cleanly right after COMMIT failure
+                cid = db.record_cycle_failure_audit(
+                    account_key="v3.5-cta-core-h1",
+                    scanned_at_utc="2026-12-14T00:05:00+00:00",
+                    bar_close_ms=1_764_216_000_000,
+                    strategy_version="v3.5-cta-core-h1",
+                    git_sha="abc",
+                    working_tree_status="clean",
+                    allow_dirty=False,
+                    config_hash="cfg",
+                    code_hash="code",
+                    equity_usdt=10000.0,
+                    macro_regime="ALLOW",
+                    cb_locked=False,
+                    cb_reason=None,
+                    open_positions_count=0,
+                    errors=["simulated SQLITE_BUSY on COMMIT"],
+                )
+                self.assertGreater(cid, 0)
+            finally:
+                db.close()
+
+    def test_partial_fetch_recovery_same_bar_does_not_conflict_and_settles_remaining_symbol(self) -> None:
+        datasets, bar_ms = self._build_stopout_datasets()
+        prev_bar_ms = datasets["BTCUSDT"]["perp"][-2].close_time_ms
+        # Move the open position onto SOLUSDT so SOLUSDT settles when recovered on Run 2
+        tickers = {s: {"last_price": float(datasets[s]["perp"][-1].close), "price_change_pct_24h": 0.0} for s in datasets}
+        books = {
+            s: {
+                "bid_price": float(datasets[s]["perp"][-1].close) * 0.9999,
+                "ask_price": float(datasets[s]["perp"][-1].close) * 1.0001,
+                "mid_price": float(datasets[s]["perp"][-1].close),
+            }
+            for s in datasets
+        }
+        # Force SOLUSDT stop-out on bar_ms while BTCUSDT stays flat
+        datasets["BTCUSDT"]["perp"][-1] = Candle(
+            open_time_ms=datasets["BTCUSDT"]["perp"][-1].open_time_ms,
+            close_time_ms=bar_ms,
+            open=90000.0,
+            high=90050.0,
+            low=89950.0,
+            close=90000.0,
+            volume=1000.0,
+            taker_buy_volume=500.0,
+        )
+        sol_last = datasets["SOLUSDT"]["perp"][-1]
+        datasets["SOLUSDT"]["perp"][-1] = Candle(
+            open_time_ms=sol_last.open_time_ms,
+            close_time_ms=bar_ms,
+            open=100.0,
+            high=100.5,
+            low=90.0,
+            close=92.0,
+            volume=5000.0,
+            taker_buy_volume=1000.0,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / "data"
+            cache_dir = data_dir / "cache"
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            db_path = data_dir / "state.sqlite"
+            db = StateDB(db_path)
+            try:
+                sol_pos = _sample_pos("SOLUSDT")
+                sol_pos["opened_at_ms"] = prev_bar_ms - 14_400_000
+                sol_pos["entry"] = 100.0
+                sol_pos["qty"] = 50.0
+                sol_pos["notional"] = 5000.0
+                sol_pos["trail_stop"] = 95.0
+                sol_pos["extreme"] = 101.0
+                sol_pos["est_liq_price"] = 85.0
+                db.save_paper_state(
+                    {
+                        "strategy_version": "v3.5-cta-core-h1",
+                        "mode": "PAPER",
+                        "initial_equity_usdt": 10000.0,
+                        "equity_usdt": 10000.0,
+                        "peak_mtm_equity": 10000.0,
+                        "mtm_dd_pct": 0.0,
+                        "h1_tier": "NORMAL_5PCT",
+                        "active_risk_pct": 5.0,
+                        "open_positions": {"SOLUSDT": sol_pos},
+                        "week_counts": {},
+                        "closed_count": 0,
+                        "closed_trades": [],
+                        "last_bar_ms_by_symbol": {"BTCUSDT": prev_bar_ms, "SOLUSDT": prev_bar_ms},
+                    },
+                    account_key="v3.5-cta-core-h1",
+                )
+            finally:
+                db.close()
+
+            fail_sol = {"flag": True}
+
+            def flaky_klines(sym: str, interval: str, days: int = 35, market: str = "perp", end_time_ms: int | None = None):
+                if fail_sol["flag"] and sym == "SOLUSDT":
+                    raise RuntimeError("transient timeout on SOLUSDT")
+                return datasets[sym]["perp"] if market == "perp" else datasets[sym]["spot"]
+
+            repo_root = Path(__file__).resolve().parent.parent
+            with (
+                patch.object(paper_loop, "DATA_DIR", data_dir),
+                patch.object(paper_loop, "CACHE_DIR", cache_dir),
+                patch.object(paper_loop, "PAPER_STATE_PATH", data_dir / "paper_state.json"),
+                patch.object(paper_loop, "require_clean_working_tree", return_value={"status": "clean"}),
+                patch.object(paper_loop, "get_git_sha", return_value="testsha"),
+                patch.object(paper_loop, "compute_code_hash", return_value="c" * 64),
+                patch.object(paper_loop, "fetch_perp_24hr_tickers", return_value=tickers),
+                patch.object(paper_loop, "fetch_perp_book_tickers", return_value=books),
+                patch.object(paper_loop, "fetch_klines", side_effect=flaky_klines),
+                patch.object(
+                    paper_loop,
+                    "fetch_funding_history",
+                    side_effect=lambda sym, days=60, end_time_ms=None: datasets[sym]["funding"],
+                ),
+            ):
+                # Run 1: partial fetch (5/6 succeed, SOLUSDT fails) -> must NOT lock bar_ms as COMPLETED
+                res1 = paper_loop.run_paper_cycle(
+                    allow_dirty=True,
+                    repo_root=repo_root,
+                    profile_name="v3.5-cta-core-h1",
+                    max_entry_bar_age_sec=None,
+                )
+                self.assertEqual(res1["closed_now"], [])
+                self.assertEqual(res1["open_positions"], ["SOLUSDT"])
+
+                # Run 2: SOLUSDT recovers on the SAME bar_ms -> must NOT raise CycleIdempotencyConflictError
+                fail_sol["flag"] = False
+                res2 = paper_loop.run_paper_cycle(
+                    allow_dirty=True,
+                    repo_root=repo_root,
+                    profile_name="v3.5-cta-core-h1",
+                    max_entry_bar_age_sec=None,
+                )
+                self.assertEqual(len(res2["closed_now"]), 1)
+                self.assertEqual(res2["closed_now"][0]["symbol"], "SOLUSDT")
+                self.assertEqual(res2["open_positions"], [])
+
+                # Run 3: full synchronized repeat -> clean idempotent NOOP
+                res3 = paper_loop.run_paper_cycle(
+                    allow_dirty=True,
+                    repo_root=repo_root,
+                    profile_name="v3.5-cta-core-h1",
+                    max_entry_bar_age_sec=None,
+                )
+                self.assertTrue(res3.get("idempotent_noop"))
+                self.assertEqual(res3["closed_now"], [])
+
+    def test_tier2_failure_selects_fatal_error_redacts_secrets_and_preserves_cb_lock(self) -> None:
+        datasets, bar_ms = self._build_stopout_datasets()
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / "data"
+            cache_dir = data_dir / "cache"
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            db_path = data_dir / "state.sqlite"
+            db = StateDB(db_path)
+            try:
+                account_key = "v3.5-cta-core-h1"
+                cb = CircuitBreaker(db, daily_dd_limit_pct=3.0, max_consecutive_losses=2, account_key=account_key)
+                cb.record_trade_result(bar_ms, 10000.0, -500.0)
+                locked, _ = cb.is_locked(bar_ms, 9500.0)
+                self.assertTrue(locked)
+                state = paper_loop._default_paper_state(account_key, active_risk_pct=1.0)
+                state["equity_usdt"] = 9500.0
+                fatal_exc = RuntimeError(
+                    "webhook POST https://hooks.example.com/notify?token=supersecret99 failed Bearer abcd1234efgh5678"
+                )
+                paper_loop._record_tier2_failure(
+                    db,
+                    account_key=account_key,
+                    scanned_at_utc="2025-11-27T04:05:00+00:00",
+                    bar_close_ms=bar_ms,
+                    strategy_version=account_key,
+                    git_sha="abc",
+                    working_tree_status="clean",
+                    allow_dirty=False,
+                    config_hash="cfg",
+                    code_hash="code",
+                    state=state,
+                    macro_regime="ALLOW",
+                    errors=["live_tickers: harmless transient warning", f"{account_key}: {fatal_exc}"],
+                    exc=fatal_exc,
+                    cb_locked=True,
+                    cb_reason="DAILY_DD_LIMIT",
+                )
+                failed = db.list_paper_events(event_type="paper.cycle.failed.v1")
+                self.assertEqual(len(failed), 1)
+                msg = failed[0]["payload"]["error_message"]
+                self.assertNotIn("harmless transient warning", msg)
+                self.assertNotIn("supersecret99", msg)
+                self.assertNotIn("abcd1234efgh5678", msg)
+                self.assertIn("[REDACTED]", msg)
+
+                audit = db.load_latest_bar_audit(account_key)
+                assert audit is not None
+                self.assertEqual(audit["soak_status"], "ERROR")
+                self.assertEqual(audit["cb_locked"], 1)
+                self.assertEqual(audit["cb_reason"], "DAILY_DD_LIMIT")
+
+                # Verify stderr fallback also redacts sensitive tokens when DB write raises
+                stderr_buf = io.StringIO()
+                with (
+                    patch.object(db, "record_cycle_failure_audit", side_effect=OSError("bot 123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef12")),
+                    redirect_stderr(stderr_buf),
+                ):
+                    paper_loop._record_tier2_failure(
+                        db,
+                        account_key=account_key,
+                        scanned_at_utc="2025-11-27T04:06:00+00:00",
+                        bar_close_ms=bar_ms,
+                        strategy_version=account_key,
+                        git_sha="abc",
+                        working_tree_status="clean",
+                        allow_dirty=False,
+                        config_hash="cfg",
+                        code_hash="code",
+                        state=state,
+                        macro_regime="ALLOW",
+                        errors=[f"{account_key}: {fatal_exc}"],
+                        exc=fatal_exc,
+                    )
+                err_out = stderr_buf.getvalue()
+                self.assertIn("tier2_audit_write_failed", err_out)
+                self.assertNotIn("supersecret99", err_out)
+                self.assertNotIn("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef12", err_out)
+            finally:
+                db.close()
+
+    def test_paper_events_position_lifecycle_linkage_and_soak_kill_transition(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = StateDB(Path(tmp) / "events_lifecycle.sqlite")
+            try:
+                account_key = "cta-s2-500"
+                opened_ms = 1_764_201_600_000
+                bar_close_1 = 1_764_216_000_000
+                bar_close_2 = 1_764_230_400_000
+
+                # Whitespace idempotency_key must be rejected
+                with self.assertRaises(ValueError):
+                    db.append_paper_event(
+                        PaperEvent(
+                            event_type="paper.cycle.failed.v1",
+                            aggregate_type="paper_cycle",
+                            aggregate_id=f"{account_key}:{bar_close_1}",
+                            occurred_at_utc=datetime(2025, 11, 27, 4, 0, tzinfo=timezone.utc),
+                            source="engine.paper_loop",
+                            actor="system",
+                            idempotency_key="   ",
+                            payload={
+                                "account_key": account_key,
+                                "bar_close_ms": bar_close_1,
+                                "error_stage": "tier1_cycle",
+                                "error_class": "RuntimeError",
+                                "error_message": "x",
+                                "rollback_confirmed": True,
+                            },
+                        )
+                    )
+
+                # Lifecycle emission across opened -> pyramid_filled -> closed + initial SOAK_KILL_TRIGGERED
+                state = {
+                    "equity_usdt": 520.0,
+                    "active_risk_pct": 1.5,
+                    "open_positions": {
+                        "BTCUSDT": {
+                            "symbol": "BTCUSDT",
+                            "sleeve": "CTA",
+                            "direction": "LONG",
+                            "entry": 90000.0,
+                            "qty": 0.01,
+                            "trail_stop": 88000.0,
+                            "risk_usdt": 7.5,
+                            "opened_at_ms": opened_ms,
+                        }
+                    },
+                }
+                paper_loop._emit_cycle_tier1_events(
+                    db,
+                    account_key=account_key,
+                    strategy_version=account_key,
+                    bar_close_ms=bar_close_1,
+                    closed_bar_digest="d1" * 32,
+                    state=state,
+                    cycle_res={
+                        "new_entries": [{"symbol": "BTCUSDT", "sleeve": "CTA"}],
+                        "pyramid_fills": [
+                            {
+                                "pos_key": "BTCUSDT",
+                                "symbol": "BTCUSDT",
+                                "leg_num": 2,
+                                "fill_px": 92000.0,
+                                "new_qty": 0.016,
+                                "legs_filled": 2,
+                                "opened_at_ms": opened_ms,
+                            }
+                        ],
+                        "closed_now": [
+                            {
+                                "trade_id": "paper_0001",
+                                "symbol": "BTCUSDT",
+                                "sleeve": "CTA",
+                                "direction": "LONG",
+                                "exit_reason": "TRAIL_STOP",
+                                "opened_at_ms": opened_ms,
+                                "closed_at_ms": bar_close_1,
+                                "net_pnl": 20.0,
+                                "net_r": 2.67,
+                                "equity_after": 520.0,
+                            }
+                        ],
+                        "cb_locked": False,
+                        "h1_tier": "NORMAL_5PCT",
+                        "active_risk_pct": 1.5,
+                        "soak_status": "KILL_TRIGGERED",
+                        "soak_reason": "MTM_DD_BREACH",
+                    },
+                    prev_h1_tier="NORMAL_5PCT",
+                    prev_cb_locked=False,
+                    macro_regime="ALLOW",
+                    now_utc=datetime(2025, 11, 27, 4, 5, tzinfo=timezone.utc),
+                    prev_soak_status="PASS",
+                )
+
+                agg_events = db.list_paper_aggregate_events(
+                    "paper_position", f"{account_key}:BTCUSDT:{opened_ms}"
+                )
+                self.assertEqual(
+                    [e["event_type"] for e in agg_events],
+                    [
+                        "paper.position.opened.v1",
+                        "paper.position.pyramid_filled.v1",
+                        "paper.position.closed.v1",
+                    ],
+                )
+                self.assertEqual(len(db.list_paper_events(event_type="paper.risk.guard_triggered.v1")), 1)
+
+                # Subsequent bar while still KILL_TRIGGERED MUST NOT re-emit SOAK_KILL_TRIGGERED
+                paper_loop._emit_cycle_tier1_events(
+                    db,
+                    account_key=account_key,
+                    strategy_version=account_key,
+                    bar_close_ms=bar_close_2,
+                    closed_bar_digest="d2" * 32,
+                    state={"equity_usdt": 520.0, "active_risk_pct": 1.5, "open_positions": {}},
+                    cycle_res={
+                        "new_entries": [],
+                        "pyramid_fills": [],
+                        "closed_now": [],
+                        "cb_locked": False,
+                        "h1_tier": "NORMAL_5PCT",
+                        "active_risk_pct": 1.5,
+                        "soak_status": "KILL_TRIGGERED",
+                        "soak_reason": "MTM_DD_BREACH",
+                    },
+                    prev_h1_tier="NORMAL_5PCT",
+                    prev_cb_locked=False,
+                    macro_regime="ALLOW",
+                    now_utc=datetime(2025, 11, 27, 8, 5, tzinfo=timezone.utc),
+                    prev_soak_status="KILL_TRIGGERED",
+                )
+                self.assertEqual(len(db.list_paper_events(event_type="paper.risk.guard_triggered.v1")), 1)
+            finally:
+                db.close()
 
 
 if __name__ == "__main__":

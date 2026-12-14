@@ -5,7 +5,7 @@
   "roadmap": "docs/roadmap/MASTER_ROADMAP.md",
   "branch": "feat/paper-trading-integrity",
   "worktree": "../btc-perp-aios-paper-trading-integrity",
-  "status": "ready-for-review",
+  "status": "reviewed-and-verified",
   "verified_preconditions": {
     "advisor_realized_pnl_snapshot_wired_in_paper_loop": false,
     "advisor_realized_pnl_note": "Verified zero references to advisor_realized_pnl_snapshot or advisor.sqlite in engine/execution/paper_loop.py on origin/main (sum_advisor_realized_pnl exists only in advisor/storage.py:2161). If shared-pool Advisor PnL snapshots are ever wired later, they MUST be excluded from the (account_key, bar_close_ms) closed-bar conflict digest so manual Advisor closes mid-window never trigger false conflicts.",

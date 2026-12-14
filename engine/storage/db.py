@@ -105,7 +105,9 @@ _PAPER_SECRET_KEY_TOKENS = frozenset(
 _PAPER_SENSITIVE_VALUE_PATTERNS = (
     re.compile(r"(?i)\b(?:bearer|bot)\s+[a-z0-9._:-]{12,}"),
     re.compile(r"\bsk-[a-zA-Z0-9_-]{12,}"),
-    re.compile(r"https?://\S*(?:token|secret|key|auth)="),
+    re.compile(r"(?i)https?://\S*(?:token|secret|key|auth)=\S*"),
+    re.compile(r"\b\d{7,12}:[A-Za-z0-9_-]{30,}\b"),
+    re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"),
 )
 
 
@@ -149,7 +151,10 @@ def _parse_iso_utc(raw: str) -> str:
 
 
 def _sanitize_error_str(raw: str, max_len: int = 240) -> str:
-    cleaned = re.sub(r"[\r\n\t]+", " ", str(raw)).strip()
+    text = str(raw)
+    for pat in _PAPER_SENSITIVE_VALUE_PATTERNS:
+        text = pat.sub("[REDACTED]", text)
+    cleaned = re.sub(r"[\r\n\t]+", " ", text).strip()
     return cleaned[:max_len] if len(cleaned) > max_len else cleaned
 
 
@@ -495,7 +500,6 @@ class StateDB:
             current_ver = int(self.conn.execute("PRAGMA user_version").fetchone()[0])
             if current_ver < STATEDB_SCHEMA_VERSION:
                 self._migrate_schema()
-                self.conn.execute(f"PRAGMA user_version = {STATEDB_SCHEMA_VERSION}")
             self.conn.execute("PRAGMA foreign_keys=ON;")
         except Exception:
             self.conn.close()
@@ -510,9 +514,11 @@ class StateDB:
         elif self._tx_aborted:
             raise RuntimeError("Cannot enter nested transaction after inner rollback")
         self._tx_depth += 1
+        exc_raised = False
         try:
             yield
         except BaseException:
+            exc_raised = True
             self._tx_aborted = True
             if self._tx_depth == 1 and self.conn.in_transaction:
                 self.conn.execute("ROLLBACK")
@@ -520,12 +526,20 @@ class StateDB:
         finally:
             self._tx_depth -= 1
             if self._tx_depth == 0:
-                if self._tx_aborted:
+                aborted = self._tx_aborted
+                self._tx_aborted = False
+                if aborted:
                     if self.conn.in_transaction:
                         self.conn.execute("ROLLBACK")
+                    if not exc_raised:
+                        raise RuntimeError("Outer transaction rolled back due to inner transaction failure")
                 elif self.conn.in_transaction:
-                    self.conn.execute("COMMIT")
-                self._tx_aborted = False
+                    try:
+                        self.conn.execute("COMMIT")
+                    except BaseException:
+                        if self.conn.in_transaction:
+                            self.conn.execute("ROLLBACK")
+                        raise
 
     def _migrate_schema(self) -> None:
         with self.transaction():
@@ -760,11 +774,12 @@ class StateDB:
                         ),
                     )
 
-        fk_violations = self.conn.execute("PRAGMA foreign_key_check").fetchall()
-        if fk_violations:
-            raise RuntimeError(
-                f"Foreign key check failed during StateDB migration: {[tuple(r) for r in fk_violations]}"
-            )
+            fk_violations = self.conn.execute("PRAGMA foreign_key_check").fetchall()
+            if fk_violations:
+                raise RuntimeError(
+                    f"Foreign key check failed during StateDB migration: {[tuple(r) for r in fk_violations]}"
+                )
+            self.conn.execute(f"PRAGMA user_version = {STATEDB_SCHEMA_VERSION}")
 
     def close(self) -> None:
         self.conn.close()
@@ -1359,6 +1374,7 @@ class StateDB:
         filter_skips: dict[str, Any] | None = None,
         error_stage: str = "tier1_cycle",
         error_class: str = "CycleError",
+        error_message: str | None = None,
     ) -> int:
         """Persist Tier-2 failure observability after Tier-1 rollback (never inside active Tier-1 tx)."""
         if self._tx_depth > 0 or self.conn.in_transaction:
@@ -1367,7 +1383,8 @@ class StateDB:
             )
         audit_bar_ms = int(bar_close_ms or 0)
         occurred_dt = datetime.fromisoformat(str(scanned_at_utc).replace("Z", "+00:00"))
-        err_msg = _sanitize_error_str(errors[0] if errors else "cycle failed") or "cycle failed"
+        raw_err = error_message if error_message is not None else (errors[-1] if errors else "cycle failed")
+        err_msg = _sanitize_error_str(raw_err) or "cycle failed"
         with self.transaction():
             cycle_id = self.record_paper_cycle(
                 {
@@ -1458,6 +1475,8 @@ class StateDB:
             raise ValueError("source must be non-empty")
         if not event.actor or not str(event.actor).strip():
             raise ValueError("actor must be non-empty")
+        if event.idempotency_key is not None and not str(event.idempotency_key).strip():
+            raise ValueError("idempotency_key must be non-empty when provided")
         uuid.UUID(str(event.event_id))
         occ_iso = _normalize_utc(event.occurred_at_utc)
         rec_iso = datetime.now(tz=timezone.utc).isoformat()

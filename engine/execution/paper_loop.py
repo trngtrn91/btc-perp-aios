@@ -41,7 +41,7 @@ from engine.providers.binance_rest import (
 )
 from engine.reporting.sheets_reporter import SheetsReporter
 from engine.storage.atomic import atomic_write_json
-from engine.storage.db import CycleIdempotencyConflictError, PaperEvent, StateDB
+from engine.storage.db import CycleIdempotencyConflictError, PaperEvent, StateDB, _sanitize_error_str
 from engine.storage.locks import LockAcquisitionError, execution_lock
 from engine.strategy.h1_risk import (
     DEFAULT_H1_CONFIG,
@@ -107,7 +107,7 @@ def compute_closed_bar_digest(
     funding_lookback_ms: int = 30 * 86_400_000,
 ) -> str:
     """
-    Deterministic SHA-256 digest of closed OHLCV bars and funding <= `bar_close_ms`.
+    Deterministic SHA-256 digest of closed OHLCV bars (perp + spot) and funding <= `bar_close_ms`.
     Explicitly excludes transient live_tickers, book_tickers, now_utc, and external snapshots.
     """
     target_ms = int(bar_close_ms)
@@ -116,13 +116,12 @@ def compute_closed_bar_digest(
     for sym in sorted(set(str(s) for s in universe)):
         ds = symbol_datasets.get(sym)
         if not ds:
-            per_symbol_facts.append([sym, None, []])
+            per_symbol_facts.append([sym, None, None, []])
             continue
-        perp_rows = [
-            c
-            for c in (ds.get("perp") or [])
-            if int(c.close_time_ms) <= target_ms
-        ][-25:]
+        perp_rows = sorted(
+            (c for c in (ds.get("perp") or []) if int(c.close_time_ms) <= target_ms),
+            key=lambda x: int(x.close_time_ms),
+        )[-25:]
         perp_norm = [
             [
                 sym,
@@ -133,7 +132,21 @@ def compute_closed_bar_digest(
                 f"{float(c.close):.8f}",
                 f"{float(c.volume):.8f}",
             ]
-            for c in sorted(perp_rows, key=lambda x: int(x.close_time_ms))
+            for c in perp_rows
+        ]
+        spot_rows = sorted(
+            (c for c in (ds.get("spot") or []) if int(c.close_time_ms) <= target_ms),
+            key=lambda x: int(x.close_time_ms),
+        )[-25:]
+        spot_norm = [
+            [
+                sym,
+                int(c.close_time_ms),
+                f"{float(c.close):.8f}",
+                f"{float(c.volume):.8f}",
+                f"{float(getattr(c, 'taker_buy_volume', 0.0)):.8f}",
+            ]
+            for c in spot_rows
         ]
         fr_rows = sorted(
             (
@@ -147,7 +160,7 @@ def compute_closed_bar_digest(
             [int(fp.funding_time_ms), f"{float(fp.funding_rate):.10f}"]
             for fp in fr_rows
         ]
-        per_symbol_facts.append([sym, perp_norm, fr_norm])
+        per_symbol_facts.append([sym, perp_norm, spot_norm, fr_norm])
 
     canonical = json.dumps(
         {"bar_close_ms": target_ms, "symbols": per_symbol_facts},
@@ -1159,6 +1172,91 @@ def _latest_closed_bar_ms(
     return best
 
 
+def _synchronized_settled_bar_ms(
+    symbol_datasets: dict[str, dict[str, Any]],
+    universe: Sequence[str],
+) -> int | None:
+    """
+    Return the shared `close_time_ms` ONLY when every symbol in `universe` has
+    >=161 warmup bars closing on the exact same bar timestamp. Otherwise return None
+    so partial fetches or candle-close staggers never lock full-bar settlement early.
+    """
+    syms = list(dict.fromkeys(str(s) for s in universe))
+    if not syms:
+        return None
+    close_times: list[int] = []
+    for sym in syms:
+        ds = symbol_datasets.get(sym)
+        if not ds:
+            return None
+        perp = ds.get("perp") or []
+        if len(perp) < 161:
+            return None
+        close_times.append(int(perp[-1].close_time_ms))
+    first = close_times[0]
+    if any(ct != first for ct in close_times):
+        return None
+    return first
+
+
+def _safe_cb_status(
+    cb: CircuitBreaker | None,
+    ts_ms: int,
+    equity_usdt: float,
+    *,
+    fallback: tuple[bool, str | None] = (False, None),
+) -> tuple[bool, str | None]:
+    if cb is None:
+        return fallback
+    try:
+        return cb.is_locked(int(ts_ms), float(equity_usdt))
+    except Exception:
+        return fallback
+
+
+def _record_noop_cycle(
+    db: StateDB,
+    *,
+    account_key: str,
+    now_iso: str,
+    bar_close_ms: int,
+    closed_bar_digest: str,
+    strategy_version: str,
+    git_sha: str,
+    working_tree_status: str,
+    allow_dirty: bool,
+    config_hash: str,
+    code_hash: str,
+    state: dict[str, Any],
+    macro_regime: str,
+    cb_locked: bool,
+    errors: list[str],
+) -> None:
+    db.record_paper_cycle(
+        {
+            "account_key": account_key,
+            "scanned_at_utc": now_iso,
+            "bar_close_ms": bar_close_ms,
+            "status": "NOOP",
+            "closed_bar_digest": closed_bar_digest,
+            "strategy_version": strategy_version,
+            "git_sha": git_sha,
+            "working_tree_status": working_tree_status,
+            "allow_dirty": allow_dirty,
+            "config_hash": config_hash,
+            "code_hash": code_hash,
+            "equity_usdt": state["equity_usdt"],
+            "macro_regime": macro_regime,
+            "cb_locked": cb_locked,
+            "open_positions_count": len(state["open_positions"]),
+            "new_entries_count": 0,
+            "closed_count": 0,
+            "errors": errors,
+        },
+        account_key=account_key,
+    )
+
+
 def _emit_cycle_tier1_events(
     db: StateDB,
     *,
@@ -1172,13 +1270,16 @@ def _emit_cycle_tier1_events(
     prev_cb_locked: bool,
     macro_regime: str,
     now_utc: datetime,
+    prev_soak_status: str = "PASS",
+    event_bar_ms: int | None = None,
 ) -> None:
     """Emit minimal Tier-1 paper_events inside the active cycle transaction."""
     events: list[PaperEvent] = []
+    anchor_ms = bar_close_ms if bar_close_ms is not None else event_bar_ms
     occ_bar = (
-        datetime.fromtimestamp(int(bar_close_ms) / 1000.0, tz=timezone.utc)
-        if bar_close_ms is not None
-        else now_utc
+        datetime.fromtimestamp(int(anchor_ms) / 1000.0, tz=timezone.utc)
+        if anchor_ms is not None
+        else datetime(now_utc.year, now_utc.month, now_utc.day, tzinfo=timezone.utc)
     )
 
     for entry_rec in cycle_res.get("new_entries", []):
@@ -1241,11 +1342,15 @@ def _emit_cycle_tier1_events(
     for tr in cycle_res.get("closed_now", []):
         trade_id = str(tr["trade_id"])
         closed_ms = int(tr["closed_at_ms"])
+        sleeve = str(tr.get("sleeve", "CTA"))
+        sym = str(tr["symbol"])
+        pos_key = f"{sym}:WICK" if sleeve == "WICK" else sym
+        opened_ms = int(tr["opened_at_ms"])
         events.append(
             PaperEvent(
                 event_type="paper.position.closed.v1",
                 aggregate_type="paper_position",
-                aggregate_id=f"{account_key}:{trade_id}",
+                aggregate_id=f"{account_key}:{pos_key}:{opened_ms}",
                 occurred_at_utc=datetime.fromtimestamp(closed_ms / 1000.0, tz=timezone.utc),
                 source="engine.paper_loop",
                 actor="system",
@@ -1253,7 +1358,7 @@ def _emit_cycle_tier1_events(
                 payload={
                     "account_key": account_key,
                     "trade_id": trade_id,
-                    "symbol": str(tr["symbol"]),
+                    "symbol": sym,
                     "direction": str(tr["direction"]),
                     "exit_reason": str(tr.get("exit_reason", "TRAIL_STOP")),
                     "net_pnl": float(tr["net_pnl"]),
@@ -1264,7 +1369,7 @@ def _emit_cycle_tier1_events(
             )
         )
 
-    bar_or_day = str(bar_close_ms if bar_close_ms is not None else occ_bar.strftime("%Y-%m-%d"))
+    bar_or_day = str(anchor_ms if anchor_ms is not None else occ_bar.strftime("%Y-%m-%d"))
     cur_cb_locked = bool(cycle_res.get("cb_locked"))
     cur_risk = float(cycle_res.get("active_risk_pct", state.get("active_risk_pct", 1.0)))
     if cur_cb_locked and not prev_cb_locked:
@@ -1307,7 +1412,8 @@ def _emit_cycle_tier1_events(
             )
         )
 
-    if str(cycle_res.get("soak_status", "")) == "KILL_TRIGGERED":
+    cur_soak_status = str(cycle_res.get("soak_status", ""))
+    if cur_soak_status == "KILL_TRIGGERED" and str(prev_soak_status) != "KILL_TRIGGERED":
         events.append(
             PaperEvent(
                 event_type="paper.risk.guard_triggered.v1",
@@ -1371,8 +1477,11 @@ def _record_tier2_failure(
     macro_regime: str,
     errors: list[str],
     exc: Exception,
+    cb_locked: bool = False,
+    cb_reason: str | None = None,
 ) -> None:
-    """Persist Tier-2 failure audit after Tier-1 rollback, with structured stderr fallback."""
+    """Persist Tier-2 failure audit after Tier-1 rollback, with redacted structured stderr fallback."""
+    fatal_msg = f"{account_key}: {exc}"
     try:
         db.record_cycle_failure_audit(
             account_key=account_key,
@@ -1386,12 +1495,13 @@ def _record_tier2_failure(
             code_hash=code_hash,
             equity_usdt=float(state.get("equity_usdt", 0.0)),
             macro_regime=macro_regime,
-            cb_locked=False,
-            cb_reason=None,
+            cb_locked=cb_locked,
+            cb_reason=cb_reason,
             open_positions_count=len(state.get("open_positions", {})),
             errors=errors,
             error_stage="tier1_cycle",
             error_class=type(exc).__name__,
+            error_message=fatal_msg,
         )
     except Exception as tier2_exc:
         print(
@@ -1400,8 +1510,8 @@ def _record_tier2_failure(
                     "event": "tier2_audit_write_failed",
                     "account_key": account_key,
                     "bar_close_ms": bar_close_ms,
-                    "tier1_error": f"{type(exc).__name__}: {exc}",
-                    "tier2_error": f"{type(tier2_exc).__name__}: {tier2_exc}",
+                    "tier1_error": _sanitize_error_str(f"{type(exc).__name__}: {exc}"),
+                    "tier2_error": _sanitize_error_str(f"{type(tier2_exc).__name__}: {tier2_exc}"),
                 }
             ),
             file=sys.stderr,
@@ -1510,35 +1620,88 @@ def run_paper_cycle(
             cb_snap = cb.snapshot_config()
             state_backup = copy.deepcopy(state)
             prev_h1_tier = str(state.get("h1_tier", H1_TIER_NORMAL))
-            settled_bar_ms = _latest_closed_bar_ms(symbol_datasets, profile.universe)
+            settled_bar_ms = _synchronized_settled_bar_ms(symbol_datasets, profile.universe)
+            event_bar_ms = (
+                settled_bar_ms
+                if settled_bar_ms is not None
+                else _latest_closed_bar_ms(symbol_datasets, profile.universe)
+            )
             closed_bar_digest = (
                 compute_closed_bar_digest(symbol_datasets, profile.universe, settled_bar_ms)
                 if settled_bar_ms is not None
                 else None
             )
             now_iso = now_utc.isoformat()
+            last_cb_locked = False
+            last_cb_reason: str | None = None
 
             try:
-                already_settled = bool(
-                    settled_bar_ms is not None
-                    and closed_bar_digest is not None
-                    and db.verify_or_skip_settled_bar(
-                        account_key=account_key,
-                        bar_close_ms=settled_bar_ms,
-                        closed_bar_digest=closed_bar_digest,
+                prev_audit = db.load_latest_bar_audit(account_key)
+                prev_soak_status = str(prev_audit["soak_status"]) if prev_audit is not None else "PASS"
+                with db.transaction():
+                    prev_cb_locked, prev_cb_reason = cb.is_locked(
+                        int(event_bar_ms or now_ms), state["equity_usdt"]
                     )
-                )
-                if already_settled:
-                    with db.transaction():
-                        prev_cb_locked, prev_cb_reason = cb.is_locked(
-                            int(settled_bar_ms or now_ms), state["equity_usdt"]
+                    last_cb_locked, last_cb_reason = prev_cb_locked, prev_cb_reason
+                    already_settled = bool(
+                        settled_bar_ms is not None
+                        and closed_bar_digest is not None
+                        and db.verify_or_skip_settled_bar(
+                            account_key=account_key,
+                            bar_close_ms=settled_bar_ms,
+                            closed_bar_digest=closed_bar_digest,
                         )
-                        db.record_paper_cycle(
+                    )
+                    if already_settled:
+                        assert settled_bar_ms is not None and closed_bar_digest is not None
+                        _record_noop_cycle(
+                            db,
+                            account_key=account_key,
+                            now_iso=now_iso,
+                            bar_close_ms=settled_bar_ms,
+                            closed_bar_digest=closed_bar_digest,
+                            strategy_version=profile.strategy_version,
+                            git_sha=git_sha,
+                            working_tree_status=str(tree_info["status"]),
+                            allow_dirty=allow_dirty,
+                            config_hash=config_hash,
+                            code_hash=code_hash,
+                            state=state,
+                            macro_regime=macro["regime"],
+                            cb_locked=prev_cb_locked,
+                            errors=errors,
+                        )
+                    else:
+                        cycle_res = process_paper_bar_cycle(
+                            state=state,
+                            cb=cb,
+                            reporter=reporter,
+                            profile=profile,
+                            symbol_datasets=symbol_datasets,
+                            macro=macro,
+                            version_identity=version_identity,
+                            now_utc=now_utc,
+                            live_tickers=live_tickers,
+                            book_tickers=book_tickers,
+                            max_entry_bar_age_sec=max_entry_bar_age_sec,
+                        )
+                        diags = cycle_res["diagnostics"]
+                        audit_bar_ms = max(
+                            (int(d.get("bar_close_ms") or 0) for d in diags.values()),
+                            default=int(event_bar_ms or now_ms),
+                        )
+                        # SQLite is authoritative; JSON is derived post-commit atomic snapshot
+                        db.save_paper_state(
+                            state,
+                            account_key=account_key,
+                            new_closed_trades=cycle_res["closed_now"],
+                        )
+                        cycle_id = db.record_paper_cycle(
                             {
                                 "account_key": account_key,
                                 "scanned_at_utc": now_iso,
                                 "bar_close_ms": settled_bar_ms,
-                                "status": "NOOP",
+                                "status": "COMPLETED",
                                 "closed_bar_digest": closed_bar_digest,
                                 "strategy_version": profile.strategy_version,
                                 "git_sha": git_sha,
@@ -1548,14 +1711,58 @@ def run_paper_cycle(
                                 "code_hash": code_hash,
                                 "equity_usdt": state["equity_usdt"],
                                 "macro_regime": macro["regime"],
-                                "cb_locked": prev_cb_locked,
+                                "cb_locked": cycle_res["cb_locked"],
                                 "open_positions_count": len(state["open_positions"]),
-                                "new_entries_count": 0,
-                                "closed_count": 0,
+                                "new_entries_count": len(cycle_res["new_entries"]),
+                                "closed_count": len(cycle_res["closed_now"]),
                                 "errors": errors,
                             },
                             account_key=account_key,
                         )
+                        db.record_quote_telemetry(
+                            cycle_res["telemetry_rows"],
+                            cycle_id=cycle_id,
+                            account_key=account_key,
+                        )
+                        db.record_bar_audit(
+                            account_key=account_key,
+                            scanned_at_utc=now_iso,
+                            bar_close_ms=audit_bar_ms,
+                            strategy_version=profile.strategy_version,
+                            macro_regime=macro["regime"],
+                            cb_locked=bool(cycle_res["cb_locked"]),
+                            cb_reason=cycle_res["cb_reason"],
+                            soak_status="PASS",
+                            liquidations_count=0,
+                            diagnostics=diags,
+                            filter_skips={},
+                            errors=errors,
+                        )
+                        _emit_cycle_tier1_events(
+                            db,
+                            account_key=account_key,
+                            strategy_version=profile.strategy_version,
+                            bar_close_ms=settled_bar_ms,
+                            closed_bar_digest=closed_bar_digest,
+                            state=state,
+                            cycle_res=cycle_res,
+                            prev_h1_tier=prev_h1_tier,
+                            prev_cb_locked=prev_cb_locked,
+                            macro_regime=macro["regime"],
+                            now_utc=now_utc,
+                            prev_soak_status=prev_soak_status,
+                            event_bar_ms=event_bar_ms,
+                        )
+
+                if already_settled:
+                    noop_risk = float(state.get("active_risk_pct", profile.risk_pct))
+                    if profile.dynamic_risk_mode == "h1":
+                        noop_heat, _, noop_daily_cb = compute_h1_derived_limits(
+                            noop_risk, profile.h1_config or DEFAULT_H1_CONFIG
+                        )
+                    else:
+                        noop_heat = profile.max_same_dir_heat_pct
+                        noop_daily_cb = profile.daily_dd_limit_pct
                     outbox = reporter.get_outbox_stats()
                     flush = reporter.flush_pending(dry_run=not outbox["configured"])
                     return {
@@ -1574,9 +1781,9 @@ def run_paper_cycle(
                         "peak_mtm_equity": float(state.get("peak_mtm_equity", state["equity_usdt"])),
                         "mtm_dd_pct": float(state.get("mtm_dd_pct", 0.0)),
                         "h1_tier": prev_h1_tier,
-                        "active_risk_pct": float(state.get("active_risk_pct", profile.risk_pct)),
-                        "max_same_dir_heat_pct": profile.max_same_dir_heat_pct,
-                        "daily_dd_limit_pct": profile.daily_dd_limit_pct,
+                        "active_risk_pct": noop_risk,
+                        "max_same_dir_heat_pct": noop_heat,
+                        "daily_dd_limit_pct": noop_daily_cb,
                         "macro_regime": macro["regime"],
                         "circuit_breaker_locked": prev_cb_locked,
                         "circuit_breaker_reason": prev_cb_reason,
@@ -1590,78 +1797,21 @@ def run_paper_cycle(
                         "sheets_flush": flush,
                         "errors": errors,
                     }
-
-                with db.transaction():
-                    prev_cb_locked, _ = cb.is_locked(int(settled_bar_ms or now_ms), state["equity_usdt"])
-                    cycle_res = process_paper_bar_cycle(
-                        state=state,
-                        cb=cb,
-                        reporter=reporter,
-                        profile=profile,
-                        symbol_datasets=symbol_datasets,
-                        macro=macro,
-                        version_identity=version_identity,
-                        now_utc=now_utc,
-                        live_tickers=live_tickers,
-                        book_tickers=book_tickers,
-                        max_entry_bar_age_sec=max_entry_bar_age_sec,
-                    )
-                    # SQLite is authoritative; JSON is derived post-commit atomic snapshot
-                    db.save_paper_state(
-                        state,
-                        account_key=account_key,
-                        new_closed_trades=cycle_res["closed_now"],
-                    )
-                    cycle_id = db.record_paper_cycle(
-                        {
-                            "account_key": account_key,
-                            "scanned_at_utc": now_iso,
-                            "bar_close_ms": settled_bar_ms,
-                            "status": "COMPLETED",
-                            "closed_bar_digest": closed_bar_digest,
-                            "strategy_version": profile.strategy_version,
-                            "git_sha": git_sha,
-                            "working_tree_status": str(tree_info["status"]),
-                            "allow_dirty": allow_dirty,
-                            "config_hash": config_hash,
-                            "code_hash": code_hash,
-                            "equity_usdt": state["equity_usdt"],
-                            "macro_regime": macro["regime"],
-                            "cb_locked": cycle_res["cb_locked"],
-                            "open_positions_count": len(state["open_positions"]),
-                            "new_entries_count": len(cycle_res["new_entries"]),
-                            "closed_count": len(cycle_res["closed_now"]),
-                            "errors": errors,
-                        },
-                        account_key=account_key,
-                    )
-                    db.record_quote_telemetry(
-                        cycle_res["telemetry_rows"],
-                        cycle_id=cycle_id,
-                        account_key=account_key,
-                    )
-                    _emit_cycle_tier1_events(
-                        db,
-                        account_key=account_key,
-                        strategy_version=profile.strategy_version,
-                        bar_close_ms=settled_bar_ms,
-                        closed_bar_digest=closed_bar_digest,
-                        state=state,
-                        cycle_res=cycle_res,
-                        prev_h1_tier=prev_h1_tier,
-                        prev_cb_locked=prev_cb_locked,
-                        macro_regime=macro["regime"],
-                        now_utc=now_utc,
-                    )
             except Exception as exc:
                 cb.restore_config(cb_snap)
                 state.clear()
                 state.update(state_backup)
+                fail_cb_locked, fail_cb_reason = _safe_cb_status(
+                    cb,
+                    int(event_bar_ms or now_ms),
+                    float(state.get("equity_usdt", 0.0)),
+                    fallback=(last_cb_locked, last_cb_reason),
+                )
                 _record_tier2_failure(
                     db,
                     account_key=account_key,
                     scanned_at_utc=now_iso,
-                    bar_close_ms=settled_bar_ms,
+                    bar_close_ms=event_bar_ms,
                     strategy_version=profile.strategy_version,
                     git_sha=git_sha,
                     working_tree_status=str(tree_info["status"]),
@@ -1672,6 +1822,8 @@ def run_paper_cycle(
                     macro_regime=macro["regime"],
                     errors=[*errors, f"{account_key}: {exc}"],
                     exc=exc,
+                    cb_locked=fail_cb_locked,
+                    cb_reason=fail_cb_reason,
                 )
                 raise
 
@@ -1851,9 +2003,13 @@ def run_all_playbooks_cycle(
                 pb_cb: CircuitBreaker | None = None
                 pb_cb_snap: tuple[float, int, str] | None = None
                 pb_bar_close_ms: int | None = None
+                pb_last_cb_locked = False
+                pb_last_cb_reason: str | None = None
                 pb_strategy_version = pb.account_key
                 pb_cfg_hash = ""
                 try:
+                    prev_audit = db.load_latest_bar_audit(pb.account_key)
+                    prev_soak_status = str(prev_audit["soak_status"]) if prev_audit is not None else "PASS"
                     if pb.strategy_module == "cta_h1_profile":
                         profile = get_strategy_profile(pb.profile_name, default_profile=ACTIVE_PAPER_PROFILE)
                         pb_strategy_version = profile.strategy_version
@@ -1896,10 +2052,15 @@ def run_all_playbooks_cycle(
                         pb_cb = cb
                         pb_cb_snap = cb.snapshot_config()
 
-                        settled_bar_ms = _latest_closed_bar_ms(
+                        settled_bar_ms = _synchronized_settled_bar_ms(
                             market_bundle["symbol_datasets"], profile.universe
                         )
-                        pb_bar_close_ms = settled_bar_ms
+                        event_bar_ms = (
+                            settled_bar_ms
+                            if settled_bar_ms is not None
+                            else _latest_closed_bar_ms(market_bundle["symbol_datasets"], profile.universe)
+                        )
+                        pb_bar_close_ms = event_bar_ms
                         closed_bar_digest = (
                             compute_closed_bar_digest(
                                 market_bundle["symbol_datasets"], profile.universe, settled_bar_ms
@@ -1907,26 +2068,89 @@ def run_all_playbooks_cycle(
                             if settled_bar_ms is not None
                             else None
                         )
-                        already_settled = bool(
-                            settled_bar_ms is not None
-                            and closed_bar_digest is not None
-                            and db.verify_or_skip_settled_bar(
-                                account_key=pb.account_key,
-                                bar_close_ms=settled_bar_ms,
-                                closed_bar_digest=closed_bar_digest,
+                        with db.transaction():
+                            prev_cb_locked, prev_cb_reason = cb.is_locked(
+                                int(event_bar_ms or now_ms), state["equity_usdt"]
                             )
-                        )
-                        if already_settled:
-                            with db.transaction():
-                                prev_cb_locked, prev_cb_reason = cb.is_locked(
-                                    int(settled_bar_ms or now_ms), state["equity_usdt"]
+                            pb_last_cb_locked, pb_last_cb_reason = prev_cb_locked, prev_cb_reason
+                            already_settled = bool(
+                                settled_bar_ms is not None
+                                and closed_bar_digest is not None
+                                and db.verify_or_skip_settled_bar(
+                                    account_key=pb.account_key,
+                                    bar_close_ms=settled_bar_ms,
+                                    closed_bar_digest=closed_bar_digest,
                                 )
-                                db.record_paper_cycle(
+                            )
+                            if already_settled:
+                                assert settled_bar_ms is not None and closed_bar_digest is not None
+                                _record_noop_cycle(
+                                    db,
+                                    account_key=pb.account_key,
+                                    now_iso=now_iso,
+                                    bar_close_ms=settled_bar_ms,
+                                    closed_bar_digest=closed_bar_digest,
+                                    strategy_version=profile.strategy_version,
+                                    git_sha=git_sha,
+                                    working_tree_status=str(tree_info["status"]),
+                                    allow_dirty=allow_dirty,
+                                    config_hash=cfg_hash,
+                                    code_hash=code_hash,
+                                    state=state,
+                                    macro_regime=macro["regime"],
+                                    cb_locked=prev_cb_locked,
+                                    errors=pb_errors,
+                                )
+                            else:
+                                cycle_res = process_paper_bar_cycle(
+                                    state=state,
+                                    cb=cb,
+                                    reporter=reporter,
+                                    profile=profile,
+                                    symbol_datasets=market_bundle["symbol_datasets"],
+                                    macro=macro,
+                                    version_identity=version_identity,
+                                    now_utc=now_utc,
+                                    live_tickers=market_bundle["live_tickers"],
+                                    book_tickers=market_bundle["book_tickers"],
+                                    max_entry_bar_age_sec=max_entry_bar_age_sec,
+                                )
+                                diags = cycle_res["diagnostics"]
+                                bar_close_ms = max(
+                                    (int(d.get("bar_close_ms") or 0) for d in diags.values()),
+                                    default=int(event_bar_ms or now_ms),
+                                )
+                                marks = {
+                                    sym: float(d.get("close") or d.get("live_price") or 0.0)
+                                    for sym, d in diags.items()
+                                    if float(d.get("close") or d.get("live_price") or 0.0) > 0.0
+                                }
+                                mtm_eq = compute_mtm_equity(
+                                    float(state["equity_usdt"]),
+                                    state.get("open_positions", {}),
+                                    marks,
+                                    profile.fee_rt,
+                                )
+                                soak_st, soak_reason = evaluate_soak_guard(
+                                    float(cycle_res["mtm_dd_pct"]),
+                                    0,
+                                    kill_mtm_dd_pct=pb.soak_kill_mtm_dd_pct,
+                                    kill_liq_max=pb.soak_kill_liq_max,
+                                )
+                                cycle_res["soak_status"] = soak_st
+                                cycle_res["soak_reason"] = soak_reason
+
+                                db.save_paper_state(
+                                    state,
+                                    account_key=pb.account_key,
+                                    new_closed_trades=cycle_res["closed_now"],
+                                )
+                                cycle_id = db.record_paper_cycle(
                                     {
                                         "account_key": pb.account_key,
                                         "scanned_at_utc": now_iso,
                                         "bar_close_ms": settled_bar_ms,
-                                        "status": "NOOP",
+                                        "status": "COMPLETED",
                                         "closed_bar_digest": closed_bar_digest,
                                         "strategy_version": profile.strategy_version,
                                         "git_sha": git_sha,
@@ -1936,14 +2160,67 @@ def run_all_playbooks_cycle(
                                         "code_hash": code_hash,
                                         "equity_usdt": state["equity_usdt"],
                                         "macro_regime": macro["regime"],
-                                        "cb_locked": prev_cb_locked,
+                                        "cb_locked": cycle_res["cb_locked"],
                                         "open_positions_count": len(state["open_positions"]),
-                                        "new_entries_count": 0,
-                                        "closed_count": 0,
+                                        "new_entries_count": len(cycle_res["new_entries"]),
+                                        "closed_count": len(cycle_res["closed_now"]),
                                         "errors": pb_errors,
                                     },
                                     account_key=pb.account_key,
                                 )
+                                db.record_quote_telemetry(
+                                    cycle_res["telemetry_rows"], cycle_id=cycle_id, account_key=pb.account_key
+                                )
+                                db.record_equity_snapshot(
+                                    account_key=pb.account_key,
+                                    scanned_at_utc=now_iso,
+                                    bar_close_ms=bar_close_ms,
+                                    equity_usdt=float(state["equity_usdt"]),
+                                    mtm_equity_usdt=round(mtm_eq, 2),
+                                    peak_mtm_equity=float(cycle_res["peak_mtm_equity"]),
+                                    mtm_dd_pct=float(cycle_res["mtm_dd_pct"]),
+                                    open_positions_count=len(state["open_positions"]),
+                                    closed_count=int(state.get("closed_count", 0)),
+                                )
+                                db.record_bar_audit(
+                                    account_key=pb.account_key,
+                                    scanned_at_utc=now_iso,
+                                    bar_close_ms=bar_close_ms,
+                                    strategy_version=profile.strategy_version,
+                                    macro_regime=macro["regime"],
+                                    cb_locked=bool(cycle_res["cb_locked"]),
+                                    cb_reason=cycle_res["cb_reason"],
+                                    soak_status=soak_st,
+                                    liquidations_count=0,
+                                    diagnostics=diags,
+                                    filter_skips={},
+                                    errors=pb_errors,
+                                )
+                                _emit_cycle_tier1_events(
+                                    db,
+                                    account_key=pb.account_key,
+                                    strategy_version=profile.strategy_version,
+                                    bar_close_ms=settled_bar_ms,
+                                    closed_bar_digest=closed_bar_digest,
+                                    state=state,
+                                    cycle_res=cycle_res,
+                                    prev_h1_tier=prev_h1_tier,
+                                    prev_cb_locked=prev_cb_locked,
+                                    macro_regime=macro["regime"],
+                                    now_utc=now_utc,
+                                    prev_soak_status=prev_soak_status,
+                                    event_bar_ms=event_bar_ms,
+                                )
+
+                        if already_settled:
+                            noop_risk = float(state.get("active_risk_pct", profile.risk_pct))
+                            if profile.dynamic_risk_mode == "h1":
+                                noop_heat, _, noop_daily_cb = compute_h1_derived_limits(
+                                    noop_risk, profile.h1_config or DEFAULT_H1_CONFIG
+                                )
+                            else:
+                                noop_heat = profile.max_same_dir_heat_pct
+                                noop_daily_cb = profile.daily_dd_limit_pct
                             outbox = reporter.get_outbox_stats()
                             pb_sum = {
                                 "account_key": pb.account_key,
@@ -1960,9 +2237,9 @@ def run_all_playbooks_cycle(
                                 "peak_mtm_equity": float(state.get("peak_mtm_equity", state["equity_usdt"])),
                                 "mtm_dd_pct": float(state.get("mtm_dd_pct", 0.0)),
                                 "h1_tier": prev_h1_tier,
-                                "active_risk_pct": float(state.get("active_risk_pct", profile.risk_pct)),
-                                "max_same_dir_heat_pct": profile.max_same_dir_heat_pct,
-                                "daily_dd_limit_pct": profile.daily_dd_limit_pct,
+                                "active_risk_pct": noop_risk,
+                                "max_same_dir_heat_pct": noop_heat,
+                                "daily_dd_limit_pct": noop_daily_cb,
                                 "macro_regime": macro["regime"],
                                 "circuit_breaker_locked": prev_cb_locked,
                                 "circuit_breaker_reason": prev_cb_reason,
@@ -1978,118 +2255,6 @@ def run_all_playbooks_cycle(
                                 primary_summary = pb_sum
                             playbook_summaries[pb.account_key] = pb_sum
                             continue
-
-                        with db.transaction():
-                            prev_cb_locked, _ = cb.is_locked(
-                                int(settled_bar_ms or now_ms), state["equity_usdt"]
-                            )
-                            cycle_res = process_paper_bar_cycle(
-                                state=state,
-                                cb=cb,
-                                reporter=reporter,
-                                profile=profile,
-                                symbol_datasets=market_bundle["symbol_datasets"],
-                                macro=macro,
-                                version_identity=version_identity,
-                                now_utc=now_utc,
-                                live_tickers=market_bundle["live_tickers"],
-                                book_tickers=market_bundle["book_tickers"],
-                                max_entry_bar_age_sec=max_entry_bar_age_sec,
-                            )
-                            diags = cycle_res["diagnostics"]
-                            bar_close_ms = max(
-                                (int(d.get("bar_close_ms") or 0) for d in diags.values()),
-                                default=now_ms,
-                            )
-                            marks = {
-                                sym: float(d.get("close") or d.get("live_price") or 0.0)
-                                for sym, d in diags.items()
-                                if float(d.get("close") or d.get("live_price") or 0.0) > 0.0
-                            }
-                            mtm_eq = compute_mtm_equity(
-                                float(state["equity_usdt"]),
-                                state.get("open_positions", {}),
-                                marks,
-                                profile.fee_rt,
-                            )
-                            soak_st, soak_reason = evaluate_soak_guard(
-                                float(cycle_res["mtm_dd_pct"]),
-                                0,
-                                kill_mtm_dd_pct=pb.soak_kill_mtm_dd_pct,
-                                kill_liq_max=pb.soak_kill_liq_max,
-                            )
-                            cycle_res["soak_status"] = soak_st
-                            cycle_res["soak_reason"] = soak_reason
-
-                            db.save_paper_state(
-                                state,
-                                account_key=pb.account_key,
-                                new_closed_trades=cycle_res["closed_now"],
-                            )
-                            cycle_id = db.record_paper_cycle(
-                                {
-                                    "account_key": pb.account_key,
-                                    "scanned_at_utc": now_iso,
-                                    "bar_close_ms": settled_bar_ms,
-                                    "status": "COMPLETED",
-                                    "closed_bar_digest": closed_bar_digest,
-                                    "strategy_version": profile.strategy_version,
-                                    "git_sha": git_sha,
-                                    "working_tree_status": str(tree_info["status"]),
-                                    "allow_dirty": allow_dirty,
-                                    "config_hash": cfg_hash,
-                                    "code_hash": code_hash,
-                                    "equity_usdt": state["equity_usdt"],
-                                    "macro_regime": macro["regime"],
-                                    "cb_locked": cycle_res["cb_locked"],
-                                    "open_positions_count": len(state["open_positions"]),
-                                    "new_entries_count": len(cycle_res["new_entries"]),
-                                    "closed_count": len(cycle_res["closed_now"]),
-                                    "errors": pb_errors,
-                                },
-                                account_key=pb.account_key,
-                            )
-                            db.record_quote_telemetry(
-                                cycle_res["telemetry_rows"], cycle_id=cycle_id, account_key=pb.account_key
-                            )
-                            db.record_equity_snapshot(
-                                account_key=pb.account_key,
-                                scanned_at_utc=now_iso,
-                                bar_close_ms=bar_close_ms,
-                                equity_usdt=float(state["equity_usdt"]),
-                                mtm_equity_usdt=round(mtm_eq, 2),
-                                peak_mtm_equity=float(cycle_res["peak_mtm_equity"]),
-                                mtm_dd_pct=float(cycle_res["mtm_dd_pct"]),
-                                open_positions_count=len(state["open_positions"]),
-                                closed_count=int(state.get("closed_count", 0)),
-                            )
-                            db.record_bar_audit(
-                                account_key=pb.account_key,
-                                scanned_at_utc=now_iso,
-                                bar_close_ms=bar_close_ms,
-                                strategy_version=profile.strategy_version,
-                                macro_regime=macro["regime"],
-                                cb_locked=bool(cycle_res["cb_locked"]),
-                                cb_reason=cycle_res["cb_reason"],
-                                soak_status=soak_st,
-                                liquidations_count=0,
-                                diagnostics=diags,
-                                filter_skips={},
-                                errors=pb_errors,
-                            )
-                            _emit_cycle_tier1_events(
-                                db,
-                                account_key=pb.account_key,
-                                strategy_version=profile.strategy_version,
-                                bar_close_ms=settled_bar_ms,
-                                closed_bar_digest=closed_bar_digest,
-                                state=state,
-                                cycle_res=cycle_res,
-                                prev_h1_tier=prev_h1_tier,
-                                prev_cb_locked=prev_cb_locked,
-                                macro_regime=macro["regime"],
-                                now_utc=now_utc,
-                            )
 
                         atomic_write_json(DATA_DIR / f"paper_state_{pb.account_key}.json", state)
                         if pb.is_primary or pb.account_key == "v3.5-cta-core-h1":
@@ -2160,10 +2325,15 @@ def run_all_playbooks_cycle(
                         pb_cb = cb
                         pb_cb_snap = cb.snapshot_config()
 
-                        settled_bar_ms = _latest_closed_bar_ms(
+                        settled_bar_ms = _synchronized_settled_bar_ms(
                             market_bundle["symbol_datasets"], pb.universe
                         )
-                        pb_bar_close_ms = settled_bar_ms
+                        event_bar_ms = (
+                            settled_bar_ms
+                            if settled_bar_ms is not None
+                            else _latest_closed_bar_ms(market_bundle["symbol_datasets"], pb.universe)
+                        )
+                        pb_bar_close_ms = event_bar_ms
                         closed_bar_digest = (
                             compute_closed_bar_digest(
                                 market_bundle["symbol_datasets"], pb.universe, settled_bar_ms
@@ -2171,26 +2341,65 @@ def run_all_playbooks_cycle(
                             if settled_bar_ms is not None
                             else None
                         )
-                        already_settled = bool(
-                            settled_bar_ms is not None
-                            and closed_bar_digest is not None
-                            and db.verify_or_skip_settled_bar(
-                                account_key=pb.account_key,
-                                bar_close_ms=settled_bar_ms,
-                                closed_bar_digest=closed_bar_digest,
+                        with db.transaction():
+                            prev_cb_locked, prev_cb_reason = cb.is_locked(
+                                int(event_bar_ms or now_ms), state["equity_usdt"]
                             )
-                        )
-                        if already_settled:
-                            with db.transaction():
-                                prev_cb_locked, _ = cb.is_locked(
-                                    int(settled_bar_ms or now_ms), state["equity_usdt"]
+                            pb_last_cb_locked, pb_last_cb_reason = prev_cb_locked, prev_cb_reason
+                            already_settled = bool(
+                                settled_bar_ms is not None
+                                and closed_bar_digest is not None
+                                and db.verify_or_skip_settled_bar(
+                                    account_key=pb.account_key,
+                                    bar_close_ms=settled_bar_ms,
+                                    closed_bar_digest=closed_bar_digest,
                                 )
-                                db.record_paper_cycle(
+                            )
+                            if already_settled:
+                                assert settled_bar_ms is not None and closed_bar_digest is not None
+                                _record_noop_cycle(
+                                    db,
+                                    account_key=pb.account_key,
+                                    now_iso=now_iso,
+                                    bar_close_ms=settled_bar_ms,
+                                    closed_bar_digest=closed_bar_digest,
+                                    strategy_version=pb.account_key,
+                                    git_sha=git_sha,
+                                    working_tree_status=str(tree_info["status"]),
+                                    allow_dirty=allow_dirty,
+                                    config_hash=cfg_hash,
+                                    code_hash=code_hash,
+                                    state=state,
+                                    macro_regime=macro["regime"],
+                                    cb_locked=prev_cb_locked,
+                                    errors=pb_errors,
+                                )
+                            else:
+                                cycle_res = process_s2_bar_cycle(
+                                    state=state,
+                                    cb=cb,
+                                    reporter=reporter,
+                                    playbook=pb,
+                                    symbol_datasets=market_bundle["symbol_datasets"],
+                                    exchange_filters=market_bundle["exchange_filters"],
+                                    macro=macro,
+                                    version_identity=version_identity,
+                                    now_utc=now_utc,
+                                    live_tickers=market_bundle["live_tickers"],
+                                    book_tickers=market_bundle["book_tickers"],
+                                    max_entry_bar_age_sec=max_entry_bar_age_sec,
+                                )
+                                db.save_paper_state(
+                                    state,
+                                    account_key=pb.account_key,
+                                    new_closed_trades=cycle_res["closed_now"],
+                                )
+                                cycle_id = db.record_paper_cycle(
                                     {
                                         "account_key": pb.account_key,
                                         "scanned_at_utc": now_iso,
                                         "bar_close_ms": settled_bar_ms,
-                                        "status": "NOOP",
+                                        "status": "COMPLETED",
                                         "closed_bar_digest": closed_bar_digest,
                                         "strategy_version": pb.account_key,
                                         "git_sha": git_sha,
@@ -2200,14 +2409,59 @@ def run_all_playbooks_cycle(
                                         "code_hash": code_hash,
                                         "equity_usdt": state["equity_usdt"],
                                         "macro_regime": macro["regime"],
-                                        "cb_locked": prev_cb_locked,
+                                        "cb_locked": cycle_res["cb_locked"],
                                         "open_positions_count": len(state["open_positions"]),
-                                        "new_entries_count": 0,
-                                        "closed_count": 0,
+                                        "new_entries_count": len(cycle_res["new_entries"]),
+                                        "closed_count": len(cycle_res["closed_now"]),
                                         "errors": pb_errors,
                                     },
                                     account_key=pb.account_key,
                                 )
+                                db.record_quote_telemetry(
+                                    cycle_res["telemetry_rows"], cycle_id=cycle_id, account_key=pb.account_key
+                                )
+                                db.record_equity_snapshot(
+                                    account_key=pb.account_key,
+                                    scanned_at_utc=now_iso,
+                                    bar_close_ms=int(cycle_res["cycle_eval_ms"]),
+                                    equity_usdt=float(state["equity_usdt"]),
+                                    mtm_equity_usdt=float(cycle_res["mtm_equity_usdt"]),
+                                    peak_mtm_equity=float(cycle_res["peak_mtm_equity"]),
+                                    mtm_dd_pct=float(cycle_res["mtm_dd_pct"]),
+                                    open_positions_count=len(state["open_positions"]),
+                                    closed_count=int(state.get("closed_count", 0)),
+                                )
+                                db.record_bar_audit(
+                                    account_key=pb.account_key,
+                                    scanned_at_utc=now_iso,
+                                    bar_close_ms=int(cycle_res["cycle_eval_ms"]),
+                                    strategy_version=pb.account_key,
+                                    macro_regime=macro["regime"],
+                                    cb_locked=bool(cycle_res["cb_locked"]),
+                                    cb_reason=cycle_res["cb_reason"],
+                                    soak_status=str(cycle_res["soak_status"]),
+                                    liquidations_count=int(cycle_res["liquidations_count"]),
+                                    diagnostics=cycle_res["diagnostics"],
+                                    filter_skips=cycle_res["filter_skips"],
+                                    errors=pb_errors,
+                                )
+                                _emit_cycle_tier1_events(
+                                    db,
+                                    account_key=pb.account_key,
+                                    strategy_version=pb.account_key,
+                                    bar_close_ms=settled_bar_ms,
+                                    closed_bar_digest=closed_bar_digest,
+                                    state=state,
+                                    cycle_res=cycle_res,
+                                    prev_h1_tier=str(state.get("h1_tier", H1_TIER_NORMAL)),
+                                    prev_cb_locked=prev_cb_locked,
+                                    macro_regime=macro["regime"],
+                                    now_utc=now_utc,
+                                    prev_soak_status=prev_soak_status,
+                                    event_bar_ms=event_bar_ms,
+                                )
+
+                        if already_settled:
                             pb_sum = {
                                 "account_key": pb.account_key,
                                 "strategy_version": pb.account_key,
@@ -2217,7 +2471,7 @@ def run_all_playbooks_cycle(
                                 "equity_usdt": state["equity_usdt"],
                                 "mtm_equity_usdt": float(state["equity_usdt"]),
                                 "mtm_dd_pct": float(state.get("mtm_dd_pct", 0.0)),
-                                "soak_status": "PASS",
+                                "soak_status": prev_soak_status,
                                 "open_positions_count": len(state["open_positions"]),
                                 "new_entries": [],
                                 "closed_now": [],
@@ -2226,94 +2480,6 @@ def run_all_playbooks_cycle(
                             }
                             playbook_summaries[pb.account_key] = pb_sum
                             continue
-
-                        with db.transaction():
-                            prev_cb_locked, _ = cb.is_locked(
-                                int(settled_bar_ms or now_ms), state["equity_usdt"]
-                            )
-                            cycle_res = process_s2_bar_cycle(
-                                state=state,
-                                cb=cb,
-                                reporter=reporter,
-                                playbook=pb,
-                                symbol_datasets=market_bundle["symbol_datasets"],
-                                exchange_filters=market_bundle["exchange_filters"],
-                                macro=macro,
-                                version_identity=version_identity,
-                                now_utc=now_utc,
-                                live_tickers=market_bundle["live_tickers"],
-                                book_tickers=market_bundle["book_tickers"],
-                                max_entry_bar_age_sec=max_entry_bar_age_sec,
-                            )
-                            db.save_paper_state(
-                                state,
-                                account_key=pb.account_key,
-                                new_closed_trades=cycle_res["closed_now"],
-                            )
-                            cycle_id = db.record_paper_cycle(
-                                {
-                                    "account_key": pb.account_key,
-                                    "scanned_at_utc": now_iso,
-                                    "bar_close_ms": settled_bar_ms,
-                                    "status": "COMPLETED",
-                                    "closed_bar_digest": closed_bar_digest,
-                                    "strategy_version": pb.account_key,
-                                    "git_sha": git_sha,
-                                    "working_tree_status": str(tree_info["status"]),
-                                    "allow_dirty": allow_dirty,
-                                    "config_hash": cfg_hash,
-                                    "code_hash": code_hash,
-                                    "equity_usdt": state["equity_usdt"],
-                                    "macro_regime": macro["regime"],
-                                    "cb_locked": cycle_res["cb_locked"],
-                                    "open_positions_count": len(state["open_positions"]),
-                                    "new_entries_count": len(cycle_res["new_entries"]),
-                                    "closed_count": len(cycle_res["closed_now"]),
-                                    "errors": pb_errors,
-                                },
-                                account_key=pb.account_key,
-                            )
-                            db.record_quote_telemetry(
-                                cycle_res["telemetry_rows"], cycle_id=cycle_id, account_key=pb.account_key
-                            )
-                            db.record_equity_snapshot(
-                                account_key=pb.account_key,
-                                scanned_at_utc=now_iso,
-                                bar_close_ms=int(cycle_res["cycle_eval_ms"]),
-                                equity_usdt=float(state["equity_usdt"]),
-                                mtm_equity_usdt=float(cycle_res["mtm_equity_usdt"]),
-                                peak_mtm_equity=float(cycle_res["peak_mtm_equity"]),
-                                mtm_dd_pct=float(cycle_res["mtm_dd_pct"]),
-                                open_positions_count=len(state["open_positions"]),
-                                closed_count=int(state.get("closed_count", 0)),
-                            )
-                            db.record_bar_audit(
-                                account_key=pb.account_key,
-                                scanned_at_utc=now_iso,
-                                bar_close_ms=int(cycle_res["cycle_eval_ms"]),
-                                strategy_version=pb.account_key,
-                                macro_regime=macro["regime"],
-                                cb_locked=bool(cycle_res["cb_locked"]),
-                                cb_reason=cycle_res["cb_reason"],
-                                soak_status=str(cycle_res["soak_status"]),
-                                liquidations_count=int(cycle_res["liquidations_count"]),
-                                diagnostics=cycle_res["diagnostics"],
-                                filter_skips=cycle_res["filter_skips"],
-                                errors=pb_errors,
-                            )
-                            _emit_cycle_tier1_events(
-                                db,
-                                account_key=pb.account_key,
-                                strategy_version=pb.account_key,
-                                bar_close_ms=settled_bar_ms,
-                                closed_bar_digest=closed_bar_digest,
-                                state=state,
-                                cycle_res=cycle_res,
-                                prev_h1_tier=str(state.get("h1_tier", H1_TIER_NORMAL)),
-                                prev_cb_locked=prev_cb_locked,
-                                macro_regime=macro["regime"],
-                                now_utc=now_utc,
-                            )
 
                         atomic_write_json(DATA_DIR / f"paper_state_{pb.account_key}.json", state)
                         pb_sum = {
@@ -2338,6 +2504,12 @@ def run_all_playbooks_cycle(
                         pb_cb.restore_config(pb_cb_snap)
                     if pb_state_backup is None:
                         pb_state_backup = {"equity_usdt": pb.initial_equity, "open_positions": {}}
+                    fail_cb_locked, fail_cb_reason = _safe_cb_status(
+                        pb_cb,
+                        int(pb_bar_close_ms or now_ms),
+                        float(pb_state_backup.get("equity_usdt", pb.initial_equity)),
+                        fallback=(pb_last_cb_locked, pb_last_cb_reason),
+                    )
                     pb_err = [*pb_errors, f"{pb.account_key}: {exc}"]
                     failed_playbooks.append(pb.account_key)
                     playbook_summaries[pb.account_key] = {
@@ -2360,6 +2532,8 @@ def run_all_playbooks_cycle(
                         macro_regime=macro["regime"],
                         errors=pb_err,
                         exc=exc,
+                        cb_locked=fail_cb_locked,
+                        cb_reason=fail_cb_reason,
                     )
 
             outbox_stats = reporter.get_outbox_stats()

@@ -1,6 +1,6 @@
 # Feature Spec: PR #2 — Paper Trading Integrity & Recovery (Revision 2)
 
-**Status:** PR #2A Implementation Complete — Ready for Fresh-Context `/review` (`PR #2B` blocked on `PR #2A`; `PR #2C` gated on strategy approval)  
+**Status:** PR #2A Review Fixes Verified — Ready for `/ship` (`PR #2B` blocked on `PR #2A`; `PR #2C` gated on strategy approval)  
 **Repository:** `https://github.com/trngtrn91/btc-perp-aios`  
 **Base Commit (`origin/main`):** `aa839ca4a05d6ee35784237792e1ba5e0d1b3da4` (PR #1 merged)  
 **Branch / Worktree:** `feat/paper-trading-integrity` (`../btc-perp-aios-paper-trading-integrity`)  
@@ -336,8 +336,13 @@ Implemented on branch `feat/paper-trading-integrity` in `../btc-perp-aios-paper-
    - Wrapped all 3 `save_paper_state` call sites (`run_paper_cycle`, `run_all_playbooks_cycle` CTA/H1 & S2) in a single Tier-1 `with db.transaction():` block with strictly post-commit `atomic_write_json` and `reporter.flush_pending`.
    - Added `paper_cycles.status IN ('COMPLETED', 'NOOP', 'ERROR')` so same-bar / dirty-tree idempotent no-op retries preserve telemetry without violating settled-bar uniqueness or emitting duplicate `paper.cycle.completed.v1` events.
    - Added Tier-2 `ERROR` + `paper.cycle.failed.v1` failure recording (with `stderr` fallback `tier2_audit_write_failed`), non-zero CLI exit from `paper_loop.main()` on any playbook failure, fault-injection rollback tests for both CTA/H1 (`_manage_position_on_bar`) and S2 (`_manage_s2_position`), and an unmocked cross-module `ReadOnlyCoreReader` seam test (`v3.5-cta-core-h1` & `cta-s2-500`).
-5. **`slice-2a-5` — Full Regression Verification & Guardrail Closeout:**
-   - Updated `FROZEN_CODE_HASH` in `tests/test_advisor_guardrails.py:16` from `5ec917eb692c69fc64aca63efd999fb58c1649ed6679f6c35e57f45345f4f2cc` to `da188471b5b444b07c27e23047c449e42c858e7382ef963316f162fc3d23e4e8` with explicit human approval; `V35_CORE_FROZEN_HASH` (`6fb049ec0ac94a8a847d1d19a0736649128520093970ca612c3dea5d1479328b`) remained unchanged and passed.
-   - `python -m unittest discover -s tests -p "test_*.py" -v`: **202 tests run in 12.532s — `OK (skipped=3)`** (`3` expected cached-365d dataset skips; `0` failures, `0` errors).
+5. **`slice-2a-5` (`84aaf88`) & Fresh-Context `/review` Fixes — Full Regression Verification & Guardrail Closeout:**
+   - Resolved all 5 Required review findings + recommended Optional/Nit hardening items:
+     - Added `_synchronized_settled_bar_ms(...)` so partial fetches or candle-close staggers never lock `(account_key, bar_close_ms)` as `COMPLETED` prematurely (`CycleIdempotencyConflictError` eliminated on symbol recovery), moved `verify_or_skip_settled_bar` inside `with db.transaction():`, sorted `perp` before `[-25:]` slicing and included closed `spot` candles in `compute_closed_bar_digest(...)`, and extracted `_record_noop_cycle(...)` / `_safe_cb_status(...)` (preserving accurate H1 NOOP limits and S2 NOOP `soak_status`).
+     - Hardened `StateDB.transaction()` commit-failure rollback cleanup (`ROLLBACK` on `COMMIT` error) and caught inner-abort detection (`RuntimeError`), moved `PRAGMA foreign_key_check` + `PRAGMA user_version` atomically inside `_migrate_schema()`'s transaction, and rejected whitespace `idempotency_key` values.
+     - Fixed Tier-2 `record_cycle_failure_audit` to log the fatal exception (`error_message` / `errors[-1]`) instead of `errors[0]`, preserve active `cb_locked`/`cb_reason`, and redact sensitive tokens (`Bearer`, `sk-`, URL query `token|secret|key|auth=`, Telegram bot tokens, PEM headers) in both Tier-2 DB payloads and `stderr` fallbacks.
+     - Added recovery `db.record_bar_audit(..., soak_status="PASS")` in `run_paper_cycle`, aligned `paper.position.closed.v1.aggregate_id` to `f"{account_key}:{pos_key}:{opened_ms}"`, gated `SOAK_KILL_TRIGGERED` on transition, and anchored offline guard timestamps deterministically to UTC midnight.
+   - Updated `FROZEN_CODE_HASH` in `tests/test_advisor_guardrails.py:16` to `32f42bcbeecd97dc01457bfad65ddd5d72a8eca2aa28851afbfe819884861e92`; `V35_CORE_FROZEN_HASH` (`6fb049ec0ac94a8a847d1d19a0736649128520093970ca612c3dea5d1479328b`) remained unchanged and passed.
+   - `python -m unittest discover -s tests -p "test_*.py" -v`: **206 tests run in 13.427s — `OK (skipped=3)`** (`3` expected cached-365d dataset skips; `0` failures, `0` errors).
    - Read-only web check (`web/node_modules/.bin/tsc.cmd --noEmit`): **exited `0`** (`git diff --name-only origin/main -- web/` is empty).
    - Frozen boundaries (`advisor/**`, `web/**`, `config/**`, `data/**`, `engine/backtest/basket_4h.py`, `engine/strategy/profiles.py`, `engine/strategy/h1_risk.py`, `scripts/**`, `deploy/**`) remain 100% unmodified.
