@@ -113,6 +113,10 @@ class PaperEventIdempotencyConflictError(ValueError):
     """Raised when a paper_events idempotency key is reused with different identity or payload."""
 
 
+class CycleIdempotencyConflictError(ValueError):
+    """Raised when closed-bar facts differ for an already COMPLETED (account_key, bar_close_ms)."""
+
+
 @dataclass(frozen=True)
 class PaperEvent:
     """Immutable validated envelope for a minimal PAPER operational fact in state.sqlite."""
@@ -869,6 +873,41 @@ class StateDB:
                 ),
             )
             return int(cur.lastrowid or 0)
+
+    def get_completed_cycle_for_bar(
+        self, account_key: str, bar_close_ms: int
+    ) -> dict[str, Any] | None:
+        row = self.conn.execute(
+            """
+            SELECT * FROM paper_cycles
+            WHERE account_key = ? AND bar_close_ms = ? AND status = 'COMPLETED'
+            LIMIT 1
+            """,
+            (account_key, int(bar_close_ms)),
+        ).fetchone()
+        return dict(row) if row is not None else None
+
+    def verify_or_skip_settled_bar(
+        self,
+        *,
+        account_key: str,
+        bar_close_ms: int,
+        closed_bar_digest: str,
+    ) -> bool:
+        """
+        Return False if (account_key, bar_close_ms) has not completed yet (ignoring ERROR rows).
+        Return True if already COMPLETED with identical closed-bar digest (idempotent no-op).
+        Raise CycleIdempotencyConflictError if closed-bar facts differ.
+        """
+        existing = self.get_completed_cycle_for_bar(account_key, bar_close_ms)
+        if existing is None:
+            return False
+        prior_digest = existing.get("closed_bar_digest")
+        if prior_digest is not None and str(prior_digest) != str(closed_bar_digest):
+            raise CycleIdempotencyConflictError(
+                f"Cycle conflict on ({account_key}, {bar_close_ms}): prior digest {prior_digest} != {closed_bar_digest}"
+            )
+        return True
 
     def load_paper_state(self, account_key: str = "default") -> dict[str, Any] | None:
         row = self.conn.execute(

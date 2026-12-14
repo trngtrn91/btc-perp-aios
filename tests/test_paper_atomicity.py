@@ -6,9 +6,12 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from engine.execution import paper_loop
 from engine.execution.circuit_breaker import CircuitBreaker
+from engine.models import Candle, FundingPoint
 from engine.reporting.sheets_reporter import SheetsReporter
 from engine.storage.db import (
+    CycleIdempotencyConflictError,
     PaperEvent,
     PaperEventIdempotencyConflictError,
     StateDB,
@@ -641,6 +644,165 @@ class TestMinimalPaperEventsLedger(unittest.TestCase):
                 failed_events = db.list_paper_events(event_type="paper.cycle.failed.v1")
                 self.assertEqual(len(failed_events), 1)
                 self.assertTrue(failed_events[0]["payload"]["rollback_confirmed"])
+            finally:
+                db.close()
+
+
+class TestCycleIdempotencyAndBarConflict(unittest.TestCase):
+    @staticmethod
+    def _dataset(close_px: float = 90000.0, fr_rate: float = 0.0001) -> dict[str, dict[str, object]]:
+        bar_ms = 14_400_000
+        start_ms = 1_764_000_000_000
+        candles = []
+        for i in range(30):
+            o_ms = start_ms + i * bar_ms
+            c_ms = o_ms + bar_ms - 1
+            px = close_px if i == 29 else 89000.0 + i * 10.0
+            candles.append(
+                Candle(
+                    open_time_ms=o_ms,
+                    close_time_ms=c_ms,
+                    open=px - 50.0,
+                    high=px + 80.0,
+                    low=px - 90.0,
+                    close=px,
+                    volume=1000.0 + i,
+                    taker_buy_volume=520.0,
+                )
+            )
+        target_ms = candles[-1].close_time_ms
+        funding = [
+            FundingPoint(funding_time_ms=target_ms - 8 * 3_600_000, funding_rate=fr_rate),
+            FundingPoint(funding_time_ms=target_ms, funding_rate=fr_rate),
+        ]
+        return {"BTCUSDT": {"perp": candles, "spot": candles, "funding": funding}}
+
+    def test_closed_bar_digest_anchored_to_bar_close_ms_and_ignores_future_or_stale_windows(self) -> None:
+        ds1 = self._dataset(close_px=90000.0, fr_rate=0.0001)
+        bar_ms = ds1["BTCUSDT"]["perp"][-1].close_time_ms  # type: ignore[index]
+        d1 = paper_loop.compute_closed_bar_digest(ds1, ("BTCUSDT",), bar_ms)
+
+        # Adding funding strictly > bar_close_ms must NOT change the digest for bar_ms
+        ds2 = self._dataset(close_px=90000.0, fr_rate=0.0001)
+        ds2["BTCUSDT"]["funding"].append(  # type: ignore[attr-defined]
+            FundingPoint(funding_time_ms=bar_ms + 8 * 3_600_000, funding_rate=0.0099)
+        )
+        d2 = paper_loop.compute_closed_bar_digest(ds2, ("BTCUSDT",), bar_ms)
+        self.assertEqual(d1, d2)
+
+        # Altering closed candle or funding <= bar_close_ms MUST change the digest
+        ds_alt_bar = self._dataset(close_px=90100.0, fr_rate=0.0001)
+        self.assertNotEqual(d1, paper_loop.compute_closed_bar_digest(ds_alt_bar, ("BTCUSDT",), bar_ms))
+
+        ds_alt_fr = self._dataset(close_px=90000.0, fr_rate=0.0005)
+        self.assertNotEqual(d1, paper_loop.compute_closed_bar_digest(ds_alt_fr, ("BTCUSDT",), bar_ms))
+
+    def test_verify_or_skip_settled_bar_conflict_vs_noop_vs_retry_after_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = StateDB(Path(tmp) / "state.sqlite")
+            try:
+                account_key = "v3.5-cta-core-h1"
+                ds1 = self._dataset(close_px=90000.0, fr_rate=0.0001)
+                bar_ms = ds1["BTCUSDT"]["perp"][-1].close_time_ms  # type: ignore[index]
+                digest1 = paper_loop.compute_closed_bar_digest(ds1, ("BTCUSDT",), bar_ms)
+
+                # Prior Tier-2 ERROR row on the bar must allow a clean retry (returns False)
+                db.record_cycle_failure_audit(
+                    account_key=account_key,
+                    scanned_at_utc="2025-11-27T04:01:00+00:00",
+                    bar_close_ms=bar_ms,
+                    strategy_version=account_key,
+                    git_sha="abc",
+                    working_tree_status="clean",
+                    allow_dirty=False,
+                    config_hash="cfg",
+                    code_hash="code",
+                    equity_usdt=10000.0,
+                    macro_regime="ALLOW",
+                    cb_locked=False,
+                    cb_reason=None,
+                    open_positions_count=0,
+                    errors=["transient error"],
+                )
+                self.assertFalse(
+                    db.verify_or_skip_settled_bar(
+                        account_key=account_key,
+                        bar_close_ms=bar_ms,
+                        closed_bar_digest=digest1,
+                    )
+                )
+
+                # Record COMPLETED settlement for (account_key, bar_ms)
+                db.record_paper_cycle(
+                    {
+                        "account_key": account_key,
+                        "scanned_at_utc": "2025-11-27T04:02:00+00:00",
+                        "bar_close_ms": bar_ms,
+                        "status": "COMPLETED",
+                        "closed_bar_digest": digest1,
+                        "strategy_version": account_key,
+                        "git_sha": "abc",
+                        "working_tree_status": "clean",
+                        "allow_dirty": False,
+                        "config_hash": "cfg",
+                        "code_hash": "code",
+                        "equity_usdt": 10000.0,
+                        "macro_regime": "ALLOW",
+                        "cb_locked": False,
+                        "open_positions_count": 0,
+                        "new_entries_count": 0,
+                        "closed_count": 0,
+                        "errors": [],
+                    },
+                    account_key=account_key,
+                )
+
+                # Identical closed-bar digest -> clean idempotent no-op (True)
+                self.assertTrue(
+                    db.verify_or_skip_settled_bar(
+                        account_key=account_key,
+                        bar_close_ms=bar_ms,
+                        closed_bar_digest=digest1,
+                    )
+                )
+
+                # Altered closed OHLCV/funding digest inside a tx -> raises CycleIdempotencyConflictError & rolls back
+                ds_altered = self._dataset(close_px=91500.0, fr_rate=0.0001)
+                digest_altered = paper_loop.compute_closed_bar_digest(ds_altered, ("BTCUSDT",), bar_ms)
+                db.save_paper_state(
+                    {
+                        "strategy_version": account_key,
+                        "mode": "PAPER",
+                        "initial_equity_usdt": 10000.0,
+                        "equity_usdt": 10000.0,
+                        "open_positions": {},
+                        "closed_count": 0,
+                        "closed_trades": [],
+                    },
+                    account_key=account_key,
+                )
+                with self.assertRaises(CycleIdempotencyConflictError):
+                    with db.transaction():
+                        db.save_paper_state(
+                            {
+                                "strategy_version": account_key,
+                                "mode": "PAPER",
+                                "initial_equity_usdt": 10000.0,
+                                "equity_usdt": 12345.0,
+                                "open_positions": {},
+                                "closed_count": 0,
+                                "closed_trades": [],
+                            },
+                            account_key=account_key,
+                        )
+                        db.verify_or_skip_settled_bar(
+                            account_key=account_key,
+                            bar_close_ms=bar_ms,
+                            closed_bar_digest=digest_altered,
+                        )
+                st = db.load_paper_state(account_key)
+                assert st is not None
+                self.assertEqual(st["equity_usdt"], 10000.0)
             finally:
                 db.close()
 

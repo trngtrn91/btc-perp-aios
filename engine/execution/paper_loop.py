@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import sys
 import time
+from collections.abc import Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -94,6 +96,64 @@ def _iso_week_key(ts_ms: int) -> str:
     dt = datetime.fromtimestamp(ts_ms / 1000.0, tz=timezone.utc)
     iso = dt.isocalendar()
     return f"{iso[0]}-W{iso[1]:02d}"
+
+
+def compute_closed_bar_digest(
+    symbol_datasets: dict[str, dict[str, Any]],
+    universe: Sequence[str],
+    bar_close_ms: int,
+    *,
+    funding_lookback_ms: int = 30 * 86_400_000,
+) -> str:
+    """
+    Deterministic SHA-256 digest of closed OHLCV bars and funding <= `bar_close_ms`.
+    Explicitly excludes transient live_tickers, book_tickers, now_utc, and external snapshots.
+    """
+    target_ms = int(bar_close_ms)
+    cutoff_fr_ms = target_ms - int(funding_lookback_ms)
+    per_symbol_facts: list[Any] = []
+    for sym in sorted(set(str(s) for s in universe)):
+        ds = symbol_datasets.get(sym)
+        if not ds:
+            per_symbol_facts.append([sym, None, []])
+            continue
+        perp_rows = [
+            c
+            for c in (ds.get("perp") or [])
+            if int(c.close_time_ms) <= target_ms
+        ][-25:]
+        perp_norm = [
+            [
+                sym,
+                int(c.close_time_ms),
+                f"{float(c.open):.8f}",
+                f"{float(c.high):.8f}",
+                f"{float(c.low):.8f}",
+                f"{float(c.close):.8f}",
+                f"{float(c.volume):.8f}",
+            ]
+            for c in sorted(perp_rows, key=lambda x: int(x.close_time_ms))
+        ]
+        fr_rows = sorted(
+            (
+                fp
+                for fp in (ds.get("funding") or [])
+                if cutoff_fr_ms < int(fp.funding_time_ms) <= target_ms
+            ),
+            key=lambda x: int(x.funding_time_ms),
+        )
+        fr_norm = [
+            [int(fp.funding_time_ms), f"{float(fp.funding_rate):.10f}"]
+            for fp in fr_rows
+        ]
+        per_symbol_facts.append([sym, perp_norm, fr_norm])
+
+    canonical = json.dumps(
+        {"bar_close_ms": target_ms, "symbols": per_symbol_facts},
+        separators=(",", ":"),
+        sort_keys=True,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def build_paper_canonical_config(profile: StrategyProfile | None = None) -> dict[str, Any]:
@@ -632,7 +692,14 @@ def process_paper_bar_cycle(
         bar_age_sec = (now_utc.timestamp() * 1000.0 - float(b.close_time_ms)) / 1000.0
         bar_stale = max_entry_bar_age_sec is not None and bar_age_sec > float(max_entry_bar_age_sec)
         cb_locked, cb_reason = cb.is_locked(b.close_time_ms, state["equity_usdt"])
-        if sym in state["open_positions"] or cb_locked or macro["regime"] == "HALT" or fr["atr"] <= 0 or bar_stale:
+        if (
+            b.close_time_ms <= fr["prev_seen_ms"]
+            or sym in state["open_positions"]
+            or cb_locked
+            or macro["regime"] == "HALT"
+            or fr["atr"] <= 0
+            or bar_stale
+        ):
             continue
 
         is_priority = sym in profile.priority_majors
@@ -769,7 +836,8 @@ def process_paper_bar_cycle(
             rng = b.high - b.low
             atr = fr["atr"]
             if (
-                w_key in state["open_positions"]
+                b.close_time_ms <= fr["prev_seen_ms"]
+                or w_key in state["open_positions"]
                 or open_wick >= profile.max_wick_slots
                 or cb_locked
                 or macro["regime"] == "HALT"
@@ -1049,6 +1117,7 @@ def process_paper_bar_cycle(
         "active_risk_pct": out_active_risk,
         "max_same_dir_heat_pct": out_max_heat,
         "daily_dd_limit_pct": out_daily_cb,
+        "cycle_eval_ms": cycle_eval_ms,
     }
 
 

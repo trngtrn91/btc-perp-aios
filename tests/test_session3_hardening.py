@@ -742,6 +742,25 @@ class TestSession3Hardening(unittest.TestCase):
                 )
                 self.assertEqual(len(fresh_res["new_entries"]), 1)
                 self.assertEqual(fresh_res["new_entries"][0]["symbol"], "BTCUSDT")
+
+                # 3) Duplicate invocation on the SAME bar after BTCUSDT stopped out/exited or already seen
+                #    MUST skip Phase 2A entry evaluation even within max_entry_bar_age_sec!
+                del fresh_state["open_positions"]["BTCUSDT"]
+                fresh_state["week_counts"] = {}
+                dup_res = paper_loop.process_paper_bar_cycle(
+                    state=fresh_state,
+                    cb=cb,
+                    reporter=rep,
+                    profile=profile,
+                    symbol_datasets=datasets,
+                    macro=macro,
+                    version_identity=ver,
+                    now_utc=datetime.fromtimestamp(bar_close_sec + 360.0, tz=timezone.utc),
+                    max_entry_bar_age_sec=900.0,
+                )
+                self.assertEqual(dup_res["new_entries"], [])
+                self.assertEqual(fresh_state["open_positions"], {})
+                self.assertEqual(fresh_state["week_counts"], {})
             finally:
                 db.close()
 
