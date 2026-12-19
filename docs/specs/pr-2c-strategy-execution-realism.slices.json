@@ -1,0 +1,362 @@
+{
+  "feature": "pr-2c-strategy-execution-realism",
+  "spec": "docs/specs/pr-2c-strategy-execution-realism.md",
+  "branch": "codex/pr-2c-strategy-execution-realism",
+  "baseline": "50461ca2488906512d642d903da5191bf8ea6d35",
+  "status": "approved",
+  "approval": {
+    "spec": "V2 approved by operator",
+    "build": "Approved for implementation and offline validation. Production activation requires separate operator approval.",
+    "march_5": "Independent read-only offline evidence item. Do not block planning or build on it. Gate any claim of 3 -> 0 on reproducing the source evidence."
+  },
+  "execution_identity": {
+    "proposal": "Add immutable execution policy pr2c-v1 independent of existing account keys and strategy/profile strings. Preserve v3.1, v3.2 and selectable pre-2C H1/S2 comparator paths. Candidate policy is explicit in isolated replay and test state only until rollout is separately authorized. Persist and hash policy/model identity separately from legacy hashes, including the static model parameters. Reject an unknown policy. For production activation, establish the per-account future bar boundary after legacy catch-up; never replay settled bars under the candidate policy. Keep pre-cutover digest compatibility and reconcile optional mark enrichment via funding audit evidence outside the decision digest. Do not update frozen test expectations to accept candidate outcomes."
+  },
+  "storage": {
+    "migration": "None proposed. Keep existing REAL point-in-time fields, JSON payload columns and existing transaction boundaries. Revisit only if restart tests show authoritative state cannot round trip under this contract.",
+    "paper_account_state": "Store full finite realized equity in existing REAL fields. Keep cash-flow policy identity/cutover in existing version_identity_json (verify persisted load/save and carry through identity regeneration).",
+    "paper_positions": "Add optional keys to existing payload_json for execution policy, exposure, fee basis and funding audit identity/cursor. New exposure/liquidation estimate fields accept JSON null tagged INSUFFICIENT_STATE. Preserve NOT NULL est_liq_price column and existing compatibility projection; use legacy numeric sentinel 0 for unavailable and never read it as an active trigger.",
+    "paper_trades": "Append new settlements only. Existing trade records remain immutable. Keep full-precision trade economics and additive component/evidence details in existing payload_json.",
+    "paper_bar_audits": "Add optional per-symbol execution evidence in diagnostics_json. Units are USDT, base quantity, UTC ms and fractional rates. Include nullable model estimates, source, policy, reason and scenario labels. Keep existing outer shape, statuses and run failure precedence.",
+    "http": "Existing interfaces and UI states preserved. No new HTTP route or UI slice."
+  },
+  "friction": {
+    "configured_roundtrip": 0.001,
+    "per_fill_rate": 0.0005,
+    "configured_one_way": 0.00015,
+    "note": "Both playbooks and registered H1 agree. Research stress-tier overrides are named scenario inputs. They do not replace active baseline constants. Debit entry fees once at accepted fill; debit exit fee at exit. Store pre-cutover fee basis explicitly. For verifiable legacy open positions, settle previously unbooked legacy entry fee against known entry notional at close without rewriting prior fills; gate unsupported states. Funding and closing reconciliation must avoid double-booking cash flows."
+  },
+  "funding": {
+    "input": "Add optional mark_price to FundingPoint and existing fundingHistory parsing. Legacy caches omit it. Use venue mark when available, and the explicitly labeled finalized perp close proxy only for historical replay. A proxy may value retrospective settlement for that bar, never influence a decision before the close. Live PAPER uses existing 4H inputs and no new minute calls. Missing required live valuation blocks new risk and keeps unsettled facts retryable.",
+    "bounds_proposal": "Use observed timestamps first. Without minute evidence, use signal close for initial fills, bar open for gaps, and bar-close bound for unobserved intrabar fills/exits. Use entry_time < fundingTime <= exit_time per leg; if a leg's modeled fill and exit have the same bound it owns no settled quantity at that timestamp. Test alternate open bound including all admissible quantities, with AMBIGUOUS_FUNDING_TIMING for settlement inside an entry/add/exit bar or within 15 seconds of its event bounds. A known price event at exact tie follows the inclusive-exit, exclusive-entry policy. Route funding to exactly one interval. Retrying an applied funding fact must not post it again."
+  },
+  "liquidation": {
+    "model": "MODEL_APPROX_MMR, schedule snapshot proposal assembled from dated public USDⓈ-M announcements. Bracket tuples are inclusive upper mark notional in USDT, maintenance rate fraction, continuity deduction in USDT. Deduction is prior deduction plus lower boundary times the rate increase. Solve isolated equity at mark equal to mark notional times MMR minus deduction, then verify chosen bracket at the solved mark. No extrapolation past modeled coverage. Flag unsupported exposure, block increases and retain independently supported exits. Do not infer venue margin or insurance behavior from simulation.",
+    "tiers": {
+      "BTCUSDT": [
+        [
+          300000,
+          0.004,
+          0
+        ],
+        [
+          800000,
+          0.005,
+          300
+        ]
+      ],
+      "ETHUSDT": [
+        [
+          300000,
+          0.004,
+          0
+        ],
+        [
+          800000,
+          0.005,
+          300
+        ]
+      ],
+      "SOLUSDT": [
+        [
+          50000,
+          0.005,
+          0
+        ],
+        [
+          400000,
+          0.0065,
+          75
+        ]
+      ],
+      "BNBUSDT": [
+        [
+          10000,
+          0.005,
+          0
+        ],
+        [
+          50000,
+          0.006,
+          10
+        ],
+        [
+          100000,
+          0.01,
+          210
+        ],
+        [
+          500000,
+          0.02,
+          1210
+        ]
+      ],
+      "XRPUSDT": [
+        [
+          10000,
+          0.0065,
+          0
+        ],
+        [
+          150000,
+          0.01,
+          35
+        ],
+        [
+          400000,
+          0.0125,
+          410
+        ]
+      ],
+      "LINKUSDT": [
+        [
+          10000,
+          0.005,
+          0
+        ],
+        [
+          50000,
+          0.01,
+          50
+        ],
+        [
+          160000,
+          0.015,
+          300
+        ],
+        [
+          800000,
+          0.02,
+          1100
+        ]
+      ]
+    },
+    "bound": "At $10,000 equity the old 20× sizing cap is $200,000 before add price effects. With the new filled-margin ceiling the per-account allocated entry notional is at most $190,000 at 20×. This bound can exceed published Tier-1 caps for SOL, BNB, XRP and LINK, and is below the cited BTC/ETH Tier-1 caps. Actual H1 quantity is additionally constrained by risk sizing (roughly $31,000 full-size at the minimum stop before adds at seed equity). Tier selection uses mark notional, and equity and mark notional move. A Tier-1-only model is insufficient.",
+    "clearance_proposal": "Baseline static model charges 1.25% of liquidation exit notional for all six as a separate cash-flow component in addition to ordinary fill fees. The public rules listing verifies this rate for BTC, ETH, XRP and LINK. The plan uses the same rate as a modeling assumption for BNB and SOL, pending symbol-specific verification at build or written approval of the approximation. Include zero-clearance and 1.50% clearance sensitivities. This is not a venue bankruptcy or collectibility model. Model fee is excluded from the trigger equation.",
+    "price_policy_proposal": "Use trade path for protective stops and adds. Use mark path for liquidation when time-aligned evidence exists. For PAPER with valid 4H trade OHLC and no mark OHLC, use the same trade path as an explicitly tagged PROXY_PERP_OHLC approximation. Detect unique open breach before range. If both protection levels are breached at open, or clocks/sources leave a residual tie, use estimated liquidation as the proposed authoritative fallback and report the stop outcome offline. On a comparable adverse path that crosses both away from the open, nearer level wins. Canonical add-before-stop only applies to ambiguous range touches and respects pre-bar stop, margin, liquidation and gap precedence. For a triggered estimated liquidation without observed execution, propose the trigger level for a non-gap fill reference and the adverse opening trade price for a gap; use a contemporaneous executable trade observation when available. Report the evidence source and do not infer a venue fill from the mark alone.",
+    "references": [
+      "https://www.binance.com/en/square/post/28421257341833",
+      "https://www.binance.com/en/support/announcement/detail/aa1d165426df4a7a84a0005a5a2f1e03",
+      "https://www.binance.com/en/support/announcement/detail/d75c5ca94f704e96a6a4e55ffddfd65d",
+      "https://www.binance.com/en/support/announcement/detail/e778988edec446038ad536bcb0c8d460",
+      "https://www.binance.com/en/support/announcement/detail/6995f8a0de1b4945a36e42a580eb652c",
+      "https://www.binance.com/en-GB/futures/trading-rules/perpetual",
+      "https://www.binance.com/en/support/faq/detail/b3c689c1f50a44cabb3a84e663b81d93"
+    ]
+  },
+  "offline_validation": {
+    "validation_split_cutover_ms": 1764259199999,
+    "windows": [
+      {
+        "label": "Holdout",
+        "from_ms": 1672545599999,
+        "through_ms": 1764244799999,
+        "start_utc": "2023-01-01T03:59:59.999Z",
+        "end_utc": "2025-11-27T11:59:59.999Z",
+        "bar_count": 6369,
+        "warmup_from_ms": 1670241599999,
+        "warmup_through_ms": 1672531199999
+      },
+      {
+        "label": "Recent IS",
+        "from_ms": 1764259199999,
+        "through_ms": 1780228799999,
+        "start_utc": "2025-11-27T15:59:59.999Z",
+        "end_utc": "2026-05-31T11:59:59.999Z",
+        "bar_count": 1110,
+        "warmup_from_ms": 1761955199999,
+        "warmup_through_ms": 1764244799999
+      },
+      {
+        "label": "Recent OOS",
+        "from_ms": 1780243199999,
+        "through_ms": 1795780799999,
+        "start_utc": "2026-05-31T15:59:59.999Z",
+        "end_utc": "2026-11-27T11:59:59.999Z",
+        "bar_count": 1080,
+        "warmup_from_ms": 1777939199999,
+        "warmup_through_ms": 1780228799999
+      }
+    ],
+    "windows_rule": "Inclusive row bounds. The 160 complete common warmup candles end one 4H bar before the first scored close. Scoring is supplied with a 35-calendar-day funding lookback on each scored decision and explicit leading-edge coverage. Record any incomplete funding or warmup coverage as a preflight failure. Initialize each independent partition flat at H1 $10,000 or S2 $500. Warmups feed causal features only, with no trading, realized PnL carry or scored overlap. Freeze IS selections before OOS. Label full-period continuity replay separately. Disclose prior use of holdout for v3.1. End of scored datasets is the last common Core-6 close.",
+    "manifest": "Require read-only explicit Core-6 input root with each symbol's local perp, spot and funding records, per-file SHA-256, range, schema, source and coverage, and aggregate SHA-256. Verify alignment, continuity, duplicates, presence of settlement marks or named proxy, minimum funding history and scored disjointness before any simulation. Filter/model/policy/calendar inputs carry source/hash. Never run the download-capable loader or legacy research CLI on missing input. Disable network and write artifacts/Registry v2 only to an explicitly supplied isolated output root. Report baseline vs candidate fills and active per-profile metrics with canonical and alternative scenarios. Registry rows use exploratory status.",
+    "observed_cache": "Recent and holdout caches cover the proposed 4H close ranges. Recent Core-6 has zero funding marks across all six full files. In the 35-day window preceding recent IS through its first close, BTC has 105 recorded funding events and the other five each have 104, with their first record at 2025-10-24 00:00 UTC. This partial opening interval reflects staggered cache coverage. Proposed preflight validates actual timestamp provenance, cadence and required history for the existing signal statistic. Record the partial edge interval explicitly, never synthesize a missing settlement, and block comparisons if minimum usable signal history or in-window funding coverage fails."
+  },
+  "frozen": [
+    "main working tree",
+    "advisor/**",
+    "web/**",
+    "deploy/**",
+    "scripts/**",
+    "config/**",
+    "data/**",
+    "production databases and credentials",
+    "frozen v3.1/historical v3.2 behavior and artifacts",
+    "independent research tracks",
+    "PTI-09",
+    "PTI-11"
+  ],
+  "verification_environment": "Run from isolated source and temporary state. Set up audited cache copies for suites that load the 365d fixtures. No operational daemon. Windows PowerShell test uses the existing stub. Local loopback may be needed for Windows asyncio. Each verify_cmd is a PowerShell-compatible native Python command. A named new module must exist and have its slice's assertions before its command can pass. Full-suite and later browser/playtest gates remain governed by AGENTS.md and are outside this plan stage. Stage-specific commands referencing new tests are build acceptance commands. Baseline command is available immediately.",
+  "checkpoints": [
+    "After slice 3 verify fresh cap and execution calculations plus legacy characterization.",
+    "After slice 6 verify both PAPER profiles on synthetic data and no regression in legacy recovery.",
+    "After slice 9 confirm replay parity, isolated Registry v2 and all regression guards. No candidate production activation without explicit rollout authority."
+  ],
+  "slices": [
+    {
+      "id": "slice-2c-1-position-risk",
+      "depends_on": [],
+      "allowed_files": [
+        "engine/strategy/execution_realism.py",
+        "engine/strategy/sizing.py",
+        "tests/test_pr2c_position_risk.py"
+      ],
+      "verify_cmd": "python -B -m unittest tests.test_pr2c_position_risk tests.test_sizing_and_fees -v",
+      "acceptance": [
+        "Static bracket inputs, continuity deductions and threshold repricing are deterministic for Core-6, both sides and tier boundaries.",
+        "Option A geometry and actual priced/filtered exposure reconcile. Account margin checks every fill and reject insufficient or non-finite inputs while preserving exits."
+      ],
+      "status": "approved"
+    },
+    {
+      "id": "slice-2c-2-bar-fills",
+      "depends_on": [
+        "slice-2c-1-position-risk"
+      ],
+      "allowed_files": [
+        "engine/strategy/execution_realism.py",
+        "tests/test_pr2c_bar_fills.py"
+      ],
+      "verify_cmd": "python -B -m unittest tests.test_pr2c_bar_fills tests.test_sizing_and_fees -v",
+      "acceptance": [
+        "Price-path priority, gap open, both-side stop and liquidation, mark/price provenance and dual-gap behavior reconcile against independent fixtures.",
+        "Canonical eligible add-before-stop and alternative remain explicit. Rejected add retains eligibility and applies no mutation. Fill fees and clearance cost reconcile."
+      ],
+      "status": "approved"
+    },
+    {
+      "id": "slice-2c-3-funding-evidence",
+      "depends_on": [
+        "slice-2c-2-bar-fills"
+      ],
+      "allowed_files": [
+        "engine/models.py",
+        "engine/providers/binance_rest.py",
+        "engine/strategy/execution_realism.py",
+        "tests/test_pr2c_funding.py"
+      ],
+      "verify_cmd": "python -B -m unittest tests.test_pr2c_funding tests.test_no_lookahead -v",
+      "acceptance": [
+        "Preserve optional venue mark and original timestamps without breaking old loaders.",
+        "Verify per-leg funding eligibility, signs, deduplication, timing alternatives, proxy provenance and 8h/4h/1h inputs without a fixed cadence assumption."
+      ],
+      "status": "approved"
+    },
+    {
+      "id": "slice-2c-4-paper-h1",
+      "depends_on": [
+        "slice-2c-3-funding-evidence"
+      ],
+      "allowed_files": [
+        "engine/execution/paper_loop.py",
+        "engine/strategy/h1_risk.py",
+        "engine/strategy/execution_realism.py",
+        "tests/test_pr2c_paper_h1.py"
+      ],
+      "verify_cmd": "python -B -m unittest tests.test_pr2c_paper_h1 tests.test_h1_risk tests.test_paper_atomicity -v",
+      "acceptance": [
+        "Explicit candidate H1 path runs shared fill/settlement policy end to end with finite precision and explicit evidence.",
+        "Legacy H1 behavior, entries, circuit-breaker and heat gates remain reproducible."
+      ],
+      "status": "approved"
+    },
+    {
+      "id": "slice-2c-5-paper-s2",
+      "depends_on": [
+        "slice-2c-4-paper-h1"
+      ],
+      "allowed_files": [
+        "engine/strategy/s2_playbook.py",
+        "engine/execution/paper_loop.py",
+        "engine/strategy/execution_realism.py",
+        "tests/test_pr2c_paper_s2.py"
+      ],
+      "verify_cmd": "python -B -m unittest tests.test_pr2c_paper_s2 tests.test_multi_playbook -v",
+      "acceptance": [
+        "Explicit S2 path shares price and accounting semantics and retains filter, quote drift and soak checks.",
+        "Risk increase is rejected under missing or insufficient input. No intrabar REST route."
+      ],
+      "status": "approved"
+    },
+    {
+      "id": "slice-2c-6-restart-and-recovery",
+      "depends_on": [
+        "slice-2c-5-paper-s2"
+      ],
+      "allowed_files": [
+        "engine/execution/paper_loop.py",
+        "engine/storage/db.py",
+        "tests/test_pr2c_restart.py",
+        "tests/test_paper_recovery.py"
+      ],
+      "verify_cmd": "python -B -m unittest tests.test_pr2c_restart tests.test_paper_recovery tests.test_paper_atomicity -v",
+      "acceptance": [
+        "Forward-only cutover, no DDL, no settled history rewrite, nullable estimates, transactional evidence and durable settlement identity survive reload.",
+        "Equity/PnL/quantity satisfy operator tolerance. Verify stale feeds, competing updates, exit priority and compound failure audit."
+      ],
+      "status": "approved"
+    },
+    {
+      "id": "slice-2c-7-replay-parity",
+      "depends_on": [
+        "slice-2c-6-restart-and-recovery"
+      ],
+      "allowed_files": [
+        "engine/backtest/basket_4h.py",
+        "engine/execution/parity_replay.py",
+        "tests/test_pr2c_replay.py"
+      ],
+      "verify_cmd": "python -B -m unittest tests.test_pr2c_replay tests.test_h1_paper_parity tests.test_session3_hardening -v",
+      "acceptance": [
+        "Both profiles reconcile canonical fills, funding, fee components, margin and risk states with PAPER fixtures and independent expectations.",
+        "Deterministic alternative results and offline-only timestamped evidence. Preserve frozen v3.1 and v3.2 methods/results. Enable explicit legacy comparators and new reference by policy identity. Validate S2 at $500 and H1 at $10,000."
+      ],
+      "status": "approved"
+    },
+    {
+      "id": "slice-2c-8-registry-offline-validation",
+      "depends_on": [
+        "slice-2c-7-replay-parity"
+      ],
+      "allowed_files": [
+        "engine/learning/governance.py",
+        "analysis/pr2c_validation.py",
+        "tests/test_pr2c_validation.py"
+      ],
+      "verify_cmd": "python -B -m unittest tests.test_pr2c_validation tests.test_governance tests.test_reproducibility -v",
+      "acceptance": [
+        "Explicit preflight manifest and strictly disjoint UTC windows. No downloading or production writes. Run offline comparisons by profile at actual capital and record scenario results and calendar mode.",
+        "Provide evidence exports suitable for Gate A. Statistical Go/Pivot/Kill runs after PR #2C under separate authorization."
+      ],
+      "status": "approved"
+    },
+    {
+      "id": "slice-2c-9-regression-closeout",
+      "depends_on": [
+        "slice-2c-8-registry-offline-validation"
+      ],
+      "allowed_files": [
+        "tests/test_advisor_guardrails.py",
+        "tests/test_pr2c_restart.py"
+      ],
+      "verify_cmd": "python -B -m unittest discover -s tests -v",
+      "acceptance": [
+        "Record deliberate candidate policy hash/stamp and retain frozen profile comparison evidence and guard coverage.",
+        "Run complete isolated Python regression and hand off for AGENTS.md verification and fresh-context review."
+      ],
+      "status": "approved"
+    }
+  ],
+  "estimated_scope": "All slices are small or medium (2–4 exact files). Each slice requires TDD and an atomic commit after its verifies pass. No UI changes.",
+  "baseline_verify_cmd": "python -B -m unittest tests.test_sizing_and_fees tests.test_h1_risk -v"
+}

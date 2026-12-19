@@ -70,6 +70,20 @@ class TestPR2CReplay(unittest.TestCase):
             self.assertIsNone(legacy["execution_policy"])
             self.assertEqual(self.replay(account, 183)["execution_policy"], EXECUTION_POLICY)
 
+    def test_replay_counts_scored_tier_bars_and_first_gate_rejections(self):
+        for account in ("v3.5-cta-core-h1", "cta-s2-500"):
+            with self.subTest(account=account):
+                run = self.replay(account, 183)
+                self.assertEqual(run["bars_replayed"], 4)
+                self.assertEqual(run["halt_timestamps_ms"], [])
+                self.assertEqual(run["cb_lock_timestamps_ms"], [])
+                if account == "v3.5-cta-core-h1":
+                    self.assertEqual(sum(run["tier_bar_counts"].values()), 4)
+        start = self.perp[170].close_time_ms
+        run = replay_execution_window(self.data, start, start, account_key="v3.5-cta-core-h1",
+                                      exchange_filters=DEFAULT_EXCHANGE_FILTERS)
+        self.assertEqual(run["first_gate_rejection_counts"], {"NO_BREAKOUT": 1})
+
     def test_h1_rejects_margin_for_leg_two_and_three_and_keeps_them_pending(self):
         opened = self.replay("v3.5-cta-core-h1", 180)["open_positions"]["BTCUSDT"]
         top = opened["pending_legs"][-1]["px"]

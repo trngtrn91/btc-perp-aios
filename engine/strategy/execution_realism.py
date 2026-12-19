@@ -7,6 +7,7 @@ from typing import Any
 
 from engine.features.causal_smc import compute_causal_atr_pct
 from engine.models import Candle, Direction, FundingPoint, merge_funding_observation
+from engine.providers.binance_rest import FUNDING_DEVIATION_MS, missing_funding_slots
 
 
 EXECUTION_POLICY = "pr2c-v1"
@@ -95,17 +96,21 @@ def allows_isolated_fill(
     allocated_margins: Iterable[float | None],
     fill_price: float,
     quantity: float,
-    leverage: float,
+    leverage: float | None,
+    *,
+    entry_fee: float = 0.0,
 ) -> bool:
-    """Gate a filled leg using projected account margin and realized equity."""
-    if not all(_finite_positive(value) for value in (realized_equity, fill_price, quantity, leverage)):
+    """Gate a filled leg using projected account margin and post-fee realized equity."""
+    if not isfinite(entry_fee) or entry_fee < 0 or not all(
+        _finite_positive(value) for value in (realized_equity - entry_fee, fill_price, quantity, leverage)
+    ):
         return False
     allocated = 0.0
     for margin in allocated_margins:
         if margin is None or not isfinite(margin) or margin < 0:
             return False
         allocated += margin
-    return allocated + fill_price * quantity / leverage <= ACCOUNT_MARGIN_FRACTION * realized_equity
+    return allocated + fill_price * quantity / leverage <= ACCOUNT_MARGIN_FRACTION * (realized_equity - entry_fee)
 
 
 def gross_stop_exposure(
@@ -143,8 +148,8 @@ class OpenPosition:
     direction: Direction
     entry_price: float
     quantity: float
-    allocated_margin: float
-    leverage: float
+    allocated_margin: float | None
+    leverage: float | None
     stop_price: float
     est_liq_price: float | None
     est_liq_price_status: str
@@ -276,10 +281,11 @@ def resolve_bar_fills(
         reference = trade.open if at_open else order.trigger
         price = reference * entry_factor
         qty = filter_quantity(price, order.quantity) if filter_quantity is not None else order.quantity
+        fee = qty * price * fee_rt / 2
         if not _finite_positive(qty) or qty > order.quantity:
             skipped.append((order.leg, "EXCHANGE_FILTER"))
         elif not allows_isolated_fill(
-            realized_equity, (*margins, position.allocated_margin), price, qty, position.leverage,
+            realized_equity, (*margins, position.allocated_margin), price, qty, position.leverage, entry_fee=fee,
         ):
             skipped.append((order.leg, "MARGIN_LIMIT"))
         else:
@@ -293,7 +299,6 @@ def resolve_bar_fills(
                 position = replace(position, entry_price=avg_entry, quantity=total_qty,
                                    allocated_margin=collateral, est_liq_price=estimate.price,
                                    est_liq_price_status=estimate.status)
-                fee = qty * price * fee_rt / 2
                 adds.append(AddFill(order.leg, qty, price, fee))
                 realized_equity -= fee
                 # An opening add can change the threshold at the open. An inferred
@@ -363,8 +368,6 @@ def liquidation_cash_flow(
                                capped + booked_entry_fees, capped - raw)
 
 
-FUNDING_DEVIATION_MS = 15_000
-
 
 @dataclass(frozen=True)
 class FundingLeg:
@@ -384,7 +387,7 @@ class FundingLeg:
 class FundingSettlement:
     funding_time_ms: int
     effective_bound_ms: int
-    rate: float
+    rate: float | None
     quantity: float
     mark_price: float | None
     mark_source: str
@@ -416,6 +419,8 @@ def settle_bar_funding(
     historical_perp_close: float | None = None,
     applied_funding_times: Collection[int] = (),
     use_bar_bounds: bool = True,
+    previous_funding_cutoff_ms: int | None = None,
+    missing_slots: Iterable[int] = (),
 ) -> tuple[FundingSettlement, ...]:
     """Value a position's funding facts without mutating it or posting to a ledger.
 
@@ -430,7 +435,8 @@ def settle_bar_funding(
     if any(not _finite_positive(leg.quantity) for leg in position_legs):
         raise ValueError("Invalid settled quantity")
     boundary_ms = close_ms + 1
-    previous_cutoff = previous_close_ms + 1 + FUNDING_DEVIATION_MS
+    previous_cutoff = (previous_close_ms + 1 + FUNDING_DEVIATION_MS if previous_funding_cutoff_ms is None
+                       else previous_funding_cutoff_ms)
     cutoff = boundary_ms + FUNDING_DEVIATION_MS
 
     sign = -1 if direction == "LONG" else 1
@@ -441,9 +447,10 @@ def settle_bar_funding(
             by_time[timestamp] = merge_funding_observation(by_time.get(timestamp), point)
 
     settlements = []
-    for timestamp, point in sorted(by_time.items()):
+    for timestamp in sorted(by_time.keys() | set(missing_slots)):
         if timestamp in applied_funding_times:
             continue
+        point = by_time.get(timestamp)
         jittered = timestamp >= boundary_ms
         effective = boundary_ms if jittered and use_bar_bounds else timestamp
         qty = sum(leg.quantity for leg in position_legs if leg.active(effective))
@@ -457,7 +464,11 @@ def settle_bar_funding(
         alternate_quantities.discard(qty)
         alternatives = tuple(sorted(alternate_quantities))
 
-        if point.mark_price is not None:
+        if point is None:
+            if not qty and not alternatives:
+                continue
+            mark, source = None, "UNAVAILABLE"
+        elif point.mark_price is not None:
             mark, source = point.mark_price, "VENUE_MARK"
         elif historical_perp_close is not None and _finite_positive(historical_perp_close):
             mark, source = historical_perp_close, "PROXY_PERP_CLOSE"
@@ -467,7 +478,7 @@ def settle_bar_funding(
         def cash_flow(quantity: float) -> float | None:
             if quantity == 0:
                 return 0.0
-            if mark is None:
+            if mark is None or point is None:
                 return None
             result = sign * quantity * mark * point.funding_rate
             if not isfinite(result):
@@ -477,10 +488,12 @@ def settle_bar_funding(
         flags = []
         if jittered or any(_funding_timing_uncertain(leg, timestamp) for leg in position_legs):
             flags.append("AMBIGUOUS_FUNDING_TIMING")
-        if mark is None and (qty or any(alternatives)):
+        if point is None:
+            flags.append("MISSING_FUNDING_SETTLEMENT")
+        elif mark is None and (qty or any(alternatives)):
             flags.append("MISSING_FUNDING_MARK")
         settlements.append(FundingSettlement(
-            timestamp, effective, point.funding_rate, qty, mark, source, cash_flow(qty),
+            timestamp, effective, point.funding_rate if point else None, qty, mark, source, cash_flow(qty),
             tuple(flags), alternatives, tuple(cash_flow(alt) for alt in alternatives),
         ))
     return tuple(settlements)
@@ -496,7 +509,7 @@ def candidate_enabled(identity: dict[str, Any]) -> bool:
 def _position_fees(pos: dict[str, Any], fee_rt: float) -> dict[str, float]:
     return pos.get("fee_basis") or {
         "booked_entry_fees": 0.0,
-        "legacy_entry_fees_due": pos["notional"] * fee_rt / 2,
+        "legacy_entry_fees_due": (pos.get("notional") or pos["entry"] * pos["qty"]) * fee_rt / 2,
     }
 
 
@@ -532,15 +545,15 @@ def candidate_risk_blocked(state: dict[str, Any]) -> bool:
 def candidate_open_position(state: dict[str, Any], pos: dict[str, Any], fee_rt: float) -> bool:
     equity = state["equity_usdt"]
     margins = (p.get("margin_allocated_usdt") for p in state["open_positions"].values())
+    fee = pos["notional"] * fee_rt / 2
     if candidate_risk_blocked(state) or not allows_isolated_fill(
-        equity, margins, pos["entry"], pos["qty"], pos["leverage"],
+        equity, margins, pos["entry"], pos["qty"], pos["leverage"], entry_fee=fee,
     ):
         return False
     margin = pos["notional"] / pos["leverage"]
     estimate = isolated_liquidation(pos["symbol"], pos["direction"], pos["entry"], pos["qty"], margin)
     if estimate.status not in ("VALID", "NO_POSITIVE_THRESHOLD"):
         return False
-    fee = pos["notional"] * fee_rt / 2
     pos.update(margin_allocated_usdt=margin, est_liq_price=estimate.price,
                est_liq_price_status=estimate.status, execution_policy=EXECUTION_POLICY,
                fee_basis={"booked_entry_fees": fee, "legacy_entry_fees_due": 0.0})
@@ -561,6 +574,29 @@ def candidate_mtm_equity(state: dict[str, Any], marks: dict[str, float], fee_rt:
     return equity
 
 
+def candidate_funding_blocked(
+    state: dict[str, Any], frames: dict[str, dict[str, Any]],
+) -> bool:
+    """Check current position inputs account-wide before any symbol can increase risk."""
+    for pos in state["open_positions"].values():
+        frame = frames.get(pos["symbol"])
+        if frame is None or frame["bar"].close_time_ms <= frame["prev_seen_ms"]:
+            continue
+        bar = frame["bar"]
+        previous = frame["prev_seen_ms"] or frame["perp"][frame["idx"] - 1].close_time_ms
+        handoff = pos.get("legacy_funding_through_ms")
+        cutoff = handoff if handoff is not None else previous + 1 + FUNDING_DEVIATION_MS
+        cutoff = max(cutoff, pos.get("funding_cursor_ms", 0))
+        boundary = bar.close_time_ms + 1
+        funding = frame["funding"]
+        if missing_funding_slots(funding, previous + 1, boundary) or (
+            handoff is not None and missing_funding_slots(funding, handoff, handoff + 1)
+        ) or any(point.mark_price is None and cutoff < point.funding_time_ms <= boundary + FUNDING_DEVIATION_MS
+                 for point in funding):
+            return True
+    return False
+
+
 def manage_candidate_position(
     state: dict[str, Any],
     pos_key: str,
@@ -576,6 +612,7 @@ def manage_candidate_position(
     bar_flags: dict[str, Any],
     filter_quantity: Callable[[float, float], float] | None = None,
     historical_funding: bool = False,
+    funding_blocked: bool = False,
 ) -> dict[str, Any] | None:
     """Manage an existing opt-in PAPER position without performing I/O."""
     pos = state["open_positions"][pos_key]
@@ -586,12 +623,12 @@ def manage_candidate_position(
     pending_by_leg = {
         offset: leg for offset, leg in enumerate(pos.get("pending_legs", ()), 2) if not leg["filled"]
     }
-    pending = [] if candidate_risk_blocked(state) else [
+    pending = [] if funding_blocked or candidate_risk_blocked(state) else [
         PendingAdd(number, leg["px"], leg["qty"]) for number, leg in pending_by_leg.items()
     ]
     position = OpenPosition(
-        pos["symbol"], pos["direction"], pos["entry"], before_qty, pos.get("margin_allocated_usdt", 0),
-        pos["leverage"], pos["trail_stop"], pos.get("est_liq_price"),
+        pos["symbol"], pos["direction"], pos["entry"], before_qty, pos.get("margin_allocated_usdt"),
+        pos.get("leverage"), pos["trail_stop"], pos.get("est_liq_price"),
         pos.get("est_liq_price_status", "INSUFFICIENT_STATE"),
     )
     result = resolve_bar_fills(
@@ -617,19 +654,35 @@ def manage_candidate_position(
 
     before_ms = prev_seen_ms or perp[index - 1].close_time_ms
     cursor = pos.get("funding_cursor_ms", 0)
-    evidence = settle_bar_funding(
+    handoff = pos.pop("legacy_funding_through_ms", None)
+    evidence = ()
+    if handoff is not None:
+        # Legacy settled through the previous close. Its post-boundary tail belongs
+        # to the inherited quantity even if the new bar exits at the open.
+        evidence = tuple(settle_bar_funding(
+            (point for point in funding if point.funding_time_ms > cursor),
+            [FundingLeg(pos["opened_at_ms"], before_qty)], pos["direction"],
+            handoff - 1, handoff, previous_funding_cutoff_ms=handoff,
+            historical_perp_close=perp[index - 1].close if historical_funding else None,
+            use_bar_bounds=False, missing_slots=missing_funding_slots(funding, handoff, handoff + 1),
+        ))
+    evidence += tuple(settle_bar_funding(
         (point for point in funding if point.funding_time_ms > cursor), funding_legs,
         pos["direction"], before_ms, bar.close_time_ms,
         historical_perp_close=bar.close if historical_funding else None,
-    )
+        missing_slots=missing_funding_slots(funding, before_ms + 1, boundary),
+    ))
     funding_rows = []
+    unsettled = state.get("unsettled_funding", {})
     for item in evidence:
-        row = asdict(item)
-        row["event_identity"] = f"{account_key}:{pos_key}:{pos['opened_at_ms']}:{item.funding_time_ms}"
+        identity = f"{account_key}:{pos_key}:{pos['opened_at_ms']}:{item.funding_time_ms}"
+        if identity in unsettled:
+            continue
+        row = asdict(item) | {"event_identity": identity}
         funding_rows.append(row)
         if item.cash_flow is None:
             state.setdefault("unsettled_funding", {})[row["event_identity"]] = row | {
-                "symbol": pos["symbol"], "direction": pos["direction"],
+                "symbol": pos["symbol"], "direction": pos["direction"], "pos_key": pos_key,
             }
         else:
             pos["funding_pnl"] += item.cash_flow
@@ -710,10 +763,10 @@ def manage_candidate_position(
     state["closed_count"] += 1
     del state["open_positions"][pos_key]
     return {key: pos[key] for key in (
-        "symbol", "direction", "leverage", "opened_at_ms", "entry", "qty",
+        "symbol", "direction", "opened_at_ms", "entry", "qty",
         "initial_stop", "risk_usdt", "legs_filled", "fee_basis", "exposure",
     )} | {key: pos.get(key, "") for key in ("strategy_version", "git_sha", "config_hash", "code_hash", "sleeve")} | {
-        "trade_id": f"paper_{state['closed_count']:04d}", "mode": "PAPER",
+        "trade_id": f"paper_{state['closed_count']:04d}", "mode": "PAPER", "leverage": pos.get("leverage"),
         "closed_at_ms": bar.close_time_ms, "exit": exit_price, "exit_reason": exit_fill.reason,
         "execution_policy": EXECUTION_POLICY, "net_pnl": net,
         "net_r": net / pos["risk_usdt"] if pos["risk_usdt"] > 0 else 0.0,

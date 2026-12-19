@@ -5,6 +5,7 @@ import json
 import sys
 import tempfile
 from bisect import bisect_left, bisect_right
+from collections import Counter
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -999,6 +1000,11 @@ def replay_execution_window(
     fills = []
     execution_evidence = []
     equity = []
+    first_gate_rejections = Counter()
+    tier_bar_counts = Counter()
+    halt_timestamps = []
+    cb_lock_timestamps = []
+    halted = cb_locked = False
     result = {}
     with tempfile.TemporaryDirectory(prefix="pr2c-replay-") as temporary:
         db = StateDB(Path(temporary) / "parity.sqlite")
@@ -1037,6 +1043,16 @@ def replay_execution_window(
                     if diag.get("execution_evidence", {}).keys() - {"exposure"}
                 )
                 equity.append((ts, result["mtm_equity_usdt"]))
+                first_gate_rejections.update(result["entry_rejections"].values())
+                if "h1_tier" in result:
+                    tier_bar_counts[result["h1_tier"]] += 1
+                halt_now = result.get("soak_status") == "KILL_TRIGGERED"
+                cb_locked_now = result["cb_locked"]
+                if halt_now and not halted:
+                    halt_timestamps.append(ts)
+                if cb_locked_now and not cb_locked:
+                    cb_lock_timestamps.append(ts)
+                halted, cb_locked = halt_now, cb_locked_now
         finally:
             db.close()
 
@@ -1046,6 +1062,9 @@ def replay_execution_window(
         "ending_mtm_equity": result["mtm_equity_usdt"], "bars_replayed": len(timeline),
         "open_positions": state["open_positions"], "trades": state["closed_trades"],
         "fills": fills, "equity": equity, "execution_evidence": execution_evidence,
+        "first_gate_rejection_counts": dict(first_gate_rejections),
+        "tier_bar_counts": dict(tier_bar_counts),
+        "halt_timestamps_ms": halt_timestamps, "cb_lock_timestamps_ms": cb_lock_timestamps,
         "risk_state": {k: result[k] for k in ("cb_locked", "mtm_dd_pct", "h1_tier", "soak_status") if k in result},
     }
 

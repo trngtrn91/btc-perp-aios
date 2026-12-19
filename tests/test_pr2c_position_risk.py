@@ -4,6 +4,7 @@ import unittest
 from engine.strategy.execution_realism import (
     MODEL_APPROX_MMR,
     allows_isolated_fill,
+    candidate_open_position,
     gross_stop_exposure,
     isolated_liquidation,
     maintenance_bracket,
@@ -49,6 +50,13 @@ class TestPR2CPositionRisk(unittest.TestCase):
         self.assertFalse(allows_isolated_fill(0, [], 100, 1, 10))
         self.assertFalse(allows_isolated_fill(100, [math.nan], 100, 1, 10))
         self.assertFalse(allows_isolated_fill(100, [None], 100, 1, 10))
+
+    def test_leg_one_reserves_fee_at_the_95_percent_allocation_boundary(self):
+        state = {"equity_usdt": 100, "open_positions": {}}
+        order = dict(symbol="BTCUSDT", direction="LONG", entry=100, qty=9.5,
+                     notional=950, leverage=10, trail_stop=98)
+        self.assertFalse(candidate_open_position(state, order, .001))
+        self.assertEqual(state["equity_usdt"], 100)
 
     def test_stop_exposure_uses_filled_sizes_and_preserves_pyramid_geometry(self):
         for direction, stop, legs in [

@@ -55,6 +55,7 @@ from engine.strategy.execution_realism import (
     FUNDING_DEVIATION_MS,
     MMR_SNAPSHOT,
     candidate_enabled,
+    candidate_funding_blocked,
     candidate_mtm_equity,
     candidate_open_position,
     candidate_risk_blocked,
@@ -181,9 +182,7 @@ def compute_closed_bar_digest(
             [int(fp.funding_time_ms), f"{float(fp.funding_rate):.10f}"]
             for fp in fr_rows
         ]
-        if execution_policy == EXECUTION_POLICY:
-            for fact, fp in zip(fr_norm, fr_rows):
-                fact.append(fp.mark_price)
+        # Optional settlement marks enrich the funding audit, independent of the decision digest.
         per_symbol_facts.append([sym, perp_norm, spot_norm, fr_norm])
 
     facts = {"bar_close_ms": target_ms, "symbols": per_symbol_facts}
@@ -442,6 +441,7 @@ def _manage_position_on_bar(
         if prev_ms < fp.funding_time_ms <= b.close_time_ms:
             pay = (pos["qty"] * b.close) * fp.funding_rate
             pos["funding_pnl"] += -pay if is_long else pay
+            pos["funding_cursor_ms"] = max(pos.get("funding_cursor_ms", 0), fp.funding_time_ms)
 
     hit = False
     exit_px = b.close
@@ -611,6 +611,7 @@ def process_paper_bar_cycle(
     entries_blocked_reason: str = "CATCHUP_ENTRIES_SUPPRESSED",
     target_close_ms: int | None = None,
     historical_funding: bool = False,
+    funding_degraded: bool = False,
 ) -> dict[str, Any]:
     """
     Pure two-phase bar cycle shared by live `run_paper_cycle` and `parity_replay.py`:
@@ -744,6 +745,9 @@ def process_paper_bar_cycle(
         ),
     )
 
+    funding_blocked = candidate and (
+        funding_degraded or (not historical_funding and candidate_funding_blocked(state, frames))
+    )
     bar_flags: dict[str, Any] = {"ambiguous_count": 0, "by_symbol": {}}
     for pkey in ordered_pos_keys:
         if pkey not in state["open_positions"]:
@@ -761,7 +765,7 @@ def process_paper_bar_cycle(
                     state, pkey, fr["perp"], fr["idx"], fr["funding"], fr["prev_seen_ms"],
                     account_key=cb.account_key, fee_rt=fee_rt, slip=slip_one_way,
                     pyramid_fills=pyramid_fills, bar_flags=bar_flags,
-                    historical_funding=historical_funding,
+                    historical_funding=historical_funding, funding_blocked=funding_blocked,
                 )
                 if closed is not None:
                     cb.record_trade_result(b.close_time_ms, equity_before, closed["net_pnl"])
@@ -799,9 +803,14 @@ def process_paper_bar_cycle(
         entry_max_heat_pct = profile.max_same_dir_heat_pct
 
     # Phase 2A: Scan Sleeve A (CTA) across universe AFTER all exits are settled
-    if candidate and candidate_risk_blocked(state):
+    if candidate and (funding_blocked or candidate_risk_blocked(state)):
         allow_entries = False
-        entries_blocked_reason = "INSUFFICIENT_EXECUTION_STATE"
+        entries_blocked_reason = "DEGRADED_FUNDING" if funding_blocked else "INSUFFICIENT_EXECUTION_STATE"
+    entry_rejections = {
+        sym: entries_blocked_reason for sym, fr in frames.items()
+        if not allow_entries and fr["bar"].close_time_ms > fr["prev_seen_ms"]
+        and sym not in state["open_positions"]
+    }
     for sym in (profile.universe if allow_entries else ()):
         fr = frames.get(sym)
         if fr is None:
@@ -810,14 +819,14 @@ def process_paper_bar_cycle(
         bar_age_sec = (now_utc.timestamp() * 1000.0 - float(b.close_time_ms)) / 1000.0
         bar_stale = max_entry_bar_age_sec is not None and bar_age_sec > float(max_entry_bar_age_sec)
         cb_locked, cb_reason = cb.is_locked(b.close_time_ms, state["equity_usdt"])
-        if (
-            b.close_time_ms <= fr["prev_seen_ms"]
-            or sym in state["open_positions"]
-            or cb_locked
-            or macro["regime"] == "HALT"
-            or fr["atr"] <= 0
-            or bar_stale
-        ):
+        if b.close_time_ms <= fr["prev_seen_ms"] or sym in state["open_positions"]:
+            continue
+        first_gate = next((gate for gate, blocked in (
+            ("CB_LOCKED", cb_locked), ("MACRO_HALT", macro["regime"] == "HALT"),
+            ("INVALID_ATR", fr["atr"] <= 0), ("STALE_BAR", bar_stale),
+        ) if blocked), None)
+        if first_gate is not None:
+            entry_rejections[sym] = first_gate
             continue
 
         is_priority = sym in profile.priority_majors
@@ -847,6 +856,7 @@ def process_paper_bar_cycle(
             else ("SHORT" if (b.close < fr["lo_d"] and b.close < b.open) else None)
         )
         if not (slot_ok and d):
+            entry_rejections[sym] = "SLOT_OR_WEEKLY_LIMIT" if not slot_ok else "NO_BREAKOUT"
             continue
 
         is_long = d == "LONG"
@@ -855,13 +865,19 @@ def process_paper_bar_cycle(
         spot_ok = (fr["si_d"] > 0.0) if is_long else (fr["si_d"] < 0.0)
         vp_ok = (b.close > fr["vah_d"]) if is_long else (b.close < fr["val_d"])
         not_pinned = not ((is_long and fr["pinned_long"]) or ((not is_long) and fr["pinned_short"]))
-        if not (macro_ok and vol_ok and spot_ok and vp_ok and not_pinned):
+        first_gate = next((gate for gate, passed in (
+            ("EMA_TREND", macro_ok), ("LOW_VOLUME", vol_ok), ("SPOT_CVD", spot_ok),
+            ("VOLUME_PROFILE", vp_ok), ("STOCH_PINNED", not_pinned),
+        ) if not passed), None)
+        if first_gate is not None:
+            entry_rejections[sym] = first_gate
             continue
 
         _, fr_z = _funding_zscore(fr["funding"], b.close_time_ms)
         with_crowd = (is_long and fr_z >= 1.5) or ((not is_long) and fr_z <= -1.5)
         rmult = (0.5 if is_sat else 1.0) * (0.5 if with_crowd else 1.0) * float(macro["size_multiplier"])
         if rmult <= 0:
+            entry_rejections[sym] = "ZERO_SIZE_MULTIPLIER"
             continue
 
         entry = b.close * (1.0 + slip_one_way if is_long else 1.0 - slip_one_way)
@@ -875,6 +891,7 @@ def process_paper_bar_cycle(
             ) * 100.0
             cand_heat = (risk_usdt / state["equity_usdt"]) * 100.0
             if (cur_dir_heat + cand_heat) > entry_max_heat_pct + 1e-9:
+                entry_rejections[sym] = "DIRECTIONAL_HEAT_LIMIT"
                 continue
 
         sl_pct = (sl_dist / entry) * 100.0
@@ -920,6 +937,7 @@ def process_paper_bar_cycle(
             ],
         }
         if candidate and not candidate_open_position(state, pos_obj, fee_rt):
+            entry_rejections[sym] = "ISOLATED_RISK_LIMIT"
             continue
         state["open_positions"][sym] = pos_obj
         state["week_counts"][bar_wk_key] = wk_used + 1
@@ -1285,6 +1303,8 @@ def process_paper_bar_cycle(
         "daily_dd_limit_pct": out_daily_cb,
         "cycle_eval_ms": cycle_eval_ms,
         "ambiguous_count": int(bar_flags["ambiguous_count"]),
+        "funding_blocked": funding_blocked,
+        "entry_rejections": entry_rejections,
     }
 
 
@@ -1844,13 +1864,13 @@ def _fetch_shared_market_snapshot(
             spot_sym = spot_symbol_map.get(sym, sym)
             perp = fetch_klines(sym, "4h", days=fetch_days, market="perp", end_time_ms=now_ms)
             spot = fetch_klines(spot_sym, "4h", days=fetch_days, market="spot", end_time_ms=now_ms)
-            funding = fetch_funding_history(sym, days=funding_days, end_time_ms=now_ms)
             symbol_datasets[sym] = {
                 "perp": perp,
                 "spot": spot,
                 "spot_map": {c.open_time_ms: c for c in spot},
-                "funding": funding,
+                "funding": [],
             }
+            symbol_datasets[sym]["funding"] = fetch_funding_history(sym, days=funding_days, end_time_ms=now_ms)
         except Exception as exc:
             err_str = _sanitize_error_str(f"{sym}: {exc}")
             symbol_errors[sym] = err_str
@@ -1877,6 +1897,10 @@ def _prepare_candidate_cutover(state: dict[str, Any]) -> None:
         trustworthy = all(isinstance(value, (int, float)) and math.isfinite(value) and value > 0
                           for value in values)
         pos["execution_policy"] = EXECUTION_POLICY
+        pos.setdefault("leverage", None)
+        previous_close = (state.get("last_bar_ms_by_symbol") or {}).get(pos["symbol"])
+        if previous_close:
+            pos["legacy_funding_through_ms"] = previous_close
         if trustworthy and math.isclose(pos["entry"] * pos["qty"], pos["notional"],
                                         abs_tol=.02, rel_tol=1e-6):
             estimate = isolated_liquidation(pos["symbol"], pos["direction"], pos["entry"], pos["qty"],
@@ -1900,15 +1924,19 @@ def _candidate_funding_recovery(
     resolved: dict[str, list[dict[str, Any]]] = {}
     for key, row in list(unsettled.items()):
         series = datasets.get(row["symbol"], {}).get("funding", ())
-        point = next((p for p in series if p.funding_time_ms == row["funding_time_ms"]), None)
+        expected_ms = row["funding_time_ms"]
+        missing_slot = row["rate"] is None
+        latest_ms = expected_ms + (FUNDING_DEVIATION_MS if missing_slot else 0)
+        point = next((p for p in series if expected_ms <= p.funding_time_ms <= latest_ms), None)
         if point is None or point.mark_price is None or point.funding_time_ms > market_close_ms + 1 + FUNDING_DEVIATION_MS:
             continue
-        if not math.isclose(point.funding_rate, row["rate"], abs_tol=1e-12, rel_tol=0):
+        if not missing_slot and not math.isclose(point.funding_rate, row["rate"], abs_tol=1e-12, rel_tol=0):
             raise CycleIdempotencyConflictError("Conflicting rate for unsettled funding")
         sign = -1 if row["direction"] == "LONG" else 1
         cash = sign * row["quantity"] * point.mark_price * point.funding_rate
-        pos = state["open_positions"].get(row["symbol"])
-        opened_ms = int(key.rsplit(":", 2)[1])
+        pos = state["open_positions"].get(row.get("pos_key", row["symbol"]))
+        position_identity, opened, _ = key.rsplit(":", 2)
+        opened_ms = int(opened)
         if pos is not None and pos["opened_at_ms"] == opened_ms:
             pending_pnl = pos["funding_pnl"] + cash
             if not math.isfinite(pending_pnl):
@@ -1936,6 +1964,8 @@ def _candidate_funding_recovery(
             state["equity_usdt"] = recovered_equity
         resolved.setdefault(row["symbol"], []).append(row | {
             "cash_flow": cash, "cash_delta_usdt": cash_delta,
+            "funding_time_ms": point.funding_time_ms, "rate": point.funding_rate,
+            "event_identity": f"{position_identity}:{opened}:{point.funding_time_ms}",
             "mark_price": point.mark_price, "mark_source": "VENUE_MARK",
         })
         del unsettled[key]
@@ -2003,6 +2033,7 @@ def _run_account_catchup_cycle(
     symbol_fetch_errors = market_bundle.get("symbol_errors") or {}
 
     symbol_degraded = False
+    funding_degraded = False
     gap_exceeded_reasons: list[str] = []
     max_raw_perp_close_ms = 0
     validated: dict[str, DatasetValidationResult] = {}
@@ -2028,6 +2059,7 @@ def _run_account_catchup_cycle(
             raw.get("funding") or [],
             prev_seen_ms=prev_seen_ms or None,
             now_ms=now_ms,
+            allow_degraded_funding=bool(raw_perp and policy_at(raw_perp[-1].close_time_ms)),
         )
         if res.status == "GAP_EXCEEDS_WARMUP":
             gap_exceeded_reasons.append(f"{sym}: {res.reason}")
@@ -2037,6 +2069,11 @@ def _run_account_catchup_cycle(
             if err_s not in pb_errors:
                 pb_errors.append(err_s)
         else:
+            if res.reason is not None:
+                funding_degraded = True
+                error = symbol_fetch_errors.get(sym) or _sanitize_error_str(f"{sym}: {res.reason}")
+                if error not in pb_errors:
+                    pb_errors.append(error)
             validated[sym] = res
             unseen_ts_set.update(res.unseen_close_times)
 
@@ -2207,7 +2244,7 @@ def _run_account_catchup_cycle(
 
     # Handle T == [] (already caught up OR all present symbols caught up while a sibling symbol is missing)
     if not timeline:
-        if not symbol_degraded and not state.get("unsettled_funding") and len(validated) == len(universe):
+        if not (symbol_degraded or funding_degraded or state.get("unsettled_funding")) and len(validated) == len(universe):
             synced_ms = _synchronized_settled_bar_ms(validated_datasets, universe)
             if synced_ms is not None:
                 bar_digest = compute_closed_bar_digest(
@@ -2347,6 +2384,8 @@ def _run_account_catchup_cycle(
 
             bar_policy = policy_at(ts_k)
             candidate_bar = bar_policy is not None
+            if candidate_bar and funding_degraded:
+                degraded_at_bar = any_degraded = True
             if candidate_bar and now_ms < ts_k + 1 + FUNDING_DEVIATION_MS:
                 # Wait until the complete settlement attribution interval can be observed.
                 any_degraded = True
@@ -2440,6 +2479,7 @@ def _run_account_catchup_cycle(
                                 allow_entries=allow_entries,
                                 entries_blocked_reason=blocked_reason,
                                 target_close_ms=None,
+                                funding_degraded=funding_degraded,
                             )
                         else:
                             assert profile is not None
@@ -2458,15 +2498,19 @@ def _run_account_catchup_cycle(
                                 allow_entries=allow_entries,
                                 entries_blocked_reason=blocked_reason,
                                 target_close_ms=None,
+                                funding_degraded=funding_degraded,
                             )
 
                         diags = cycle_res["diagnostics"]
                         if candidate_bar:
                             for sym, rows in recovered_funding.items():
                                 diags.setdefault(sym, {}).setdefault("execution_evidence", {})["funding_recovered"] = rows
-                            if state.get("unsettled_funding"):
+                            if state.get("unsettled_funding") or cycle_res["funding_blocked"]:
                                 degraded_at_bar = any_degraded = True
-                                bar_errors.append("UNSETTLED_FUNDING_MARK")
+                                if state.get("unsettled_funding"):
+                                    bar_errors.append("UNSETTLED_FUNDING")
+                                elif not funding_degraded:
+                                    bar_errors.append("FUNDING_INPUT_UNAVAILABLE")
                                 last_bar_errors = list(bar_errors)
                         for sym_diag in diags.values():
                             if isinstance(sym_diag, dict):

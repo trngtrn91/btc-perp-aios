@@ -229,6 +229,8 @@ def _run_job(datasets, window, account, label, exchange_filters):
         "clearance_fees": sum(t.get("liquidation_clearance_fee", 0) for t in replay["trades"]),
         "open_positions": len(replay["open_positions"]), "risk_state": replay["risk_state"],
         "economic_fills": len(replay["fills"]),
+        **{key: replay[key] for key in ("first_gate_rejection_counts", "tier_bar_counts",
+                                       "halt_timestamps_ms", "cb_lock_timestamps_ms")},
     }
 
 

@@ -85,6 +85,14 @@ class TestPR2CBarFills(unittest.TestCase):
         self.assertEqual(filtered.skipped_legs, ((2, "EXCHANGE_FILTER"),))
         self.assertEqual(filtered.pending, (order,))
 
+    def test_add_reserves_fee_at_the_95_percent_allocation_boundary(self):
+        order = PendingAdd(2, 100, 9)
+        result = resolve_bar_fills(position(quantity=.5, leverage=10), BarPrices(100, 101, 99),
+                                   [order], 100, slip=0)
+        self.assertEqual(result.adds, ())
+        self.assertEqual(result.pending, (order,))
+        self.assertEqual(result.skipped_legs, ((2, "MARGIN_LIMIT"),))
+
     def test_liquidation_does_not_spend_free_equity_in_a_dual_gap(self):
         for clearance in (0, .0125, .015):
             result = liquidation_cash_flow("SOLUSDT", "LONG", 100, 1, 70, 5, .05,

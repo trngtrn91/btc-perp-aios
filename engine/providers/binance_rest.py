@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 import json
 import math
@@ -17,6 +18,8 @@ FAPI_BASE = "https://fapi.binance.com"
 SPOT_BASE = "https://api.binance.com"
 USER_AGENT = "btc-perp-aios/0.1"
 FOUR_HOUR_MS = 14_400_000
+FUNDING_INTERVAL_MS = 2 * FOUR_HOUR_MS
+FUNDING_DEVIATION_MS = 15_000
 MAX_CATCHUP_BARS = 180
 MAX_FETCH_DAYS = 72
 
@@ -117,6 +120,18 @@ def _dedupe_and_sort_candles(
     return ordered, None
 
 
+def missing_funding_slots(
+    funding: Iterable[FundingPoint], after_ms: int, through_ms: int,
+) -> tuple[int, ...]:
+    """Find absent UTC 8h settlements for the Core-6 policy's aligned 4h bars."""
+    if through_ms % FOUR_HOUR_MS:
+        return ()
+    first = (after_ms // FUNDING_INTERVAL_MS + 1) * FUNDING_INTERVAL_MS
+    observed = {point.funding_time_ms // FUNDING_INTERVAL_MS * FUNDING_INTERVAL_MS
+                for point in funding if point.funding_time_ms % FUNDING_INTERVAL_MS <= FUNDING_DEVIATION_MS}
+    return tuple(stamp for stamp in range(first, through_ms + 1, FUNDING_INTERVAL_MS) if stamp not in observed)
+
+
 def validate_symbol_dataset(
     symbol: str,
     perp_4h: list[Candle] | tuple[Candle, ...],
@@ -127,6 +142,7 @@ def validate_symbol_dataset(
     now_ms: int,
     max_catchup_bars: int = MAX_CATCHUP_BARS,
     min_warmup_bars: int = 160,
+    allow_degraded_funding: bool = False,
 ) -> DatasetValidationResult:
     """Validate 4H perp, spot, and funding series for continuity, warmup bridge, and completeness."""
     sym = str(symbol).upper()
@@ -199,34 +215,46 @@ def validate_symbol_dataset(
             return _fail_validation(sym, "DEGRADED_DATA", "MISSING_SPOT_UNSEEN_BAR")
 
     funding_by_ts: dict[int, FundingPoint] = {}
+    funding_error = None
     for fp in funding:
         t_ms = int(fp.funding_time_ms)
         if t_ms > int(now_ms):
             continue
         if not math.isfinite(fp.funding_rate):
-            return _fail_validation(sym, "DEGRADED_DATA", "INVALID_FUNDING_RATE")
+            funding_error = "INVALID_FUNDING_RATE"
+            break
         if fp.mark_price is not None and (not math.isfinite(fp.mark_price) or fp.mark_price <= 0):
-            return _fail_validation(sym, "DEGRADED_DATA", "INVALID_FUNDING_MARK")
+            funding_error = "INVALID_FUNDING_MARK"
+            break
         try:
             funding_by_ts[t_ms] = merge_funding_observation(funding_by_ts.get(t_ms), fp)
         except ValueError:
-            return _fail_validation(sym, "DEGRADED_DATA", "CONFLICTING_DUPLICATE_FUNDING")
-    if not funding_by_ts:
-        return _fail_validation(sym, "DEGRADED_DATA", "EMPTY_FUNDING")
-    funding_clean = tuple(funding_by_ts[k] for k in sorted(funding_by_ts))
-    if (latest_close_ms - int(funding_clean[-1].funding_time_ms)) > 16 * 3_600_000:
-        return _fail_validation(sym, "DEGRADED_DATA", "STALE_FUNDING")
+            funding_error = "CONFLICTING_DUPLICATE_FUNDING"
+            break
+    funding_clean = () if funding_error else tuple(funding_by_ts[k] for k in sorted(funding_by_ts))
     span_hours = max(0.0, (latest_close_ms - int(perp_clean[0].open_time_ms)) / 3_600_000.0)
     min_funding = max(1, int(span_hours / 8.0 * 0.65))
-    if len(funding_clean) < min_funding:
-        return _fail_validation(sym, "DEGRADED_DATA", "TRUNCATED_FUNDING")
+    if not funding_clean:
+        funding_error = funding_error or "EMPTY_FUNDING"
+    elif latest_close_ms - funding_clean[-1].funding_time_ms > 16 * 3_600_000:
+        funding_error = "STALE_FUNDING"
+    elif len(funding_clean) < min_funding:
+        funding_error = "TRUNCATED_FUNDING"
+    elif allow_degraded_funding and missing_funding_slots(
+        funding_clean, max(perp_clean[0].open_time_ms - 1, latest_close_ms - 30 * 86_400_000),
+        latest_close_ms + 1 if now_ms >= latest_close_ms + 1 + FUNDING_DEVIATION_MS
+        else latest_close_ms + 1 - FOUR_HOUR_MS,
+    ):
+        funding_error = "MISSING_FUNDING_SETTLEMENT"
+    if funding_error and not allow_degraded_funding:
+        return _fail_validation(sym, "DEGRADED_DATA", funding_error)
 
     unseen_close_times = tuple(int(perp_clean[idx].close_time_ms) for idx in unseen_indices)
     return DatasetValidationResult(
         symbol=sym,
-        ok=True,
-        status="OK",
-        reason=None,
+        ok=True,  # Valid candle data still supports protective actions.
+        status="DEGRADED_DATA" if funding_error else "OK",
+        reason=funding_error,
         perp_4h=perp_clean,
         spot_map=spot_map,
         funding=funding_clean,

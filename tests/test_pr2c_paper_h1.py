@@ -62,6 +62,20 @@ class TestPR2CPaperH1(unittest.TestCase):
         self.assertEqual(self.cycle(181)["closed_now"], [])
         self.assertAlmostEqual(self.state["equity_usdt"], 10000 + expected_net, places=10)
 
+    def test_missing_settlement_mark_blocks_same_bar_add_but_keeps_stop(self):
+        self.cycle(180)
+        pos = self.state["open_positions"]["BTCUSDT"]
+        qty, entry, stop = pos["qty"], pos["entry"], pos["trail_stop"]
+        trigger = pos["pending_legs"][0]["px"]
+        self.perp[181] = replace(self.perp[181], open=entry, high=trigger + .1,
+                                   low=stop - .1, close=entry)
+        self.funding = [FundingPoint(self.perp[181].close_time_ms + 16, .0001)]
+        trade, = self.cycle(181)["closed_now"]
+        self.assertEqual(trade["exit_reason"], "TRAIL_STOP")
+        self.assertEqual(trade["qty"], qty)
+        pending, = self.state["unsettled_funding"].values()
+        self.assertEqual(pending["quantity"], qty)
+
     def test_legacy_default_reproduces_nominal_entry_without_candidate_fees(self):
         self.cycle(180, {})
         pos = self.state["open_positions"]["BTCUSDT"]

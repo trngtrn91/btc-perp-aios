@@ -18,6 +18,7 @@ from engine.reporting.sheets_reporter import SheetsReporter
 from engine.strategy.execution_realism import (
     FUNDING_DEVIATION_MS,
     candidate_enabled,
+    candidate_funding_blocked,
     candidate_mtm_equity,
     candidate_open_position,
     candidate_risk_blocked,
@@ -183,6 +184,7 @@ def _manage_s2_position(
         if prev_ms < fp.funding_time_ms <= b.close_time_ms:
             pay = (pos["qty"] * b.close) * fp.funding_rate
             pos["funding_pnl"] += -pay if is_long else pay
+            pos["funding_cursor_ms"] = max(pos.get("funding_cursor_ms", 0), fp.funding_time_ms)
 
     # 3. Isolated liquidation check (before trailing stop) then 3.0x ATR Chandelier trail
     hit_reason: str | None = None
@@ -289,6 +291,7 @@ def process_s2_bar_cycle(
     entries_blocked_reason: str = "CATCHUP_ENTRIES_SUPPRESSED",
     target_close_ms: int | None = None,
     historical_funding: bool = False,
+    funding_degraded: bool = False,
 ) -> dict[str, Any]:
     """Two-phase 4H bar cycle for `cta-s2-500` ($500 small-equity S2 playbook)."""
     live_tickers = live_tickers or {}
@@ -395,6 +398,9 @@ def process_s2_bar_cycle(
     )
 
     # Phase 1: Settle open positions on new closed bars before scanning entries
+    funding_blocked = candidate and (
+        funding_degraded or (not historical_funding and candidate_funding_blocked(state, frames))
+    )
     bar_flags: dict[str, Any] = {"ambiguous_count": 0, "by_symbol": {}}
     for sym in playbook.universe:
         fr = frames.get(sym)
@@ -416,7 +422,7 @@ def process_s2_bar_cycle(
                     account_key=cb.account_key, fee_rt=fee_rt, slip=slip_one_way,
                     pyramid_fills=pyramid_fills, bar_flags=bar_flags,
                     filter_quantity=filter_add if playbook.enforce_exchange_filters else None,
-                    historical_funding=historical_funding,
+                    historical_funding=historical_funding, funding_blocked=funding_blocked,
                 )
                 if closed is not None:
                     cb.record_trade_result(fr["bar"].close_time_ms, equity_before, closed["net_pnl"])
@@ -491,9 +497,14 @@ def process_s2_bar_cycle(
     )
 
     # Phase 2: Entry scans (gated by CB, Macro Halt, Soak Kill, Stale Bar, Adverse Drift, & Exchange Filters)
-    if candidate and candidate_risk_blocked(state):
+    if candidate and (funding_blocked or candidate_risk_blocked(state)):
         allow_entries = False
-        entries_blocked_reason = "INSUFFICIENT_EXECUTION_STATE"
+        entries_blocked_reason = "DEGRADED_FUNDING" if funding_blocked else "INSUFFICIENT_EXECUTION_STATE"
+    entry_rejections = {
+        sym: entries_blocked_reason for sym, fr in frames.items()
+        if not allow_entries and fr["bar"].close_time_ms > fr["prev_seen_ms"]
+        and sym not in state["open_positions"]
+    }
     for sym in (playbook.universe if allow_entries else ()):
         fr = frames.get(sym)
         if fr is None or sym in state.get("open_positions", {}):
@@ -503,21 +514,27 @@ def process_s2_bar_cycle(
             continue
 
         cb_locked_now, _ = cb.is_locked(cycle_eval_ms, state["equity_usdt"])
-        if cb_locked_now or macro.get("regime") == "HALT" or soak_status == "KILL_TRIGGERED":
+        first_gate = next((gate for gate, blocked in (
+            ("CB_LOCKED", cb_locked_now), ("MACRO_HALT", macro.get("regime") == "HALT"),
+            ("SOAK_KILL", soak_status == "KILL_TRIGGERED"),
+        ) if blocked), None)
+        if first_gate is not None:
+            entry_rejections[sym] = first_gate
             continue
 
         bar_age_sec = (now_utc.timestamp() * 1000.0 - float(b.close_time_ms)) / 1000.0
         if max_entry_bar_age_sec is not None and bar_age_sec > float(max_entry_bar_age_sec):
+            entry_rejections[sym] = "STALE_BAR"
             continue
 
         is_priority = sym in PRIORITY_MAJORS
         open_core = len(state.get("open_positions", {}))
         wk_key = _iso_week_key(b.close_time_ms)
-        if not is_priority and open_core >= 3:
-            continue
-        if is_priority and open_core >= 4:
+        if open_core >= (4 if is_priority else 3):
+            entry_rejections[sym] = "SLOT_LIMIT"
             continue
         if not is_priority and state.get("week_counts", {}).get(wk_key, 0) >= 5:
+            entry_rejections[sym] = "WEEKLY_LIMIT"
             continue
 
         d = (
@@ -526,23 +543,30 @@ def process_s2_bar_cycle(
             else ("SHORT" if (b.close < fr["lo_d"] and b.close < b.open) else None)
         )
         if not d:
+            entry_rejections[sym] = "NO_BREAKOUT"
             continue
         is_long = d == "LONG"
         macro_ok = (is_long and fr["ema50_d"] > fr["ema150_d"]) or ((not is_long) and fr["ema50_d"] < fr["ema150_d"])
         outside_va = (b.close > fr["vah_d"]) if is_long else (b.close < fr["val_d"])
         spot_ok = (fr["si_d"] > 0.0) if is_long else (fr["si_d"] < 0.0)
-        if not (macro_ok and fr["vol_ratio_d"] >= 1.05 and outside_va and spot_ok):
-            continue
-        if (is_long and fr["pinned_long"]) or ((not is_long) and fr["pinned_short"]):
+        first_gate = next((gate for gate, passed in (
+            ("EMA_TREND", macro_ok), ("LOW_VOLUME", fr["vol_ratio_d"] >= 1.05),
+            ("VOLUME_PROFILE", outside_va), ("SPOT_CVD", spot_ok),
+            ("STOCH_PINNED", not fr["pinned_long" if is_long else "pinned_short"]),
+        ) if not passed), None)
+        if first_gate is not None:
+            entry_rejections[sym] = first_gate
             continue
 
         if max_adverse_drift_bps is not None:
             drift_bps = _adverse_quote_drift_bps(b.close, book_tickers.get(sym), d)
             if drift_bps is None or drift_bps > float(max_adverse_drift_bps):
+                entry_rejections[sym] = "MISSING_BOOK" if drift_bps is None else "ADVERSE_QUOTE_DRIFT"
                 continue
 
         atr = fr["atr"]
         if atr <= 0.0 or b.close <= 0.0:
+            entry_rejections[sym] = "INVALID_ATR_OR_CLOSE"
             continue
 
         _, fr_z = _funding_zscore(fr["funding"], b.close_time_ms)
@@ -566,6 +590,7 @@ def process_s2_bar_cycle(
         )
         cand_heat = (risk_usdt / eq_val) * 100.0 if eq_val > 0 else 100.0
         if (cur_dir_heat + cand_heat) > playbook.max_same_dir_heat_pct + 1e-9:
+            entry_rejections[sym] = "DIRECTIONAL_HEAT_LIMIT"
             continue
 
         lev, liq_dist_pct = compute_s2_leverage(
@@ -584,6 +609,7 @@ def process_s2_bar_cycle(
             q1, skip_reason = floor_qty_to_exchange_filters(raw_q1, entry, sym_flt)
             if skip_reason is not None or q1 <= 0.0:
                 cycle_filter_skips[sym] = cycle_filter_skips.get(sym, 0) + 1
+                entry_rejections[sym] = "EXCHANGE_FILTER"
                 continue
         else:
             q1 = raw_q1
@@ -594,6 +620,7 @@ def process_s2_bar_cycle(
         )
         leg1_margin = notional_1 / lev
         if eq_val <= 0 or (not candidate and alloc_margin + leg1_margin > eq_val * 0.95):
+            entry_rejections[sym] = "MARGIN_LIMIT"
             continue
 
         p2 = entry + leg2_r * sl_dist if is_long else entry - leg2_r * sl_dist
@@ -632,6 +659,7 @@ def process_s2_bar_cycle(
                        risk_usdt=risk_usdt, initial_stop=init_stop, trail_stop=init_stop, extreme=entry)
             pos["pending_legs"] = [{"px": p2, "qty": raw_q2, "filled": False}] if raw_q2 > 0 else []
             if not candidate_open_position(state, pos, fee_rt):
+                entry_rejections[sym] = "ISOLATED_RISK_LIMIT"
                 continue
         state.setdefault("open_positions", {})[sym] = pos
         state.setdefault("week_counts", {})[wk_key] = state.get("week_counts", {}).get(wk_key, 0) + 1
@@ -799,4 +827,6 @@ def process_s2_bar_cycle(
         "filter_skips": cycle_filter_skips,
         "cycle_eval_ms": cycle_eval_ms,
         "ambiguous_count": int(bar_flags["ambiguous_count"]),
+        "funding_blocked": funding_blocked,
+        "entry_rejections": entry_rejections,
     }
