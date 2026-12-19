@@ -10,7 +10,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-from engine.models import Candle, FundingPoint, OpenInterestPoint
+from engine.models import Candle, FundingPoint, OpenInterestPoint, merge_funding_observation
 from engine.storage.atomic import atomic_write_json
 
 FAPI_BASE = "https://fapi.binance.com"
@@ -205,10 +205,12 @@ def validate_symbol_dataset(
             continue
         if not math.isfinite(fp.funding_rate):
             return _fail_validation(sym, "DEGRADED_DATA", "INVALID_FUNDING_RATE")
-        prev_fp = funding_by_ts.get(t_ms)
-        if prev_fp is not None and not math.isclose(prev_fp.funding_rate, fp.funding_rate, rel_tol=0.0, abs_tol=1e-12):
+        if fp.mark_price is not None and (not math.isfinite(fp.mark_price) or fp.mark_price <= 0):
+            return _fail_validation(sym, "DEGRADED_DATA", "INVALID_FUNDING_MARK")
+        try:
+            funding_by_ts[t_ms] = merge_funding_observation(funding_by_ts.get(t_ms), fp)
+        except ValueError:
             return _fail_validation(sym, "DEGRADED_DATA", "CONFLICTING_DUPLICATE_FUNDING")
-        funding_by_ts[t_ms] = fp
     if not funding_by_ts:
         return _fail_validation(sym, "DEGRADED_DATA", "EMPTY_FUNDING")
     funding_clean = tuple(funding_by_ts[k] for k in sorted(funding_by_ts))
@@ -346,6 +348,7 @@ def fetch_funding_history(
                 FundingPoint(
                     funding_time_ms=int(r["fundingTime"]),
                     funding_rate=float(r["fundingRate"]),
+                    mark_price=float(r["markPrice"]) if r.get("markPrice") not in (None, "") else None,
                 )
             )
         last_t = int(rows[-1]["fundingTime"])
@@ -354,7 +357,10 @@ def fetch_funding_history(
         cursor = last_t + 1
         time.sleep(0.05)
 
-    dedup = {p.funding_time_ms: p for p in points}
+    dedup: dict[int, FundingPoint] = {}
+    for point in points:
+        stamp = point.funding_time_ms
+        dedup[stamp] = merge_funding_observation(dedup.get(stamp), point)
     return [dedup[k] for k in sorted(dedup)]
 
 

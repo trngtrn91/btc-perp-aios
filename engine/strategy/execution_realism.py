@@ -1,10 +1,10 @@
 """Deterministic execution calculations for the opt-in PR #2C policy."""
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass, replace
 from math import isfinite
 
-from engine.models import Direction
+from engine.models import Direction, FundingPoint, merge_funding_observation
 
 
 EXECUTION_POLICY = "pr2c-v1"
@@ -358,3 +358,126 @@ def liquidation_cash_flow(
     capped = max(raw, -allocated_margin)
     return LiquidationCashFlow(gross, exit_fee, clearance, clearance_source, raw, capped,
                                capped + booked_entry_fees, capped - raw)
+
+
+FUNDING_DEVIATION_MS = 15_000
+
+
+@dataclass(frozen=True)
+class FundingLeg:
+    entry_ms: int
+    quantity: float
+    exit_ms: int | None = None
+    alternate_entry_ms: int | None = None
+    alternate_exit_ms: int | None = None
+
+    def active(self, at_ms: int, *, alternate_entry: bool = False, alternate_exit: bool = False) -> bool:
+        entry = self.alternate_entry_ms if alternate_entry and self.alternate_entry_ms is not None else self.entry_ms
+        exit_at = self.alternate_exit_ms if alternate_exit and self.alternate_exit_ms is not None else self.exit_ms
+        return entry < at_ms and (exit_at is None or at_ms <= exit_at)
+
+
+@dataclass(frozen=True)
+class FundingSettlement:
+    funding_time_ms: int
+    effective_bound_ms: int
+    rate: float
+    quantity: float
+    mark_price: float | None
+    mark_source: str
+    cash_flow: float | None
+    flags: tuple[str, ...]
+    alternate_quantities: tuple[float, ...]
+    alternate_cash_flows: tuple[float | None, ...]
+
+
+def _funding_timing_uncertain(leg: FundingLeg, timestamp: int) -> bool:
+    for base, alternate in ((leg.entry_ms, leg.alternate_entry_ms), (leg.exit_ms, leg.alternate_exit_ms)):
+        if base is not None and abs(timestamp - base) <= FUNDING_DEVIATION_MS:
+            return True
+        if base is not None and alternate is not None and (
+            min(base, alternate) - FUNDING_DEVIATION_MS <= timestamp
+            <= max(base, alternate) + FUNDING_DEVIATION_MS
+        ):
+            return True
+    return False
+
+
+def settle_bar_funding(
+    points: Iterable[FundingPoint],
+    legs: Iterable[FundingLeg],
+    direction: Direction,
+    previous_close_ms: int,
+    close_ms: int,
+    *,
+    historical_perp_close: float | None = None,
+    applied_funding_times: Collection[int] = (),
+    use_bar_bounds: bool = True,
+) -> tuple[FundingSettlement, ...]:
+    """Value a position's funding facts without mutating it or posting to a ledger.
+
+    Adjacent bars own disjoint raw timestamp intervals. For inferred bar-level
+    fills only, normalize closing-boundary jitter for quantity attribution. Keep
+    the raw event time for replay, valuation provenance and the idempotency key.
+    Only a caller that commits a cash flow can mark its raw time as applied.
+    """
+    if direction not in ("LONG", "SHORT") or close_ms <= previous_close_ms:
+        raise ValueError("Invalid funding interval or direction")
+    position_legs = tuple(legs)
+    if any(not _finite_positive(leg.quantity) for leg in position_legs):
+        raise ValueError("Invalid settled quantity")
+    boundary_ms = close_ms + 1
+    previous_cutoff = previous_close_ms + 1 + FUNDING_DEVIATION_MS
+    cutoff = boundary_ms + FUNDING_DEVIATION_MS
+
+    sign = -1 if direction == "LONG" else 1
+    by_time: dict[int, FundingPoint] = {}
+    for point in points:
+        timestamp = point.funding_time_ms
+        if previous_cutoff < timestamp <= cutoff:
+            by_time[timestamp] = merge_funding_observation(by_time.get(timestamp), point)
+
+    settlements = []
+    for timestamp, point in sorted(by_time.items()):
+        if timestamp in applied_funding_times:
+            continue
+        jittered = timestamp >= boundary_ms
+        effective = boundary_ms if jittered and use_bar_bounds else timestamp
+        qty = sum(leg.quantity for leg in position_legs if leg.active(effective))
+        alternate_quantities = {
+            sum(leg.quantity for leg in position_legs
+                if leg.active(effective, alternate_entry=entry, alternate_exit=exit_at))
+            for entry, exit_at in ((True, False), (False, True), (True, True))
+        }
+        if effective != timestamp:
+            alternate_quantities.add(sum(leg.quantity for leg in position_legs if leg.active(timestamp)))
+        alternate_quantities.discard(qty)
+        alternatives = tuple(sorted(alternate_quantities))
+
+        if point.mark_price is not None:
+            mark, source = point.mark_price, "VENUE_MARK"
+        elif historical_perp_close is not None and _finite_positive(historical_perp_close):
+            mark, source = historical_perp_close, "PROXY_PERP_CLOSE"
+        else:
+            mark, source = None, "UNAVAILABLE"
+
+        def cash_flow(quantity: float) -> float | None:
+            if quantity == 0:
+                return 0.0
+            if mark is None:
+                return None
+            result = sign * quantity * mark * point.funding_rate
+            if not isfinite(result):
+                raise ValueError("Non-finite funding cash flow")
+            return result
+
+        flags = []
+        if jittered or any(_funding_timing_uncertain(leg, timestamp) for leg in position_legs):
+            flags.append("AMBIGUOUS_FUNDING_TIMING")
+        if mark is None and (qty or any(alternatives)):
+            flags.append("MISSING_FUNDING_MARK")
+        settlements.append(FundingSettlement(
+            timestamp, effective, point.funding_rate, qty, mark, source, cash_flow(qty),
+            tuple(flags), alternatives, tuple(cash_flow(alt) for alt in alternatives),
+        ))
+    return tuple(settlements)

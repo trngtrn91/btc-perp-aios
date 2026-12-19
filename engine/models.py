@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
+from math import isclose, isfinite
 from typing import Any, Literal
 
 
@@ -29,6 +30,25 @@ class Candle:
 class FundingPoint:
     funding_time_ms: int
     funding_rate: float
+    mark_price: float | None = None
+
+
+def merge_funding_observation(previous: FundingPoint | None, current: FundingPoint) -> FundingPoint:
+    """Validate one venue observation and retain the known mark on duplicate records."""
+    mark = current.mark_price
+    if not isfinite(current.funding_rate):
+        raise ValueError("Invalid funding rate")
+    if mark is not None and (not isfinite(mark) or mark <= 0):
+        raise ValueError("Invalid funding mark")
+    if previous is None:
+        return current
+    if (
+        previous.funding_time_ms != current.funding_time_ms
+        or not isclose(previous.funding_rate, current.funding_rate, rel_tol=0, abs_tol=1e-12)
+        or (previous.mark_price is not None and mark is not None and previous.mark_price != mark)
+    ):
+        raise ValueError("Conflicting funding observations")
+    return previous if mark is None and previous.mark_price is not None else current
 
 
 @dataclass
