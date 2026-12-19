@@ -1,7 +1,7 @@
 """Deterministic execution calculations for the opt-in PR #2C policy."""
 
-from collections.abc import Iterable
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass, replace
 from math import isfinite
 
 from engine.models import Direction
@@ -75,6 +75,8 @@ def isolated_liquidation(
         return LiquidationEstimate(None, "INSUFFICIENT_STATE")
 
     sign = 1 if direction == "LONG" else -1
+    if symbol in _MAINTENANCE_BRACKETS and direction == "LONG" and collateral_usdt >= quantity * entry_price:
+        return LiquidationEstimate(None, "NO_POSITIVE_THRESHOLD")
     for bracket in _MAINTENANCE_BRACKETS.get(symbol, ()):
         boundary_notional = (
             sign * quantity * entry_price - collateral_usdt - bracket.deduction_usdt
@@ -117,3 +119,242 @@ def gross_stop_exposure(
             return None
         exposure += sign * (entry_price - stop_price) * quantity
     return max(0.0, exposure) if isfinite(exposure) else None
+
+
+
+@dataclass(frozen=True)
+class BarPrices:
+    open: float
+    high: float
+    low: float
+
+    def __post_init__(self) -> None:
+        if not all(_finite_positive(p) for p in (self.open, self.high, self.low)) or not (
+            self.low <= self.open <= self.high
+        ):
+            raise ValueError("Invalid bar prices")
+
+
+@dataclass(frozen=True)
+class OpenPosition:
+    symbol: str
+    direction: Direction
+    entry_price: float
+    quantity: float
+    allocated_margin: float
+    leverage: float
+    stop_price: float
+    est_liq_price: float | None
+    est_liq_price_status: str
+
+
+@dataclass(frozen=True)
+class PendingAdd:
+    leg: int
+    trigger: float
+    quantity: float
+
+
+@dataclass(frozen=True)
+class AddFill:
+    leg: int
+    quantity: float
+    price: float
+    fee: float
+
+
+@dataclass(frozen=True)
+class ExitFill:
+    reason: str
+    price: float
+    trigger_source: str
+    ambiguous: bool = False
+
+
+@dataclass(frozen=True)
+class BarFills:
+    position: OpenPosition
+    pending: tuple[PendingAdd, ...]
+    adds: tuple[AddFill, ...]
+    skipped_legs: tuple[tuple[int, str], ...]
+    exit: ExitFill | None
+    ambiguous_add_stop: bool
+    scenario: str
+
+
+def _protective_exit(
+    position: OpenPosition, trade: BarPrices, mark: BarPrices | None, slip: float,
+    *, opening_only: bool, stop_time_ms: int | None, liq_time_ms: int | None, check_open: bool = True,
+) -> ExitFill | None:
+    long = position.direction == "LONG"
+    mark_bar = mark if mark is not None else trade
+    mark_source = "MARK_OHLC" if mark is not None else "PROXY_PERP_OHLC"
+    stop = position.stop_price
+    liq = valid_liquidation_price(position.est_liq_price_status, position.est_liq_price)
+
+    def crossed(price: float, threshold: float | None) -> bool:
+        return threshold is not None and (price <= threshold if long else price >= threshold)
+
+    stop_gap = check_open and crossed(trade.open, stop)
+    liq_gap = check_open and crossed(mark_bar.open, liq)
+    factor = 1 - slip if long else 1 + slip
+    if liq_gap:
+        return ExitFill("LIQUIDATION", trade.open * factor, mark_source, ambiguous=stop_gap)
+    if stop_gap:
+        return ExitFill("GAP_THROUGH_STOP", trade.open * factor, "TRADE_OHLC")
+    if opening_only:
+        return None
+
+    stop_hit = crossed(trade.low if long else trade.high, stop)
+    liq_hit = crossed(mark_bar.low if long else mark_bar.high, liq)
+    ambiguous = False
+    if stop_hit and liq_hit and liq is not None:
+        if stop_time_ms is not None and liq_time_ms is not None:
+            ambiguous = stop_time_ms == liq_time_ms
+            liq_hit = liq_time_ms <= stop_time_ms
+        elif mark is None and stop != liq:
+            liq_hit = liq > stop if long else liq < stop
+        else:
+            ambiguous = True
+    if liq_hit and liq is not None:
+        return ExitFill("LIQUIDATION", liq * factor, mark_source, ambiguous)
+    if stop_hit:
+        return ExitFill("TRAIL_STOP", stop * factor, "TRADE_OHLC")
+    return None
+
+
+def resolve_bar_fills(
+    position: OpenPosition,
+    trade: BarPrices,
+    pending: Iterable[PendingAdd],
+    realized_equity: float,
+    *,
+    other_margins: Iterable[float | None] = (),
+    mark: BarPrices | None = None,
+    stop_time_ms: int | None = None,
+    liq_time_ms: int | None = None,
+    filter_quantity: Callable[[float, float], float] | None = None,
+    stop_before_add: bool = False,
+    slip: float = .00015,
+    fee_rt: float = .001,
+) -> BarFills:
+    """Resolve a closed bar. Return a new position and leave rejected legs eligible."""
+    if position.direction not in ("LONG", "SHORT") or not _finite_positive(position.stop_price):
+        raise ValueError("Invalid protective stop")
+    if not (isfinite(slip) and 0 <= slip < 1 and isfinite(fee_rt) and fee_rt >= 0):
+        raise ValueError("Invalid execution friction")
+
+    pending_orders = tuple(sorted(pending, key=lambda order: order.leg))
+    margins = tuple(other_margins)
+    scenario = "stop_before_add" if stop_before_add else "add_before_stop"
+    price_evidence = dict(mark=mark, slip=slip, stop_time_ms=stop_time_ms, liq_time_ms=liq_time_ms)
+    opening_exit = _protective_exit(position, trade, opening_only=True, **price_evidence)
+    if opening_exit is not None:
+        return BarFills(position, (), (), (), opening_exit, False, scenario)
+
+    long = position.direction == "LONG"
+    entry_factor = 1 + slip if long else 1 - slip
+    adds: list[AddFill] = []
+    missed: list[PendingAdd] = []
+    skipped: list[tuple[int, str]] = []
+    stop_hit = trade.low <= position.stop_price if long else trade.high >= position.stop_price
+    ambiguous = False
+    for order in pending_orders:
+        touched = trade.high >= order.trigger if long else trade.low <= order.trigger
+        if not touched:
+            missed.append(order)
+            continue
+        at_open = trade.open >= order.trigger if long else trade.open <= order.trigger
+        if stop_hit and not at_open:
+            ambiguous = True
+            if stop_before_add:
+                continue
+
+        reference = trade.open if at_open else order.trigger
+        price = reference * entry_factor
+        qty = filter_quantity(price, order.quantity) if filter_quantity is not None else order.quantity
+        if not _finite_positive(qty) or qty > order.quantity:
+            skipped.append((order.leg, "EXCHANGE_FILTER"))
+        elif not allows_isolated_fill(
+            realized_equity, (*margins, position.allocated_margin), price, qty, position.leverage,
+        ):
+            skipped.append((order.leg, "MARGIN_LIMIT"))
+        else:
+            total_qty = position.quantity + qty
+            avg_entry = (position.quantity * position.entry_price + qty * price) / total_qty
+            collateral = position.allocated_margin + price * qty / position.leverage
+            estimate = isolated_liquidation(position.symbol, position.direction, avg_entry, total_qty, collateral)
+            if estimate.status not in ("VALID", "NO_POSITIVE_THRESHOLD"):
+                skipped.append((order.leg, "LIQUIDATION_ESTIMATE_UNAVAILABLE"))
+            else:
+                position = replace(position, entry_price=avg_entry, quantity=total_qty,
+                                   allocated_margin=collateral, est_liq_price=estimate.price,
+                                   est_liq_price_status=estimate.status)
+                fee = qty * price * fee_rt / 2
+                adds.append(AddFill(order.leg, qty, price, fee))
+                realized_equity -= fee
+                # An opening add can change the threshold at the open. An inferred
+                # later fill cannot create a new opening breach retrospectively.
+                if at_open:
+                    opening_exit = _protective_exit(position, trade, opening_only=True, **price_evidence)
+                    if opening_exit is not None:
+                        return BarFills(position, (), tuple(adds), tuple(skipped), opening_exit, ambiguous, scenario)
+                continue
+        missed.append(order)
+
+    exit_fill = _protective_exit(
+        position, trade, opening_only=False, check_open=False, **price_evidence,
+    )
+    # A skipped add remains pending only while the position survives.
+    return BarFills(position, tuple(missed) if exit_fill is None else (), tuple(adds), tuple(skipped),
+                    exit_fill, ambiguous, scenario)
+
+
+@dataclass(frozen=True)
+class LiquidationCashFlow:
+    gross_pnl: float
+    exit_fee: float
+    clearance_fee: float
+    clearance_source: str
+    raw_position_pnl: float
+    position_pnl: float
+    close_cash_delta: float
+    shortfall: float
+
+
+def liquidation_cash_flow(
+    symbol: str,
+    direction: Direction,
+    entry_price: float,
+    quantity: float,
+    exit_price: float,
+    allocated_margin: float,
+    booked_entry_fees: float,
+    *,
+    fee_rt: float = .001,
+    clearance_rate: float | None = None,
+) -> LiquidationCashFlow:
+    """Limit the liquidation loss to isolated margin, including booked entry fees."""
+    if direction not in ("LONG", "SHORT") or not all(
+        _finite_positive(value) for value in (entry_price, quantity, exit_price, allocated_margin)
+    ):
+        raise ValueError("Invalid liquidation position")
+    if clearance_rate is not None:
+        clearance_source = "SENSITIVITY"
+    elif symbol in {"BTCUSDT", "ETHUSDT", "XRPUSDT", "LINKUSDT"}:
+        clearance_source = "PUBLIC_RULES_SNAPSHOT"
+    else:
+        clearance_source = "UNVERIFIED_MODEL_ASSUMPTION"
+    rate = .0125 if clearance_rate is None else clearance_rate
+    if not all(isfinite(value) and value >= 0 for value in (booked_entry_fees, fee_rt, rate)):
+        raise ValueError("Invalid liquidation friction")
+    gross = (exit_price - entry_price) * quantity * (1 if direction == "LONG" else -1)
+    notional = exit_price * quantity
+    exit_fee = notional * fee_rt / 2
+    clearance = notional * rate
+    raw = gross - booked_entry_fees - exit_fee - clearance
+    if not isfinite(raw):
+        raise ValueError("Invalid liquidation cash flow")
+    capped = max(raw, -allocated_margin)
+    return LiquidationCashFlow(gross, exit_fee, clearance, clearance_source, raw, capped,
+                               capped + booked_entry_fees, capped - raw)
