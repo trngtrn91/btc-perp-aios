@@ -13,7 +13,10 @@ from engine.storage.db import StateDB
 from advisor.storage import ReadOnlyCoreReader
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-FROZEN_CODE_HASH = "2146bd4f706ed1fe13e140f3e94acc77b3b39b7526e44e8e1e71b139f1ac0428"
+# PR #2C records the verified aggregate stamp for the opt-in execution and replay code.
+# The frozen v3.5 source subset and frozen v3.1 configuration are independently pinned.
+# Previous aggregate stamp: 2146bd4f706ed1fe13e140f3e94acc77b3b39b7526e44e8e1e71b139f1ac0428
+FROZEN_CODE_HASH = "02f6f36f051547e83690de73dcaf11c14c0e85306b5baf273c4a6a56f442c045"
 V35_CORE_FILES = (
     "engine/strategy/h1_risk.py",
     "engine/strategy/profiles.py",
