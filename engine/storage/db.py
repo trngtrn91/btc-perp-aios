@@ -990,6 +990,7 @@ class StateDB:
             if str(t.get("exit_reason", "")).upper() == "LIQUIDATION"
         )
 
+        version_identity = json.loads(row["version_identity_json"])
         return {
             "strategy_version": row["strategy_version"],
             "mode": row["mode"],
@@ -1009,7 +1010,9 @@ class StateDB:
             "closed_trades": closed_trades,
             "liquidations_count": liquidations_count,
             "last_bar_ms_by_symbol": json.loads(row["last_bar_ms_json"]),
-            "version_identity": json.loads(row["version_identity_json"]),
+            "version_identity": version_identity,
+            **({"unsettled_funding": version_identity.get("unsettled_funding", {})}
+               if "unsettled_funding" in version_identity else {}),
             "state_authority": "sqlite",
         }
 
@@ -1028,6 +1031,9 @@ class StateDB:
         mtm_dd = float(state.get("mtm_dd_pct", 0.0))
         h1_tier = str(state.get("h1_tier", "NORMAL_5PCT"))
         active_risk = float(state.get("active_risk_pct", 1.0))
+        version_identity = dict(state.get("version_identity", {}))
+        if "unsettled_funding" in state:
+            version_identity["unsettled_funding"] = state["unsettled_funding"]
 
         with self.transaction():
             self.conn.execute(
@@ -1065,7 +1071,7 @@ class StateDB:
                     int(state.get("closed_count", len(closed_trades))),
                     json.dumps(state.get("week_counts", {})),
                     json.dumps(state.get("last_bar_ms_by_symbol", {})),
-                    json.dumps(state.get("version_identity", {})),
+                    json.dumps(version_identity),
                     now_utc,
                 ),
             )
@@ -1129,9 +1135,9 @@ class StateDB:
                         str(pos.get("git_sha", "")),
                         str(pos.get("code_hash", "")),
                         str(pos.get("config_hash", "")),
-                        float(pos.get("leverage", 5.0)),
-                        float(pos.get("margin_allocated_usdt", 0.0)),
-                        float(pos.get("est_liq_price", 0.0)),
+                        float(pos.get("leverage", 5.0) or 0.0),
+                        float(pos.get("margin_allocated_usdt") or 0.0),
+                        float(pos.get("est_liq_price") or 0.0),
                         int(pos["opened_at_ms"]),
                         float(pos["entry"]),
                         float(pos["qty"]),
@@ -1181,7 +1187,7 @@ class StateDB:
                         str(tr.get("sleeve", "CTA")),
                         str(tr["symbol"]),
                         str(tr["direction"]),
-                        float(tr.get("leverage", 5.0)),
+                        float(tr.get("leverage", 5.0) or 0.0),
                         int(tr.get("legs_filled", 1)),
                         int(tr["opened_at_ms"]),
                         int(tr["closed_at_ms"]),

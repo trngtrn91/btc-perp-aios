@@ -4,7 +4,13 @@ import argparse
 import json
 import sys
 import tempfile
+from bisect import bisect_left, bisect_right
+from collections import Counter
+from copy import deepcopy
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
+from functools import partial
+from types import FunctionType
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +26,7 @@ from engine.backtest.basket_4h import (
 from engine.execution.circuit_breaker import CircuitBreaker
 from engine.execution.paper_loop import (
     _default_paper_state,
+    _prepare_candidate_cutover,
     build_paper_canonical_config,
     process_paper_bar_cycle,
 )
@@ -33,6 +40,15 @@ from engine.learning.governance import compute_config_hash
 from engine.providers.binance_rest import DEFAULT_EXCHANGE_FILTERS
 from engine.reporting.sheets_reporter import SheetsReporter
 from engine.storage.db import StateDB
+from engine.strategy.execution_realism import (
+    EXECUTION_POLICY,
+    FUNDING_DEVIATION_MS,
+    BarPrices,
+    liquidation_cash_flow,
+    manage_candidate_position,
+    resolve_bar_fills,
+    settle_bar_funding,
+)
 from engine.strategy.playbooks import PlaybookConfig, load_playbooks
 from engine.strategy.profiles import ACTIVE_PAPER_PROFILE, StrategyProfile, get_strategy_profile
 from engine.strategy.s2_playbook import (
@@ -832,6 +848,224 @@ def replay_playbook_vs_engine(
         "mismatches": mismatches,
         "trade_comparisons": trade_comparisons,
         "open_comparisons": open_comparisons,
+    }
+
+
+
+@dataclass(frozen=True)
+class ReplayScenario:
+    """Explicit offline scenario. The default executes PAPER's canonical policy."""
+
+    name: str = "add-before-stop"
+
+    def __post_init__(self) -> None:
+        if self.name not in {
+            "add-before-stop", "stop-before-add", "funding-boundary-alternative",
+            "clearance-0pct", "clearance-1.50pct",
+        }:
+            raise ValueError(f"Unknown execution scenario: {self.name}")
+
+
+def _bind_replay_dependencies(function, **overrides):
+    """Give one replay its own strategy function globals without patching PAPER."""
+    bound = FunctionType(function.__code__, function.__globals__ | overrides,
+                         function.__name__, function.__defaults__, function.__closure__)
+    bound.__kwdefaults__ = function.__kwdefaults__
+    return bound
+
+
+def _scenario_manager(scenario: ReplayScenario):
+    overrides = {}
+    if scenario.name == "stop-before-add":
+        overrides["resolve_bar_fills"] = partial(resolve_bar_fills, stop_before_add=True)
+    elif scenario.name == "funding-boundary-alternative":
+        def settle_alternative(*args, **kwargs):
+            for settlement in settle_bar_funding(*args, **kwargs):
+                if "AMBIGUOUS_FUNDING_TIMING" in settlement.flags and settlement.alternate_quantities:
+                    # Follow the largest distinct feasible alternative quantity provided by the shared rule.
+                    yield replace(settlement, quantity=settlement.alternate_quantities[-1],
+                                  cash_flow=settlement.alternate_cash_flows[-1])
+                else:
+                    yield settlement
+        overrides["settle_bar_funding"] = settle_alternative
+    elif scenario.name.startswith("clearance-"):
+        rate = 0.0 if scenario.name == "clearance-0pct" else .015
+        overrides["liquidation_cash_flow"] = partial(liquidation_cash_flow, clearance_rate=rate)
+    return _bind_replay_dependencies(manage_candidate_position, **overrides) if overrides else manage_candidate_position
+
+
+def reconstruct_intrabar_fills(position, minutes, pending, realized_equity, *, marks=None):
+    """Offline forensic reconstruction for one complete UTC 4H interval.
+
+    Only explicit aligned one-minute candles are accepted. Executions carry their
+    minute close timestamps; no data source is fetched. Keep the pre-bar stop
+    constant and consume fills in sequence. This is a forensic seam, separate
+    from the 4H PAPER parity comparison.
+    """
+    minutes = tuple(minutes)
+    if (len(minutes) != 240 or minutes[0].open_time_ms % 14_400_000
+        or any(bar.open_time_ms != minutes[0].open_time_ms + idx * 60_000
+               or bar.close_time_ms != bar.open_time_ms + 59_999 for idx, bar in enumerate(minutes))
+    ):
+        raise ValueError("A complete aligned 4H minute interval is required")
+    if marks is not None and any(
+        bar.open_time_ms not in marks or marks[bar.open_time_ms].close_time_ms != bar.close_time_ms
+        for bar in minutes
+    ):
+        raise ValueError("Minute mark series is incomplete or misaligned")
+    events = []
+    for bar in minutes:
+        mark = marks[bar.open_time_ms] if marks is not None else None
+        result = resolve_bar_fills(
+            position, BarPrices(bar.open, bar.high, bar.low), pending, realized_equity,
+            mark=BarPrices(mark.open, mark.high, mark.low) if mark is not None else None,
+        )
+        position, pending = result.position, result.pending
+        realized_equity -= sum(fill.fee for fill in result.adds)
+        if result.adds or result.exit:
+            events.append((bar.close_time_ms, result))
+        if result.exit:
+            break
+    return tuple(events)
+
+
+def replay_execution_window(
+    datasets: dict[str, dict[str, Any]],
+    start_ms: int,
+    end_ms: int,
+    *,
+    account_key: str,
+    exchange_filters: dict[str, dict[str, Any]],
+    execution_policy: str | None = EXECUTION_POLICY,
+    scenario: ReplayScenario = ReplayScenario(),
+    initial_positions: dict[str, dict[str, Any]] | None = None,
+    cache_indicators: bool = True,
+) -> dict[str, Any]:
+    """Run a causal, in-memory PAPER comparison with no provider or outbox I/O."""
+    if execution_policy not in (None, EXECUTION_POLICY):
+        raise ValueError("Unsupported replay execution policy")
+    if execution_policy is None and scenario.name != "add-before-stop":
+        raise ValueError("Scenarios require explicit candidate policy")
+
+    playbooks = {pb.account_key: pb for pb in load_playbooks(ROOT)}
+    pb = playbooks[account_key]
+    is_s2 = pb.strategy_module == "cta_s2"
+    profile = None if is_s2 else get_strategy_profile(pb.profile_name)
+    if account_key not in ("v3.5-cta-core-h1", "cta-s2-500"):
+        raise ValueError("Replay supports active H1 and S2 only")
+
+    bars = {sym: ds["perp_4h"] for sym, ds in datasets.items() if sym in pb.universe}
+    indices = {sym: {c.close_time_ms: idx for idx, c in enumerate(series)} for sym, series in bars.items()}
+    timeline = sorted({ts for index in indices.values() for ts in index if start_ms <= ts <= end_ms})
+    if not timeline:
+        raise ValueError("No scored replay bars")
+    if any(index[ts] < 160 for index in indices.values() for ts in timeline if ts in index):
+        raise ValueError("Replay requires 160 prior candles")
+    funding = {sym: sorted(datasets[sym]["funding"], key=lambda p: p.funding_time_ms) for sym in bars}
+    stamps = {sym: [p.funding_time_ms for p in points] for sym, points in funding.items()}
+
+    cycle = process_s2_bar_cycle if is_s2 else process_paper_bar_cycle
+    overrides = {"manage_candidate_position": _scenario_manager(scenario)}
+    caches = {}
+    prefix_series = {}
+    if cache_indicators:
+        for sym, series in bars.items():
+            closes = [c.close for c in series]
+            caches[sym] = (
+                {period: compute_ema_series(closes, period) for period in (50, 150)},
+                compute_stoch_rsi_kd(closes),
+            )
+
+        def cached_ema(closes, period):
+            series, _ = prefix_series[tuple(closes)]
+            return series[period][:len(closes)]
+
+        def cached_stoch(closes):
+            _, (k, d) = prefix_series[tuple(closes)]
+            return k[:len(closes)], d[:len(closes)]
+
+        overrides.update(compute_ema_series=cached_ema, compute_stoch_rsi_kd=cached_stoch)
+    cycle = _bind_replay_dependencies(cycle, **overrides)
+    strategy = {"playbook": pb} if is_s2 else {"profile": profile}
+    identity = {"strategy_version": pb.account_key}
+    if execution_policy is not None:
+        identity["execution_policy"] = execution_policy
+    state = _default_paper_state(pb.account_key, pb.risk_pct, pb.initial_equity)
+    if initial_positions:
+        state["open_positions"] = deepcopy(initial_positions)
+        if execution_policy is not None:
+            _prepare_candidate_cutover(state)
+    state["version_identity"] = identity
+
+    fills = []
+    execution_evidence = []
+    equity = []
+    first_gate_rejections = Counter()
+    tier_bar_counts = Counter()
+    halt_timestamps = []
+    cb_lock_timestamps = []
+    halted = cb_locked = False
+    result = {}
+    with tempfile.TemporaryDirectory(prefix="pr2c-replay-") as temporary:
+        db = StateDB(Path(temporary) / "parity.sqlite")
+        try:
+            cb = CircuitBreaker(db, abs(pb.daily_dd_limit_pct), pb.max_consecutive_losses, account_key)
+            reporter = SheetsReporter(db, env_path=Path(temporary) / "empty.env")
+            for ts in timeline:
+                slices = {}
+                books = {}
+                prefix_series.clear()
+                for sym, index in indices.items():
+                    if ts not in index:
+                        continue
+                    prefix = bars[sym][:index[ts]+1]
+                    cap = ts + 1 + FUNDING_DEVIATION_MS if execution_policy is not None else ts
+                    points = funding[sym][bisect_left(stamps[sym], ts - 35 * 86_400_000):
+                                          bisect_right(stamps[sym], cap)]
+                    slices[sym] = {"perp": prefix, "spot_map": datasets[sym]["spot_map"], "funding": points}
+                    # Historical proxy is explicitly symmetric at the scored close.
+                    books[sym] = {"bid_price": prefix[-1].close, "ask_price": prefix[-1].close}
+                    if cache_indicators:
+                        prefix_series[tuple(bar.close for bar in prefix)] = caches[sym]
+                result = cycle(
+                    state=state, cb=cb, reporter=reporter, symbol_datasets=slices,
+                    macro={"regime": "ALLOW", "size_multiplier": 1}, version_identity=identity,
+                    now_utc=datetime.fromtimestamp((ts + 1 + FUNDING_DEVIATION_MS) / 1000, tz=timezone.utc),
+                    historical_funding=execution_policy is not None, book_tickers=books,
+                    **({"exchange_filters": exchange_filters} if is_s2 else {}), **strategy,
+                )
+                fills.extend({"timestamp_ms": ts, "kind": "entry", **row} for row in result["new_entries"])
+                fills.extend({"timestamp_ms": ts, "kind": "add", **row} for row in result["pyramid_fills"])
+                fills.extend({"timestamp_ms": ts, "kind": "exit", **row} for row in result["closed_now"])
+                execution_evidence.extend(
+                    {"timestamp_ms": ts, "symbol": sym, **diag["execution_evidence"]}
+                    for sym, diag in result["diagnostics"].items()
+                    if diag.get("execution_evidence", {}).keys() - {"exposure"}
+                )
+                equity.append((ts, result["mtm_equity_usdt"]))
+                first_gate_rejections.update(result["entry_rejections"].values())
+                if "h1_tier" in result:
+                    tier_bar_counts[result["h1_tier"]] += 1
+                halt_now = result.get("soak_status") == "KILL_TRIGGERED"
+                cb_locked_now = result["cb_locked"]
+                if halt_now and not halted:
+                    halt_timestamps.append(ts)
+                if cb_locked_now and not cb_locked:
+                    cb_lock_timestamps.append(ts)
+                halted, cb_locked = halt_now, cb_locked_now
+        finally:
+            db.close()
+
+    return {
+        "account_key": account_key, "execution_policy": execution_policy, "scenario": scenario.name,
+        "initial_equity": pb.initial_equity, "ending_equity": state["equity_usdt"],
+        "ending_mtm_equity": result["mtm_equity_usdt"], "bars_replayed": len(timeline),
+        "open_positions": state["open_positions"], "trades": state["closed_trades"],
+        "fills": fills, "equity": equity, "execution_evidence": execution_evidence,
+        "first_gate_rejection_counts": dict(first_gate_rejections),
+        "tier_bar_counts": dict(tier_bar_counts),
+        "halt_timestamps_ms": halt_timestamps, "cb_lock_timestamps_ms": cb_lock_timestamps,
+        "risk_state": {k: result[k] for k in ("cb_locked", "mtm_dd_pct", "h1_tier", "soak_status") if k in result},
     }
 
 
