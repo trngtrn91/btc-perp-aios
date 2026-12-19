@@ -649,10 +649,13 @@ def manage_candidate_position(
             "opened_at_ms": pos["opened_at_ms"],
         })
     updated = result.position
+    active_liq = valid_liquidation_price(updated.est_liq_price_status, updated.est_liq_price)
+    liq_status = updated.est_liq_price_status
+    if active_liq is None and liq_status == "VALID":
+        liq_status = "INSUFFICIENT_STATE"
     pos.update(entry=updated.entry_price, qty=updated.quantity, fee_basis=fees,
-               execution_policy=EXECUTION_POLICY, est_liq_price=valid_liquidation_price(
-                   updated.est_liq_price_status, updated.est_liq_price),
-               est_liq_price_status=updated.est_liq_price_status,
+               execution_policy=EXECUTION_POLICY, est_liq_price=active_liq,
+               est_liq_price_status=liq_status,
                margin_allocated_usdt=updated.allocated_margin)
     pos["exposure"] = _position_exposure(pos)
     bar_flags["ambiguous_count"] += int(result.ambiguous_add_stop)

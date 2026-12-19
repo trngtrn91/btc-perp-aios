@@ -15,6 +15,14 @@ from engine.features.causal_smc import (
 from engine.features.strategies import _funding_zscore
 from engine.providers.binance_rest import DEFAULT_EXCHANGE_FILTERS
 from engine.reporting.sheets_reporter import SheetsReporter
+from engine.strategy.execution_realism import (
+    FUNDING_DEVIATION_MS,
+    candidate_enabled,
+    candidate_mtm_equity,
+    candidate_open_position,
+    candidate_risk_blocked,
+    manage_candidate_position,
+)
 from engine.strategy.h1_risk import compute_mtm_equity
 from engine.strategy.playbooks import PlaybookConfig
 
@@ -280,6 +288,7 @@ def process_s2_bar_cycle(
     allow_entries: bool = True,
     entries_blocked_reason: str = "CATCHUP_ENTRIES_SUPPRESSED",
     target_close_ms: int | None = None,
+    historical_funding: bool = False,
 ) -> dict[str, Any]:
     """Two-phase 4H bar cycle for `cta-s2-500` ($500 small-equity S2 playbook)."""
     live_tickers = live_tickers or {}
@@ -298,6 +307,9 @@ def process_s2_bar_cycle(
     code_hash = str(version_identity.get("code_hash", ""))
     config_hash = str(version_identity.get("config_hash", ""))
     strategy_version = playbook.account_key
+    candidate = candidate_enabled(version_identity)
+    if candidate and not math.isfinite(state["equity_usdt"]):
+        raise ValueError("Non-finite PAPER equity")
     fee_rt = playbook.fee_rt
     slip_one_way = playbook.slip_one_way
     liq_mult = playbook.liq_buffer_mult or 1.8
@@ -317,7 +329,11 @@ def process_s2_bar_cycle(
         if target_close_ms is not None:
             t_cap = int(target_close_ms)
             perp = [c for c in perp if int(c.close_time_ms) <= t_cap]
-            funding = [f for f in funding if int(f.funding_time_ms) <= t_cap]
+            funding_cap = t_cap + 1 + FUNDING_DEVIATION_MS if candidate else t_cap
+            funding = [f for f in funding if int(f.funding_time_ms) <= funding_cap]
+        if candidate:
+            observed_ms = int(now_utc.timestamp() * 1000)
+            funding = [f for f in funding if f.funding_time_ms <= observed_ms]
         if len(perp) < 161:
             continue
         idx = len(perp) - 1
@@ -386,26 +402,48 @@ def process_s2_bar_cycle(
             continue
         pos = state.get("open_positions", {}).get(sym)
         if pos is not None and int(fr["bar"].close_time_ms) > max(fr["prev_seen_ms"], int(pos.get("opened_at_ms", 0) or 0)):
-            _manage_s2_position(
-                sym,
-                pos,
-                fr["perp"],
-                fr["idx"],
-                fr["funding"],
-                fr["prev_seen_ms"],
-                state,
-                cb,
-                reporter,
-                closed_now,
-                fee_rt=fee_rt,
-                slip_one_way=slip_one_way,
-                sym_filter=filters_map.get(sym),
-                enforce_filters=playbook.enforce_exchange_filters,
-                filter_skips=cycle_filter_skips,
-                strategy_version=strategy_version,
-                pyramid_fills=pyramid_fills,
-                bar_flags_out=bar_flags,
-            )
+            if candidate:
+                equity_before = state["equity_usdt"]
+
+                def filter_add(price: float, quantity: float) -> float:
+                    filled, reason = floor_qty_to_exchange_filters(quantity, price, filters_map.get(sym))
+                    if reason is not None:
+                        cycle_filter_skips[sym] = cycle_filter_skips.get(sym, 0) + 1
+                    return filled
+
+                closed = manage_candidate_position(
+                    state, sym, fr["perp"], fr["idx"], fr["funding"], fr["prev_seen_ms"],
+                    account_key=cb.account_key, fee_rt=fee_rt, slip=slip_one_way,
+                    pyramid_fills=pyramid_fills, bar_flags=bar_flags,
+                    filter_quantity=filter_add if playbook.enforce_exchange_filters else None,
+                    historical_funding=historical_funding,
+                )
+                if closed is not None:
+                    cb.record_trade_result(fr["bar"].close_time_ms, equity_before, closed["net_pnl"])
+                    reporter.enqueue_trade(closed, account_key=cb.account_key)
+                    state.setdefault("closed_trades", []).append(closed)
+                    closed_now.append(closed)
+            else:
+                _manage_s2_position(
+                    sym,
+                    pos,
+                    fr["perp"],
+                    fr["idx"],
+                    fr["funding"],
+                    fr["prev_seen_ms"],
+                    state,
+                    cb,
+                    reporter,
+                    closed_now,
+                    fee_rt=fee_rt,
+                    slip_one_way=slip_one_way,
+                    sym_filter=filters_map.get(sym),
+                    enforce_filters=playbook.enforce_exchange_filters,
+                    filter_skips=cycle_filter_skips,
+                    strategy_version=strategy_version,
+                    pyramid_fills=pyramid_fills,
+                    bar_flags_out=bar_flags,
+                )
 
     # Evaluate MTM drawdown & Soak Guard (fail-closed: never fall back to stale entry price)
     mark_prices = {sym: float(fr["bar"].close) for sym, fr in frames.items()}
@@ -428,12 +466,15 @@ def process_s2_bar_cycle(
         state["peak_mtm_equity"] = prev_peak
         state["mtm_dd_pct"] = mtm_dd_pct
     else:
-        mtm_equity = compute_mtm_equity(float(state["equity_usdt"]), state.get("open_positions", {}), mark_prices, fee_rt)
+        mtm_equity = (
+            candidate_mtm_equity(state, mark_prices, fee_rt) if candidate
+            else compute_mtm_equity(float(state["equity_usdt"]), state.get("open_positions", {}), mark_prices, fee_rt)
+        )
         prev_peak = float(state.get("peak_mtm_equity", state["equity_usdt"]))
         peak_mtm = max(prev_peak, mtm_equity)
         mtm_dd_pct = max(0.0, ((peak_mtm - mtm_equity) / peak_mtm) * 100.0) if peak_mtm > 0.0 else 0.0
-        state["peak_mtm_equity"] = round(peak_mtm, 2)
-        state["mtm_dd_pct"] = round(mtm_dd_pct, 4)
+        state["peak_mtm_equity"] = peak_mtm if candidate else round(peak_mtm, 2)
+        state["mtm_dd_pct"] = mtm_dd_pct if candidate else round(mtm_dd_pct, 4)
     state["active_risk_pct"] = playbook.risk_pct
     closed_liqs = sum(
         1
@@ -450,6 +491,9 @@ def process_s2_bar_cycle(
     )
 
     # Phase 2: Entry scans (gated by CB, Macro Halt, Soak Kill, Stale Bar, Adverse Drift, & Exchange Filters)
+    if candidate and candidate_risk_blocked(state):
+        allow_entries = False
+        entries_blocked_reason = "INSUFFICIENT_EXECUTION_STATE"
     for sym in (playbook.universe if allow_entries else ()):
         fr = frames.get(sym)
         if fr is None or sym in state.get("open_positions", {}):
@@ -545,9 +589,11 @@ def process_s2_bar_cycle(
             q1 = raw_q1
 
         notional_1 = q1 * entry
-        alloc_margin = sum(float(p.get("margin_allocated_usdt", 0.0)) for p in state.get("open_positions", {}).values())
+        alloc_margin = 0.0 if candidate else sum(
+            float(p.get("margin_allocated_usdt", 0.0)) for p in state.get("open_positions", {}).values()
+        )
         leg1_margin = notional_1 / lev
-        if alloc_margin + leg1_margin > eq_val * 0.95:
+        if eq_val <= 0 or (not candidate and alloc_margin + leg1_margin > eq_val * 0.95):
             continue
 
         p2 = entry + leg2_r * sl_dist if is_long else entry - leg2_r * sl_dist
@@ -581,6 +627,12 @@ def process_s2_bar_cycle(
             "legs_filled": 1,
             "pending_legs": pending,
         }
+        if candidate:
+            pos.update(leg1_entry=entry, leg1_qty=q1, entry=entry, qty=q1, notional=notional_1,
+                       risk_usdt=risk_usdt, initial_stop=init_stop, trail_stop=init_stop, extreme=entry)
+            pos["pending_legs"] = [{"px": p2, "qty": raw_q2, "filled": False}] if raw_q2 > 0 else []
+            if not candidate_open_position(state, pos, fee_rt):
+                continue
         state.setdefault("open_positions", {})[sym] = pos
         state.setdefault("week_counts", {})[wk_key] = state.get("week_counts", {}).get(wk_key, 0) + 1
         new_entries.append({"symbol": sym, "sleeve": "CTA", "direction": d, "qty": round(q1, 6), "entry": round(entry, 6)})
@@ -609,11 +661,14 @@ def process_s2_bar_cycle(
         state["peak_mtm_equity"] = post_peak
         state["mtm_dd_pct"] = post_dd
     else:
-        post_mtm = compute_mtm_equity(float(state["equity_usdt"]), state.get("open_positions", {}), mark_prices, fee_rt)
+        post_mtm = (
+            candidate_mtm_equity(state, mark_prices, fee_rt) if candidate
+            else compute_mtm_equity(float(state["equity_usdt"]), state.get("open_positions", {}), mark_prices, fee_rt)
+        )
         post_peak = max(float(state.get("peak_mtm_equity", state["equity_usdt"])), post_mtm)
         post_dd = max(0.0, ((post_peak - post_mtm) / post_peak) * 100.0) if post_peak > 0.0 else 0.0
-        state["peak_mtm_equity"] = round(post_peak, 2)
-        state["mtm_dd_pct"] = round(post_dd, 4)
+        state["peak_mtm_equity"] = post_peak if candidate else round(post_peak, 2)
+        state["mtm_dd_pct"] = post_dd if candidate else round(post_dd, 4)
     soak_status, soak_reason = evaluate_soak_guard(
         post_dd,
         int(state.get("liquidations_count", 0) or 0),
@@ -719,6 +774,14 @@ def process_s2_bar_cycle(
                 }
             )
 
+    if candidate:
+        for sym, diag in diagnostics.items():
+            evidence = bar_flags["by_symbol"].get(sym, {}).get("execution_evidence", {})
+            if sym in state["open_positions"]:
+                evidence = evidence | {"exposure": state["open_positions"][sym].get("exposure")}
+            if evidence:
+                diag["execution_evidence"] = evidence
+
     return {
         "new_entries": new_entries,
         "closed_now": closed_now,
@@ -727,7 +790,7 @@ def process_s2_bar_cycle(
         "telemetry_rows": telemetry_rows,
         "cb_locked": cb_locked,
         "cb_reason": cb_reason,
-        "mtm_equity_usdt": round(post_mtm, 2),
+        "mtm_equity_usdt": post_mtm if candidate else round(post_mtm, 2),
         "peak_mtm_equity": state["peak_mtm_equity"],
         "mtm_dd_pct": state["mtm_dd_pct"],
         "soak_status": soak_status,
