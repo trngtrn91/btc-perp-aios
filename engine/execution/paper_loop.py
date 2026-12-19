@@ -50,6 +50,14 @@ from engine.reporting.sheets_reporter import SheetsReporter
 from engine.storage.atomic import atomic_write_json
 from engine.storage.db import CycleIdempotencyConflictError, PaperEvent, StateDB, _sanitize_error_str
 from engine.storage.locks import LockAcquisitionError, execution_lock
+from engine.strategy.execution_realism import (
+    FUNDING_DEVIATION_MS,
+    candidate_enabled,
+    candidate_mtm_equity,
+    candidate_open_position,
+    candidate_risk_blocked,
+    manage_candidate_position,
+)
 from engine.strategy.h1_risk import (
     DEFAULT_H1_CONFIG,
     H1RiskState,
@@ -509,6 +517,8 @@ def _apply_h1_update(
     frames: dict[str, dict[str, Any]],
     cb: CircuitBreaker,
     live_tickers: dict[str, dict[str, float]] | None = None,
+    *,
+    candidate: bool = False,
 ) -> H1RiskState:
     cfg = profile.h1_config or DEFAULT_H1_CONFIG
     open_positions = state.get("open_positions", {})
@@ -556,8 +566,9 @@ def _apply_h1_update(
         )
 
     h1 = evaluate_h1_risk_state(
-        closed_equity=float(state["equity_usdt"]),
-        open_positions=open_positions,
+        closed_equity=candidate_mtm_equity(state, mark_prices, profile.fee_rt)
+        if candidate else float(state["equity_usdt"]),
+        open_positions={} if candidate else open_positions,
         mark_prices=mark_prices,
         fee_rt=profile.fee_rt,
         prev_peak_mtm_equity=state.get("peak_mtm_equity"),
@@ -565,7 +576,7 @@ def _apply_h1_update(
         config=cfg,
     )
     state["peak_mtm_equity"] = h1.peak_mtm_equity
-    state["mtm_dd_pct"] = round(h1.mtm_dd_pct, 4)
+    state["mtm_dd_pct"] = h1.mtm_dd_pct if candidate else round(h1.mtm_dd_pct, 4)
     state["h1_tier"] = h1.h1_tier
     state["active_risk_pct"] = h1.active_risk_pct
     cb.daily_dd_limit_pct = h1.daily_dd_limit_pct
@@ -588,6 +599,7 @@ def process_paper_bar_cycle(
     allow_entries: bool = True,
     entries_blocked_reason: str = "CATCHUP_ENTRIES_SUPPRESSED",
     target_close_ms: int | None = None,
+    historical_funding: bool = False,
 ) -> dict[str, Any]:
     """
     Pure two-phase bar cycle shared by live `run_paper_cycle` and `parity_replay.py`:
@@ -611,6 +623,11 @@ def process_paper_bar_cycle(
     code_hash = str(version_identity.get("code_hash", ""))
     config_hash = str(version_identity.get("config_hash", ""))
     strategy_version = profile.strategy_version
+    candidate = candidate_enabled(version_identity)
+    if candidate and (profile.dynamic_risk_mode != "h1" or profile.enable_wick_sleeve):
+        raise ValueError("The candidate policy requires a CTA H1 profile")
+    if candidate and not math.isfinite(state["equity_usdt"]):
+        raise ValueError("Non-finite PAPER equity")
     fee_rt = profile.fee_rt
     slip_one_way = profile.slip_one_way
 
@@ -626,7 +643,11 @@ def process_paper_bar_cycle(
         if target_close_ms is not None:
             t_cap = int(target_close_ms)
             perp = [c for c in perp if int(c.close_time_ms) <= t_cap]
-            funding = [f for f in funding if int(f.funding_time_ms) <= t_cap]
+            funding_cap = t_cap + 1 + FUNDING_DEVIATION_MS if candidate else t_cap
+            funding = [f for f in funding if int(f.funding_time_ms) <= funding_cap]
+        if candidate:
+            observed_ms = int(now_utc.timestamp() * 1000)
+            funding = [f for f in funding if f.funding_time_ms <= observed_ms]
         if len(perp) < 161:
             continue
 
@@ -723,29 +744,43 @@ def process_paper_bar_cycle(
             continue
         b = fr["bar"]
         if b.close_time_ms > max(fr["prev_seen_ms"], int(pos.get("opened_at_ms", 0) or 0)):
-            _manage_position_on_bar(
-                pkey,
-                pos,
-                fr["perp"],
-                fr["idx"],
-                fr["funding"],
-                fr["prev_seen_ms"],
-                state,
-                cb,
-                reporter,
-                closed_now,
-                fee_rt=fee_rt,
-                slip_one_way=slip_one_way,
-                strategy_version=strategy_version,
-                account_key=cb.account_key,
-                pyramid_fills=pyramid_fills,
-                bar_flags_out=bar_flags,
-            )
+            if candidate:
+                equity_before = state["equity_usdt"]
+                closed = manage_candidate_position(
+                    state, pkey, fr["perp"], fr["idx"], fr["funding"], fr["prev_seen_ms"],
+                    account_key=cb.account_key, fee_rt=fee_rt, slip=slip_one_way,
+                    pyramid_fills=pyramid_fills, bar_flags=bar_flags,
+                    historical_funding=historical_funding,
+                )
+                if closed is not None:
+                    cb.record_trade_result(b.close_time_ms, equity_before, closed["net_pnl"])
+                    reporter.enqueue_trade(closed, account_key=cb.account_key)
+                    state.setdefault("closed_trades", []).append(closed)
+                    closed_now.append(closed)
+            else:
+                _manage_position_on_bar(
+                    pkey,
+                    pos,
+                    fr["perp"],
+                    fr["idx"],
+                    fr["funding"],
+                    fr["prev_seen_ms"],
+                    state,
+                    cb,
+                    reporter,
+                    closed_now,
+                    fee_rt=fee_rt,
+                    slip_one_way=slip_one_way,
+                    strategy_version=strategy_version,
+                    account_key=cb.account_key,
+                    pyramid_fills=pyramid_fills,
+                    bar_flags_out=bar_flags,
+                )
             cb_locked, cb_reason = cb.is_locked(b.close_time_ms, state["equity_usdt"])
 
     # Phase 1.5: Evaluate causal H1 MTM state after all exits settle and BEFORE scanning entries
     if is_h1:
-        h1_pre = _apply_h1_update(state, profile, frames, cb, live_tickers=live_tickers)
+        h1_pre = _apply_h1_update(state, profile, frames, cb, live_tickers=live_tickers, candidate=candidate)
         entry_risk_pct = h1_pre.active_risk_pct
         entry_max_heat_pct: float | None = h1_pre.max_same_dir_heat_pct
     else:
@@ -753,6 +788,9 @@ def process_paper_bar_cycle(
         entry_max_heat_pct = profile.max_same_dir_heat_pct
 
     # Phase 2A: Scan Sleeve A (CTA) across universe AFTER all exits are settled
+    if candidate and candidate_risk_blocked(state):
+        allow_entries = False
+        entries_blocked_reason = "INSUFFICIENT_EXECUTION_STATE"
     for sym in (profile.universe if allow_entries else ()):
         fr = frames.get(sym)
         if fr is None:
@@ -870,6 +908,8 @@ def process_paper_bar_cycle(
                 {"px": p3, "qty": full_qty * 0.20, "filled": False},
             ],
         }
+        if candidate and not candidate_open_position(state, pos_obj, fee_rt):
+            continue
         state["open_positions"][sym] = pos_obj
         state["week_counts"][bar_wk_key] = wk_used + 1
         entry_dirs_by_sym[sym] = d
@@ -1021,14 +1061,14 @@ def process_paper_bar_cycle(
 
     # Phase 3: Update bar watermarks, post-entry H1 MTM state, live diagnostics, and quote drift telemetry
     if is_h1:
-        h1_post = _apply_h1_update(state, profile, frames, cb, live_tickers=live_tickers)
+        h1_post = _apply_h1_update(state, profile, frames, cb, live_tickers=live_tickers, candidate=candidate)
         out_peak_mtm = h1_post.peak_mtm_equity
-        out_mtm_dd = round(h1_post.mtm_dd_pct, 4)
+        out_mtm_dd = h1_post.mtm_dd_pct if candidate else round(h1_post.mtm_dd_pct, 4)
         out_h1_tier = h1_post.h1_tier
         out_active_risk = h1_post.active_risk_pct
         out_max_heat: float | None = h1_post.max_same_dir_heat_pct
         out_daily_cb = h1_post.daily_dd_limit_pct
-        out_mtm_equity = round(h1_post.mtm_equity, 2)
+        out_mtm_equity = h1_post.mtm_equity if candidate else round(h1_post.mtm_equity, 2)
     else:
         out_peak_mtm = float(state.get("peak_mtm_equity", state["equity_usdt"]))
         out_mtm_dd = float(state.get("mtm_dd_pct", 0.0))
@@ -1206,6 +1246,16 @@ def process_paper_bar_cycle(
             "gap_through_stop": bool(sym_flags.get("gap_through_stop", False)),
             "open_vs_stop_delta_bps": sym_flags.get("open_vs_stop_delta_bps"),
         }
+
+    if candidate:
+        for sym, diag in diagnostics.items():
+            flags = bar_flags["by_symbol"].get(sym, {})
+            evidence = flags.get("execution_evidence", {})
+            pos = state["open_positions"].get(sym)
+            if pos is not None:
+                evidence = evidence | {"exposure": pos.get("exposure")}
+            if evidence:
+                diag["execution_evidence"] = evidence
 
     return {
         "new_entries": new_entries,

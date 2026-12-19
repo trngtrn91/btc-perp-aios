@@ -1,10 +1,12 @@
 """Deterministic execution calculations for the opt-in PR #2C policy."""
 
 from collections.abc import Callable, Collection, Iterable
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from math import isfinite
+from typing import Any
 
-from engine.models import Direction, FundingPoint, merge_funding_observation
+from engine.features.causal_smc import compute_causal_atr_pct
+from engine.models import Candle, Direction, FundingPoint, merge_funding_observation
 
 
 EXECUTION_POLICY = "pr2c-v1"
@@ -169,6 +171,7 @@ class ExitFill:
     price: float
     trigger_source: str
     ambiguous: bool = False
+    at_open: bool = False
 
 
 @dataclass(frozen=True)
@@ -199,9 +202,9 @@ def _protective_exit(
     liq_gap = check_open and crossed(mark_bar.open, liq)
     factor = 1 - slip if long else 1 + slip
     if liq_gap:
-        return ExitFill("LIQUIDATION", trade.open * factor, mark_source, ambiguous=stop_gap)
+        return ExitFill("LIQUIDATION", trade.open * factor, mark_source, ambiguous=stop_gap, at_open=True)
     if stop_gap:
-        return ExitFill("GAP_THROUGH_STOP", trade.open * factor, "TRADE_OHLC")
+        return ExitFill("GAP_THROUGH_STOP", trade.open * factor, "TRADE_OHLC", at_open=True)
     if opening_only:
         return None
 
@@ -481,3 +484,238 @@ def settle_bar_funding(
             tuple(flags), alternatives, tuple(cash_flow(alt) for alt in alternatives),
         ))
     return tuple(settlements)
+
+
+def candidate_enabled(identity: dict[str, Any]) -> bool:
+    policy = identity.get("execution_policy")
+    if policy not in (None, EXECUTION_POLICY):
+        raise ValueError("Unknown execution policy")
+    return policy == EXECUTION_POLICY
+
+
+def _position_fees(pos: dict[str, Any], fee_rt: float) -> dict[str, float]:
+    return pos.get("fee_basis") or {
+        "booked_entry_fees": 0.0,
+        "legacy_entry_fees_due": pos["notional"] * fee_rt / 2,
+    }
+
+
+def _position_exposure(pos: dict[str, Any]) -> dict[str, Any]:
+    filled = [(pos["entry"], pos["qty"])]
+    future = [(leg["px"], leg["qty"]) for leg in pos.get("pending_legs", ()) if not leg["filled"]]
+    supported = pos.get("est_liq_price_status") in ("VALID", "NO_POSITIVE_THRESHOLD")
+    return {
+        "nominal_risk_usdt": pos.get("risk_usdt"),
+        "gross_stop_exposure_usdt": gross_stop_exposure(pos["direction"], pos["trail_stop"], filled)
+        if supported else None,
+        "contingent_stop_exposure_usdt": gross_stop_exposure(
+            pos["direction"], pos["trail_stop"], filled + future,
+        ) if supported else None,
+        "est_liq_price": valid_liquidation_price(pos.get("est_liq_price_status"), pos.get("est_liq_price")),
+        "est_liq_price_status": pos.get("est_liq_price_status", "INSUFFICIENT_STATE"),
+        "allocated_margin_usdt": pos.get("margin_allocated_usdt"),
+        "model": MODEL_APPROX_MMR,
+        "snapshot": MMR_SNAPSHOT,
+    }
+
+
+def candidate_risk_blocked(state: dict[str, Any]) -> bool:
+    return bool(state.get("unsettled_funding")) or any(
+        pos.get("est_liq_price_status") not in ("VALID", "NO_POSITIVE_THRESHOLD")
+        or (pos["est_liq_price_status"] == "VALID" and valid_liquidation_price(
+            pos["est_liq_price_status"], pos.get("est_liq_price"),
+        ) is None)
+        for pos in state["open_positions"].values()
+    )
+
+
+def candidate_open_position(state: dict[str, Any], pos: dict[str, Any], fee_rt: float) -> bool:
+    equity = state["equity_usdt"]
+    margins = (p.get("margin_allocated_usdt") for p in state["open_positions"].values())
+    if candidate_risk_blocked(state) or not allows_isolated_fill(
+        equity, margins, pos["entry"], pos["qty"], pos["leverage"],
+    ):
+        return False
+    margin = pos["notional"] / pos["leverage"]
+    estimate = isolated_liquidation(pos["symbol"], pos["direction"], pos["entry"], pos["qty"], margin)
+    if estimate.status not in ("VALID", "NO_POSITIVE_THRESHOLD"):
+        return False
+    fee = pos["notional"] * fee_rt / 2
+    pos.update(margin_allocated_usdt=margin, est_liq_price=estimate.price,
+               est_liq_price_status=estimate.status, execution_policy=EXECUTION_POLICY,
+               fee_basis={"booked_entry_fees": fee, "legacy_entry_fees_due": 0.0})
+    pos["exposure"] = _position_exposure(pos)
+    state["equity_usdt"] = equity - fee
+    return True
+
+
+def candidate_mtm_equity(state: dict[str, Any], marks: dict[str, float], fee_rt: float) -> float:
+    equity = state["equity_usdt"]
+    for pos in state["open_positions"].values():
+        mark = marks[pos["symbol"]]
+        sign = 1 if pos["direction"] == "LONG" else -1
+        equity += sign * (mark - pos["entry"]) * pos["qty"] + pos["funding_pnl"]
+        equity -= pos["qty"] * mark * fee_rt / 2 + _position_fees(pos, fee_rt)["legacy_entry_fees_due"]
+    if not isfinite(equity):
+        raise ValueError("Non-finite PAPER mark-to-market")
+    return equity
+
+
+def manage_candidate_position(
+    state: dict[str, Any],
+    pos_key: str,
+    perp: list[Candle],
+    index: int,
+    funding: list[FundingPoint],
+    prev_seen_ms: int,
+    *,
+    account_key: str,
+    fee_rt: float,
+    slip: float,
+    pyramid_fills: list[dict[str, Any]],
+    bar_flags: dict[str, Any],
+    filter_quantity: Callable[[float, float], float] | None = None,
+    historical_funding: bool = False,
+) -> dict[str, Any] | None:
+    """Manage an existing opt-in PAPER position without performing I/O."""
+    pos = state["open_positions"][pos_key]
+    bar = perp[index]
+    before_qty = pos["qty"]
+    fees = _position_fees(pos, fee_rt)
+    # Pending rows retain their original slot numbers even as earlier legs fill.
+    pending_by_leg = {
+        offset: leg for offset, leg in enumerate(pos.get("pending_legs", ()), 2) if not leg["filled"]
+    }
+    pending = [] if candidate_risk_blocked(state) else [
+        PendingAdd(number, leg["px"], leg["qty"]) for number, leg in pending_by_leg.items()
+    ]
+    position = OpenPosition(
+        pos["symbol"], pos["direction"], pos["entry"], before_qty, pos.get("margin_allocated_usdt", 0),
+        pos["leverage"], pos["trail_stop"], pos.get("est_liq_price"),
+        pos.get("est_liq_price_status", "INSUFFICIENT_STATE"),
+    )
+    result = resolve_bar_fills(
+        position, BarPrices(bar.open, bar.high, bar.low), pending, state["equity_usdt"],
+        other_margins=(p.get("margin_allocated_usdt") for k, p in state["open_positions"].items()
+                       if k != pos_key),
+        filter_quantity=filter_quantity, slip=slip, fee_rt=fee_rt,
+    )
+    exit_fill = result.exit
+    boundary = bar.close_time_ms + 1
+    exit_gap = exit_fill is not None and exit_fill.at_open
+    exit_ms = (bar.open_time_ms if exit_gap else boundary) if exit_fill else None
+    alternate_exit_ms = bar.open_time_ms if exit_fill and not exit_gap else None
+    funding_legs = [FundingLeg(pos["opened_at_ms"] + 1, before_qty, exit_ms,
+                              alternate_exit_ms=alternate_exit_ms)]
+    for add in result.adds:
+        pending_leg = pending_by_leg[add.leg]
+        at_open = bar.open >= pending_leg["px"] if pos["direction"] == "LONG" else bar.open <= pending_leg["px"]
+        funding_legs.append(FundingLeg(
+            bar.open_time_ms if at_open else boundary, add.quantity, exit_ms,
+            None if at_open else bar.open_time_ms, alternate_exit_ms,
+        ))
+
+    before_ms = prev_seen_ms or perp[index - 1].close_time_ms
+    cursor = pos.get("funding_cursor_ms", 0)
+    evidence = settle_bar_funding(
+        (point for point in funding if point.funding_time_ms > cursor), funding_legs,
+        pos["direction"], before_ms, bar.close_time_ms,
+        historical_perp_close=bar.close if historical_funding else None,
+    )
+    funding_rows = []
+    for item in evidence:
+        row = asdict(item)
+        row["event_identity"] = f"{account_key}:{pos_key}:{pos['opened_at_ms']}:{item.funding_time_ms}"
+        funding_rows.append(row)
+        if item.cash_flow is None:
+            state.setdefault("unsettled_funding", {})[row["event_identity"]] = row | {
+                "symbol": pos["symbol"], "direction": pos["direction"],
+            }
+        else:
+            pos["funding_pnl"] += item.cash_flow
+            pos["funding_cursor_ms"] = max(pos.get("funding_cursor_ms", 0), item.funding_time_ms)
+
+    running_qty = before_qty
+    for add in result.adds:
+        pending_by_leg[add.leg]["filled"] = True
+        pos["legs_filled"] += 1
+        running_qty += add.quantity
+        fees["booked_entry_fees"] += add.fee
+        state["equity_usdt"] -= add.fee
+        pos["notional"] += add.quantity * add.price
+        pyramid_fills.append({
+            "pos_key": pos_key, "symbol": pos["symbol"], "leg_num": add.leg,
+            "fill_px": add.price, "new_qty": running_qty, "legs_filled": pos["legs_filled"],
+            "opened_at_ms": pos["opened_at_ms"],
+        })
+    updated = result.position
+    pos.update(entry=updated.entry_price, qty=updated.quantity, fee_basis=fees,
+               execution_policy=EXECUTION_POLICY, est_liq_price=valid_liquidation_price(
+                   updated.est_liq_price_status, updated.est_liq_price),
+               est_liq_price_status=updated.est_liq_price_status,
+               margin_allocated_usdt=updated.allocated_margin)
+    pos["exposure"] = _position_exposure(pos)
+    bar_flags["ambiguous_count"] += int(result.ambiguous_add_stop)
+    sym_flags = bar_flags["by_symbol"].setdefault(pos["symbol"], {})
+    sym_flags.update(ambiguous_same_bar_add_stop=result.ambiguous_add_stop,
+                     gap_through_stop=bool(exit_fill and exit_fill.reason == "GAP_THROUGH_STOP"),
+                     open_vs_stop_delta_bps=(bar.open / pos["trail_stop"] - 1) * 10000 if exit_fill else None,
+                     execution_evidence={
+                         "execution_policy": EXECUTION_POLICY, "scenario": result.scenario,
+                         "adds": [asdict(fill) for fill in result.adds], "skipped_legs": result.skipped_legs,
+                         "exit": asdict(exit_fill) if exit_fill else None, "funding": funding_rows,
+                         "exposure": pos["exposure"],
+                     })
+    if exit_fill is None:
+        atr = bar.close * compute_causal_atr_pct(perp, index, 14) / 100
+        distance = max(bar.close * .015, atr * 3)
+        if pos["direction"] == "LONG":
+            pos["extreme"] = max(pos["extreme"], bar.high)
+            pos["trail_stop"] = max(pos["trail_stop"], pos["extreme"] - distance)
+        else:
+            pos["extreme"] = min(pos["extreme"], bar.low)
+            pos["trail_stop"] = min(pos["trail_stop"], pos["extreme"] + distance)
+        pos["exposure"] = _position_exposure(pos)
+        return None
+
+    exit_price = exit_fill.price
+    entry_fees = fees["booked_entry_fees"] + fees["legacy_entry_fees_due"]
+    exit_fee = exit_price * pos["qty"] * fee_rt / 2
+    clearance = shortfall = 0.0
+    sign = 1 if pos["direction"] == "LONG" else -1
+    gross = sign * (exit_price - pos["entry"]) * pos["qty"]
+    net = gross - entry_fees - exit_fee + pos["funding_pnl"]
+    if exit_fill.reason == "LIQUIDATION":
+        liquidation = liquidation_cash_flow(
+            pos["symbol"], pos["direction"], pos["entry"], pos["qty"], exit_price,
+            pos["margin_allocated_usdt"], entry_fees, fee_rt=fee_rt,
+        )
+        clearance = liquidation.clearance_fee
+        if not isfinite(net - clearance):
+            raise ValueError("Non-finite liquidation settlement")
+        net -= clearance
+        shortfall = max(0.0, -pos["margin_allocated_usdt"] - net)
+        net = max(net, -pos["margin_allocated_usdt"])
+        sym_flags["execution_evidence"]["liquidation"] = asdict(liquidation) | {
+            "settlement_shortfall_usdt": shortfall,
+        }
+        state["liquidations_count"] = state.get("liquidations_count", 0) + 1
+    equity_after = state["equity_usdt"] + net + fees["booked_entry_fees"]
+    if not isfinite(net) or not isfinite(equity_after):
+        raise ValueError("Non-finite PAPER settlement")
+    state["equity_usdt"] = equity_after
+    state["closed_count"] += 1
+    del state["open_positions"][pos_key]
+    return {key: pos[key] for key in (
+        "symbol", "direction", "leverage", "opened_at_ms", "entry", "qty",
+        "initial_stop", "risk_usdt", "legs_filled", "fee_basis", "exposure",
+    )} | {key: pos.get(key, "") for key in ("strategy_version", "git_sha", "config_hash", "code_hash", "sleeve")} | {
+        "trade_id": f"paper_{state['closed_count']:04d}", "mode": "PAPER",
+        "closed_at_ms": bar.close_time_ms, "exit": exit_price, "exit_reason": exit_fill.reason,
+        "execution_policy": EXECUTION_POLICY, "net_pnl": net,
+        "net_r": net / pos["risk_usdt"] if pos["risk_usdt"] > 0 else 0.0,
+        "fees": entry_fees + exit_fee, "entry_fees": entry_fees, "exit_fee": exit_fee,
+        "liquidation_clearance_fee": clearance, "liquidation_shortfall_usdt": shortfall,
+        "funding": pos["funding_pnl"], "equity_after": equity_after,
+        "funding_cursor_ms": pos.get("funding_cursor_ms"),
+    }
