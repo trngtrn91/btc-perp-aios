@@ -5,7 +5,7 @@
   "events": [
     { "name": "US Non-Farm Payrolls (NFP)", "region": "US", "impact": "TIER_1", "timestamp_utc": "2026-12-04T13:30:00Z" },
     { "name": "US CPI Inflation Release", "region": "US", "impact": "TIER_1", "timestamp_utc": "2026-12-10T13:30:00Z" },
-    { "name": "FOMC Interest Rate Decision & Press Conf", "region": "US", "impact": "TIER_1", "timestamp_utc": "2026-12-16T19:00:00Z" },
+    { "name": "FOMC Interest Rate Decision & Press Conf", "region": "US", "impact": "TIER_1", "timestamp_utc": "2026-12-09T19:00:00Z" },
     { "name": "Bank of Japan (BoJ) Policy Rate Decision", "region": "JP", "impact": "TIER_1", "timestamp_utc": "2026-12-18T03:00:00Z" },
     { "name": "US Core PCE Price Index", "region": "US", "impact": "TIER_1", "timestamp_utc": "2026-12-23T13:30:00Z" },
     { "name": "US Non-Farm Payrolls (NFP)", "region": "US", "impact": "TIER_1", "timestamp_utc": "2027-01-08T13:30:00Z" },
@@ -13,7 +13,7 @@
     { "name": "Bank of Japan (BoJ) Policy Rate Decision", "region": "JP", "impact": "TIER_1", "timestamp_utc": "2027-01-22T03:00:00Z" },
     { "name": "FOMC Interest Rate Decision", "region": "US", "impact": "TIER_1", "timestamp_utc": "2027-01-27T19:00:00Z" },
     { "name": "US Non-Farm Payrolls (NFP)", "region": "US", "impact": "TIER_1", "timestamp_utc": "2027-02-05T13:30:00Z" },
-    { "name": "US CPI Inflation Release", "region": "US", "impact": "TIER_1", "timestamp_utc": "2027-02-10T13:30:00Z" },
+    { "name": "US CPI Inflation Release", "region": "US", "impact": "TIER_1", "timestamp_utc": "2027-02-11T13:30:00Z" },
     { "name": "US Core PCE Price Index", "region": "US", "impact": "TIER_1", "timestamp_utc": "2027-02-26T13:30:00Z" },
     { "name": "US Non-Farm Payrolls (NFP)", "region": "US", "impact": "TIER_1", "timestamp_utc": "2027-03-05T13:30:00Z" },
     { "name": "US CPI Inflation Release", "region": "US", "impact": "TIER_1", "timestamp_utc": "2027-03-10T12:30:00Z" },
