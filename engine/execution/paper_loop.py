@@ -51,11 +51,14 @@ from engine.storage.atomic import atomic_write_json
 from engine.storage.db import CycleIdempotencyConflictError, PaperEvent, StateDB, _sanitize_error_str
 from engine.storage.locks import LockAcquisitionError, execution_lock
 from engine.strategy.execution_realism import (
+    EXECUTION_POLICY,
     FUNDING_DEVIATION_MS,
+    MMR_SNAPSHOT,
     candidate_enabled,
     candidate_mtm_equity,
     candidate_open_position,
     candidate_risk_blocked,
+    isolated_liquidation,
     manage_candidate_position,
 )
 from engine.strategy.h1_risk import (
@@ -120,6 +123,7 @@ def compute_closed_bar_digest(
     bar_close_ms: int,
     *,
     funding_lookback_ms: int = 30 * 86_400_000,
+    execution_policy: str | None = None,
 ) -> str:
     """
     Deterministic SHA-256 digest of closed OHLCV bars (perp + spot) and funding <= `bar_close_ms`.
@@ -127,6 +131,7 @@ def compute_closed_bar_digest(
     """
     target_ms = int(bar_close_ms)
     cutoff_fr_ms = target_ms - int(funding_lookback_ms)
+    cutoff_settlement_ms = target_ms + 1 + FUNDING_DEVIATION_MS if execution_policy == EXECUTION_POLICY else target_ms
     per_symbol_facts: list[Any] = []
     for sym in sorted(set(str(s) for s in universe)):
         ds = symbol_datasets.get(sym)
@@ -168,7 +173,7 @@ def compute_closed_bar_digest(
             (
                 fp
                 for fp in (ds.get("funding") or [])
-                if cutoff_fr_ms < int(fp.funding_time_ms) <= target_ms
+                if cutoff_fr_ms < int(fp.funding_time_ms) <= cutoff_settlement_ms
             ),
             key=lambda x: int(x.funding_time_ms),
         )
@@ -176,10 +181,16 @@ def compute_closed_bar_digest(
             [int(fp.funding_time_ms), f"{float(fp.funding_rate):.10f}"]
             for fp in fr_rows
         ]
+        if execution_policy == EXECUTION_POLICY:
+            for fact, fp in zip(fr_norm, fr_rows):
+                fact.append(fp.mark_price)
         per_symbol_facts.append([sym, perp_norm, spot_norm, fr_norm])
 
+    facts = {"bar_close_ms": target_ms, "symbols": per_symbol_facts}
+    if execution_policy == EXECUTION_POLICY:
+        facts["execution_policy"] = execution_policy
     canonical = json.dumps(
-        {"bar_close_ms": target_ms, "symbols": per_symbol_facts},
+        facts,
         separators=(",", ":"),
         sort_keys=True,
     )
@@ -1729,8 +1740,11 @@ def _slice_datasets_at_close_ms(
     datasets: dict[str, dict[str, Any]],
     universe: Sequence[str],
     close_ms: int,
+    *,
+    candidate: bool = False,
 ) -> dict[str, dict[str, Any]]:
     cap = int(close_ms)
+    funding_cap = cap + 1 + FUNDING_DEVIATION_MS if candidate else cap
     sliced: dict[str, dict[str, Any]] = {}
     for sym in universe:
         ds = datasets.get(sym)
@@ -1738,7 +1752,7 @@ def _slice_datasets_at_close_ms(
             continue
         perp = [c for c in (ds.get("perp") or []) if int(c.close_time_ms) <= cap]
         spot = [c for c in (ds.get("spot") or []) if int(c.close_time_ms) <= cap]
-        funding = [f for f in (ds.get("funding") or []) if int(f.funding_time_ms) <= cap]
+        funding = [f for f in (ds.get("funding") or []) if int(f.funding_time_ms) <= funding_cap]
         sliced[sym] = {
             "perp": perp,
             "spot": spot,
@@ -1853,6 +1867,81 @@ def _fetch_shared_market_snapshot(
     }
 
 
+def _prepare_candidate_cutover(state: dict[str, Any]) -> None:
+    """Rebuild estimates from persisted facts and preserve unsettled legacy fees."""
+    for pos in state["open_positions"].values():
+        if pos.get("execution_policy") == EXECUTION_POLICY:
+            continue
+        numerical_keys = ("entry", "qty", "notional", "leverage", "margin_allocated_usdt", "trail_stop")
+        values = [pos.get(key) for key in numerical_keys]
+        trustworthy = all(isinstance(value, (int, float)) and math.isfinite(value) and value > 0
+                          for value in values)
+        pos["execution_policy"] = EXECUTION_POLICY
+        if trustworthy and math.isclose(pos["entry"] * pos["qty"], pos["notional"],
+                                        abs_tol=.02, rel_tol=1e-6):
+            estimate = isolated_liquidation(pos["symbol"], pos["direction"], pos["entry"], pos["qty"],
+                                            pos["margin_allocated_usdt"])
+            pos["est_liq_price"] = estimate.price
+            pos["est_liq_price_status"] = estimate.status
+        else:
+            pos["est_liq_price"] = None
+            pos["est_liq_price_status"] = "INSUFFICIENT_STATE"
+        pos["exposure"] = {
+            "est_liq_price": pos["est_liq_price"], "est_liq_price_status": pos["est_liq_price_status"],
+            "gross_stop_exposure_usdt": None, "contingent_stop_exposure_usdt": None,
+        }
+
+
+def _candidate_funding_recovery(
+    state: dict[str, Any], datasets: dict[str, dict[str, Any]], market_close_ms: int,
+) -> dict[str, list[dict[str, Any]]]:
+    """Apply newly evidenced funding once without mutating historical trades."""
+    unsettled = state.get("unsettled_funding", {})
+    resolved: dict[str, list[dict[str, Any]]] = {}
+    for key, row in list(unsettled.items()):
+        series = datasets.get(row["symbol"], {}).get("funding", ())
+        point = next((p for p in series if p.funding_time_ms == row["funding_time_ms"]), None)
+        if point is None or point.mark_price is None or point.funding_time_ms > market_close_ms + 1 + FUNDING_DEVIATION_MS:
+            continue
+        if not math.isclose(point.funding_rate, row["rate"], abs_tol=1e-12, rel_tol=0):
+            raise CycleIdempotencyConflictError("Conflicting rate for unsettled funding")
+        sign = -1 if row["direction"] == "LONG" else 1
+        cash = sign * row["quantity"] * point.mark_price * point.funding_rate
+        pos = state["open_positions"].get(row["symbol"])
+        opened_ms = int(key.rsplit(":", 2)[1])
+        if pos is not None and pos["opened_at_ms"] == opened_ms:
+            pending_pnl = pos["funding_pnl"] + cash
+            if not math.isfinite(pending_pnl):
+                raise ValueError("Non-finite recovered funding")
+            pos["funding_pnl"] = pending_pnl
+            pos["funding_cursor_ms"] = max(pos.get("funding_cursor_ms", 0), point.funding_time_ms)
+            cash_delta = 0.0  # Accrued in the open position; credited or debited on close.
+        else:
+            closed = next((t for t in reversed(state["closed_trades"])
+                           if t["symbol"] == row["symbol"] and t["opened_at_ms"] == opened_ms), None)
+            if closed is None:
+                continue
+            cash_delta = cash
+            if closed["exit_reason"] == "LIQUIDATION":
+                # A late funding debit cannot reopen an already capped liquidation loss.
+                adjustments = state["version_identity"].setdefault("liquidation_funding_adjustments", {})
+                base = (closed["net_pnl"] - closed["liquidation_shortfall_usdt"]
+                        + adjustments.get(closed["trade_id"], 0.0))
+                floor = -closed["exposure"]["allocated_margin_usdt"]
+                cash_delta = max(floor, base + cash) - max(floor, base)
+                adjustments[closed["trade_id"]] = adjustments.get(closed["trade_id"], 0.0) + cash
+            recovered_equity = state["equity_usdt"] + cash_delta
+            if not math.isfinite(cash) or not math.isfinite(recovered_equity):
+                raise ValueError("Non-finite recovered funding")
+            state["equity_usdt"] = recovered_equity
+        resolved.setdefault(row["symbol"], []).append(row | {
+            "cash_flow": cash, "cash_delta_usdt": cash_delta,
+            "mark_price": point.mark_price, "mark_source": "VENUE_MARK",
+        })
+        del unsettled[key]
+    return resolved
+
+
 def _run_account_catchup_cycle(
     *,
     db: StateDB,
@@ -1885,6 +1974,29 @@ def _run_account_catchup_cycle(
     flush_outbox: bool,
 ) -> dict[str, Any]:
     """Shared per-account validation, per-bar BEGIN IMMEDIATE catch-up replay, and fail-closed accounting."""
+    candidate_requested = candidate_enabled(version_identity)
+    stored_identity = state.get("version_identity", {})
+    stored_candidate = candidate_enabled(stored_identity)
+    if stored_candidate and not candidate_requested:
+        raise ValueError("Persisted candidate policy requires explicit opt-in")
+    cutover = version_identity.get("live_paper_cutover_ms")
+    if candidate_requested:
+        if type(cutover) is not int or cutover <= 0:
+            raise ValueError("Candidate PAPER requires an explicit live cutover bar")
+        if stored_candidate and stored_identity.get("live_paper_cutover_ms") != cutover:
+            raise ValueError("Cannot change the persisted PAPER cutover")
+        settled = db.conn.execute(
+            "SELECT MAX(bar_close_ms) FROM paper_cycles WHERE account_key = ? AND status = 'COMPLETED'",
+            (account_key,),
+        ).fetchone()[0]
+        if not stored_candidate and settled is not None and cutover <= settled:
+            raise ValueError("Candidate PAPER cutover must follow settled legacy bars")
+    else:
+        state["version_identity"] = version_identity
+
+    def policy_at(ts: int) -> str | None:
+        return EXECUTION_POLICY if candidate_requested and ts >= cutover else None
+
     filter_provenance = market_bundle["filter_provenance"]
     filter_source = str(filter_provenance.get("source", "unknown"))
     symbol_datasets_raw = market_bundle["symbol_datasets"]
@@ -2095,10 +2207,12 @@ def _run_account_catchup_cycle(
 
     # Handle T == [] (already caught up OR all present symbols caught up while a sibling symbol is missing)
     if not timeline:
-        if not symbol_degraded and len(validated) == len(universe):
+        if not symbol_degraded and not state.get("unsettled_funding") and len(validated) == len(universe):
             synced_ms = _synchronized_settled_bar_ms(validated_datasets, universe)
             if synced_ms is not None:
-                bar_digest = compute_closed_bar_digest(validated_datasets, universe, synced_ms)
+                bar_digest = compute_closed_bar_digest(
+                    validated_datasets, universe, synced_ms, execution_policy=policy_at(synced_ms),
+                )
                 max_db_ts = db.load_max_audit_or_snapshot_ts(account_key)
                 slot_dt = max(now_utc, max_db_ts + timedelta(microseconds=1)) if max_db_ts is not None else now_utc
                 slot_iso = slot_dt.isoformat()
@@ -2231,9 +2345,21 @@ def _run_account_catchup_cycle(
                     bar_errors.append(stagger_err)
             last_bar_errors = list(bar_errors)
 
-            bar_datasets = _slice_datasets_at_close_ms(validated_datasets, covered_syms, ts_k)
+            bar_policy = policy_at(ts_k)
+            candidate_bar = bar_policy is not None
+            if candidate_bar and now_ms < ts_k + 1 + FUNDING_DEVIATION_MS:
+                # Wait until the complete settlement attribution interval can be observed.
+                any_degraded = True
+                last_bar_errors.append("FUNDING_DEVIATION_WINDOW_OPEN")
+                if last_committed_summary is None:
+                    return {"account_key": account_key, "degraded_data": True, "exit_code": 4,
+                            "errors": last_bar_errors}
+                last_committed_summary.update(degraded_data=True, exit_code=4, errors=last_bar_errors)
+                break
+            bar_datasets = _slice_datasets_at_close_ms(validated_datasets, covered_syms, ts_k,
+                                                       candidate=candidate_bar)
             bar_digest = (
-                compute_closed_bar_digest(bar_datasets, universe, ts_k)
+                compute_closed_bar_digest(bar_datasets, universe, ts_k, execution_policy=bar_policy)
                 if (not degraded_at_bar)
                 else None
             )
@@ -2284,6 +2410,18 @@ def _run_account_catchup_cycle(
                             )
                             recorded_noop_in_tx = True
                     else:
+                        bar_identity = version_identity
+                        recovered_funding = {}
+                        if candidate_requested:
+                            if not candidate_bar:
+                                raise ValueError("Legacy backlog must settle before the PAPER cutover")
+                            if not candidate_enabled(state.get("version_identity", {})):
+                                _prepare_candidate_cutover(state)
+                            bar_identity = dict(state.get("version_identity", {})) | version_identity | {
+                                "execution_policy": EXECUTION_POLICY, "mmr_snapshot": MMR_SNAPSHOT,
+                            }
+                            state["version_identity"] = bar_identity
+                            recovered_funding = _candidate_funding_recovery(state, bar_datasets, ts_k)
                         if is_s2:
                             assert playbook is not None
                             cycle_res = process_s2_bar_cycle(
@@ -2294,7 +2432,7 @@ def _run_account_catchup_cycle(
                                 symbol_datasets=bar_datasets,
                                 exchange_filters=market_bundle["exchange_filters"],
                                 macro=macro,
-                                version_identity=version_identity,
+                                version_identity=bar_identity,
                                 now_utc=now_utc,
                                 live_tickers=bar_live_tickers,
                                 book_tickers=bar_book_tickers,
@@ -2312,7 +2450,7 @@ def _run_account_catchup_cycle(
                                 profile=profile,
                                 symbol_datasets=bar_datasets,
                                 macro=macro,
-                                version_identity=version_identity,
+                                version_identity=bar_identity,
                                 now_utc=now_utc,
                                 live_tickers=bar_live_tickers,
                                 book_tickers=bar_book_tickers,
@@ -2323,6 +2461,13 @@ def _run_account_catchup_cycle(
                             )
 
                         diags = cycle_res["diagnostics"]
+                        if candidate_bar:
+                            for sym, rows in recovered_funding.items():
+                                diags.setdefault(sym, {}).setdefault("execution_evidence", {})["funding_recovered"] = rows
+                            if state.get("unsettled_funding"):
+                                degraded_at_bar = any_degraded = True
+                                bar_errors.append("UNSETTLED_FUNDING_MARK")
+                                last_bar_errors = list(bar_errors)
                         for sym_diag in diags.values():
                             if isinstance(sym_diag, dict):
                                 sym_diag["exchange_filters_source"] = filter_source
@@ -2336,7 +2481,7 @@ def _run_account_catchup_cycle(
                             fl_skips = cycle_res["filter_skips"]
                         else:
                             mtm_eq = float(cycle_res["mtm_equity_usdt"])
-                            liq_count = 0
+                            liq_count = int(state.get("liquidations_count", 0)) if candidate_bar else 0
                             fl_skips = {}
                             if playbook is not None:
                                 soak_st_op, soak_reason = evaluate_soak_guard(
@@ -2395,7 +2540,7 @@ def _run_account_catchup_cycle(
                                 scanned_at_utc=bar_iso,
                                 bar_close_ms=int(ts_k),
                                 equity_usdt=float(state["equity_usdt"]),
-                                mtm_equity_usdt=round(mtm_eq, 2),
+                                mtm_equity_usdt=mtm_eq if candidate_bar else round(mtm_eq, 2),
                                 peak_mtm_equity=float(cycle_res["peak_mtm_equity"]),
                                 mtm_dd_pct=float(cycle_res["mtm_dd_pct"]),
                                 open_positions_count=len(state["open_positions"]),
@@ -2559,6 +2704,7 @@ def _run_account_catchup_cycle(
                     "exchange_filters_provenance": filter_provenance,
                 }
     finally:
+        prior_failure_in_flight = sys.exc_info()[0] is not None
         if committed_bars >= 1 and last_committed_state is not None and last_committed_summary is not None:
             snapshot_payload = dict(last_committed_state)
             snapshot_payload["closed_trades"] = committed_closed_trades
@@ -2573,7 +2719,7 @@ def _run_account_catchup_cycle(
                 )
             except Exception as snap_exc:
                 snap_bar_ms = int(timeline[-1])
-                if tier1_failed:
+                if tier1_failed or prior_failure_in_flight:
                     print(
                         json.dumps(
                             {
@@ -2586,33 +2732,41 @@ def _run_account_catchup_cycle(
                         file=sys.stderr,
                     )
                 else:
-                    snap_max_ts = db.load_max_audit_or_snapshot_ts(account_key)
-                    snap_slot_iso = (
-                        max(now_utc, snap_max_ts + timedelta(microseconds=1))
-                        if snap_max_ts is not None
-                        else now_utc
-                    ).isoformat()
                     snap_errs = [*last_bar_errors, _sanitize_error_str(f"{account_key}: {snap_exc}")]
-                    _record_tier2_failure(
-                        db,
-                        account_key=account_key,
-                        scanned_at_utc=snap_slot_iso,
-                        bar_close_ms=snap_bar_ms,
-                        strategy_version=strategy_version,
-                        git_sha=git_sha,
-                        working_tree_status=str(tree_info["status"]),
-                        allow_dirty=allow_dirty,
-                        config_hash=config_hash,
-                        code_hash=code_hash,
-                        state=snapshot_payload,
-                        macro_regime=macro["regime"],
-                        errors=snap_errs,
-                        exc=snap_exc,
-                        cb_locked=bool(last_committed_summary.get("circuit_breaker_locked", False)),
-                        cb_reason=last_committed_summary.get("circuit_breaker_reason"),
-                        error_stage="post_commit_snapshot",
-                        rollback_confirmed=False,
-                    )
+                    try:
+                        snap_max_ts = db.load_max_audit_or_snapshot_ts(account_key)
+                        snap_slot_iso = (
+                            max(now_utc, snap_max_ts + timedelta(microseconds=1))
+                            if snap_max_ts is not None
+                            else now_utc
+                        ).isoformat()
+                        _record_tier2_failure(
+                            db,
+                            account_key=account_key,
+                            scanned_at_utc=snap_slot_iso,
+                            bar_close_ms=snap_bar_ms,
+                            strategy_version=strategy_version,
+                            git_sha=git_sha,
+                            working_tree_status=str(tree_info["status"]),
+                            allow_dirty=allow_dirty,
+                            config_hash=config_hash,
+                            code_hash=code_hash,
+                            state=snapshot_payload,
+                            macro_regime=macro["regime"],
+                            errors=snap_errs,
+                            exc=snap_exc,
+                            cb_locked=bool(last_committed_summary.get("circuit_breaker_locked", False)),
+                            cb_reason=last_committed_summary.get("circuit_breaker_reason"),
+                            error_stage="post_commit_snapshot",
+                            rollback_confirmed=False,
+                        )
+                    except Exception as audit_exc:
+                        print(json.dumps({
+                            "event": "snapshot_failure_audit_unavailable",
+                            "account_key": account_key,
+                            "snapshot_error": _sanitize_error_str(f"{type(snap_exc).__name__}: {snap_exc}"),
+                            "audit_error": _sanitize_error_str(f"{type(audit_exc).__name__}: {audit_exc}"),
+                        }), file=sys.stderr)
                     if raise_on_tier1_error:
                         raise
                     snapshot_failure_summary = {
@@ -2688,8 +2842,6 @@ def run_paper_cycle(
                 account_key=account_key,
                 default_risk_pct=profile.risk_pct,
             )
-            state["version_identity"] = version_identity
-
             init_cb_limit = (
                 compute_h1_derived_limits(
                     float(state.get("active_risk_pct", profile.risk_pct)),
@@ -2854,7 +3006,6 @@ def run_all_playbooks_cycle(
                             "working_tree_status": str(tree_info["status"]),
                             "allow_dirty": allow_dirty,
                         }
-                        state["version_identity"] = version_identity
                         init_cb_limit = (
                             compute_h1_derived_limits(
                                 float(state.get("active_risk_pct", profile.risk_pct)),
@@ -2911,7 +3062,6 @@ def run_all_playbooks_cycle(
                             "working_tree_status": str(tree_info["status"]),
                             "allow_dirty": allow_dirty,
                         }
-                        state["version_identity"] = version_identity
                         cb = CircuitBreaker(
                             db,
                             daily_dd_limit_pct=abs(pb.daily_dd_limit_pct),
