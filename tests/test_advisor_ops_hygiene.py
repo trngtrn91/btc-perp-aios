@@ -59,7 +59,7 @@ class TestAdvisorOpsHygiene(unittest.TestCase):
         data = json.loads((REPO_ROOT / "config" / "macro_calendar.json").read_text(encoding="utf-8"))
         events = data.get("events", [])
         timestamps = [str(ev["timestamp_utc"]) for ev in events]
-        self.assertIn("2026-12-16T19:00:00Z", timestamps)
+        self.assertIn("2026-12-09T19:00:00Z", timestamps)
         max_dt = max(datetime.fromisoformat(ts.replace("Z", "+00:00")) for ts in timestamps)
         self.assertGreaterEqual(max_dt, datetime(2027, 6, 1, tzinfo=timezone.utc))
 
