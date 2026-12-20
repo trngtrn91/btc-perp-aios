@@ -14,13 +14,13 @@ CALENDAR_PATH = Path(__file__).resolve().parent.parent / "config" / "macro_calen
 
 class TestMacroAndSheets(unittest.TestCase):
     def test_fomc_blackout_halts_entries_and_caution_halves_size(self) -> None:
-        # 2026-12-16T19:00:00Z is FOMC in macro_calendar.json
-        inside_blackout = datetime(2026, 12, 16, 18, 20, tzinfo=timezone.utc)  # T-40m
+        # 2026-12-09T19:00:00Z is FOMC in macro_calendar.json
+        inside_blackout = datetime(2026, 12, 9, 18, 20, tzinfo=timezone.utc)  # T-40m
         res_halt = evaluate_macro_regime(CALENDAR_PATH, now_utc=inside_blackout)
         self.assertEqual(res_halt["regime"], "HALT")
         self.assertEqual(res_halt["size_multiplier"], 0.0)
 
-        inside_caution = datetime(2026, 12, 16, 16, 30, tzinfo=timezone.utc)  # T-150m
+        inside_caution = datetime(2026, 12, 9, 16, 30, tzinfo=timezone.utc)  # T-150m
         res_red = evaluate_macro_regime(CALENDAR_PATH, now_utc=inside_caution)
         self.assertEqual(res_red["regime"], "REDUCE")
         self.assertEqual(res_red["size_multiplier"], 0.5)
